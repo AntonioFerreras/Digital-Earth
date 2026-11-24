@@ -1,0 +1,330 @@
+// Grows the clouds' spheres (src/render/clouds/Spheres.zig), a thread to a cloud, from
+// its seed alone: two rows of large spheres, lobes on them, a tower with its own
+// lobes, then small and tiny spheres over the surface, each attached to the surface of
+// one grown before it, its parent, and kept where enough of it sticks out of the
+// cluster. A seed's cloud is the same on every device up to the last bits of its
+// sines: the generator is xoshiro256++ seeded by splitmix64, read as Zig's
+// std.Random reads it.
+
+import clouds.cloud_record;
+import common.constants;
+
+struct GrowUniforms
+{
+    // x: the clouds.
+    uint4 counts;
+};
+
+ConstantBuffer<GrowUniforms> growth;
+StructuredBuffer<CloudRecord> cloud_records;
+RWStructuredBuffer<float4> cloud_spheres_target;
+RWStructuredBuffer<uint> cloud_parents_target;
+
+// How far out of its parent a new sphere's centre lies, in the parent's radii.
+static const float ATTACHMENT = 0.95;
+static const uint PROBE_COUNT = 96;
+static const uint TRIES_MAX = 20000;
+static const uint NO_GROUP = 0xffffffff;
+// 3 less the root of 5: the golden angle over pi.
+static const float GOLDEN_TURN = 0.7639320225002103;
+
+struct Random
+{
+    uint64_t s[4];
+
+    __init(uint64_t seed)
+    {
+        for (uint i = 0; i < 4; i++)
+        {
+            seed += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = seed;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            s[i] = z ^ (z >> 31);
+        }
+    }
+
+    [mutating]
+    uint64_t next()
+    {
+        uint64_t sum = s[0] + s[3];
+        uint64_t result = ((sum << 23) | (sum >> 41)) + s[0];
+        uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = (s[3] << 45) | (s[3] >> 19);
+        return result;
+    }
+
+    // In [0, 1): 23 bits the mantissa, the zeros before the first set bit the exponent.
+    [mutating]
+    float unit()
+    {
+        uint64_t bits = next();
+        uint zeros = leading_zeros(bits);
+        if (zeros >= 41)
+            zeros = 41 + leading_zeros(next());
+        return asfloat(((126 - zeros) << 23) | (uint(bits) & 0x7fffff));
+    }
+
+    [mutating]
+    float uniform(float low, float high)
+    {
+        return low + (high - low) * unit();
+    }
+
+    // Below `bound`, unbiased (Lemire's method): the high word of a 64-bit draw times
+    // `bound`, redrawn while the low word falls in the range's uneven remainder.
+    [mutating]
+    uint below(uint bound)
+    {
+        uint64_t wide = uint64_t(bound);
+        uint64_t draw = next();
+        uint64_t low = draw * wide;
+        if (low < wide)
+        {
+            uint64_t least = (0ULL - wide) % wide;
+            while (low < least)
+            {
+                draw = next();
+                low = draw * wide;
+            }
+        }
+        // The product's high word, from the draw's halves: neither part overflows.
+        return uint(((draw >> 32) * wide + (((draw & 0xffffffffULL) * wide) >> 32)) >> 32);
+    }
+};
+
+uint leading_zeros(uint64_t bits)
+{
+    uint high = uint(bits >> 32);
+    uint low = uint(bits);
+    if (high != 0)
+        return 31 - firstbithigh(high);
+    return low != 0 ? 63 - firstbithigh(low) : 64;
+}
+
+// Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral.
+float3 fibonacci_direction(uint index, uint count)
+{
+    float i = float(index) + 0.5;
+    float y = 1.0 - 2.0 * i / float(count);
+    float azimuth = i * PI * GOLDEN_TURN;
+    float s = sqrt(1.0 - y * y);
+    return float3(s * cos(azimuth), y, s * sin(azimuth));
+}
+
+// A cloud's spheres as they grow, in recipe units, in its block of the buffers.
+struct Cluster
+{
+    uint first;
+    uint count;
+    Random random;
+
+    [mutating]
+    void add(float4 sphere, uint parent)
+    {
+        cloud_spheres_target[first + count] = sphere;
+        cloud_parents_target[first + count] = parent;
+        count++;
+    }
+
+    // The share of `sphere`'s surface outside every sphere so far.
+    float exposed(float4 sphere)
+    {
+        uint outside = 0;
+        for (uint probe = 0; probe < PROBE_COUNT; probe++)
+        {
+            float3 pos = sphere.xyz + sphere.w * fibonacci_direction(probe, PROBE_COUNT);
+            bool held = false;
+            for (uint other = 0; other < count && !held; other++)
+            {
+                float4 placed = cloud_spheres_target[first + other];
+                float3 d = pos - placed.xyz;
+                held = dot(d, d) < placed.w * placed.w;
+            }
+            outside += held ? 0 : 1;
+        }
+        return float(outside) / float(PROBE_COUNT);
+    }
+
+    // Attaches `wanted` spheres of radii within `radii` to the surfaces of the
+    // `parents.y` spheres from `parents.x`, or with none of any so far, the new ones too,
+    // no lower on a parent than where its normal's cosine with the vertical is
+    // `cos_min`, keeping those of which more than `exposed_min` sticks out.
+    [mutating]
+    void grow(uint wanted, float2 radii, float cos_min, float exposed_min, uint2 parents)
+    {
+        uint left = wanted;
+        for (uint tries = 0; left > 0 && tries < TRIES_MAX && count < CLOUD_SPHERES_MAX; tries++)
+        {
+            uint parent = parents.y > 0 ? parents.x + random.below(parents.y) : random.below(count);
+            float4 on = cloud_spheres_target[first + parent];
+            float cos_polar = random.uniform(cos_min, 1.0);
+            float sin_polar = sqrt(1.0 - cos_polar * cos_polar);
+            float azimuth = random.uniform(0.0, 2.0 * PI);
+            float radius = random.uniform(radii.x, radii.y);
+            float reach = ATTACHMENT * on.w;
+            float4 sphere = float4(on.x + reach * sin_polar * cos(azimuth), on.y + reach * cos_polar, on.z + reach * sin_polar * sin(azimuth), radius);
+            if (exposed(sphere) > exposed_min)
+            {
+                add(sphere, parent);
+                left--;
+            }
+        }
+    }
+
+    // Parts the cluster in two with `gap` of air between the parts where they come
+    // nearest: the spheres across the middle of its extent along x go, either side
+    // keeps the group of spheres hanging together that has the most volume, and the two
+    // slide towards each other along the line between their nearest spheres' centres.
+    [mutating]
+    void part(float gap)
+    {
+        float low = FLOAT_MAX;
+        float high = -FLOAT_MAX;
+        for (uint i = 0; i < count; i++)
+        {
+            float4 sphere = cloud_spheres_target[first + i];
+            low = min(low, sphere.x - sphere.w);
+            high = max(high, sphere.x + sphere.w);
+        }
+        float middle = 0.5 * (low + high);
+        // Per sphere the group it hangs together with, by the least index in it.
+        uint group[CLOUD_SPHERES_MAX];
+        for (uint i = 0; i < count; i++)
+        {
+            float4 sphere = cloud_spheres_target[first + i];
+            group[i] = abs(sphere.x - middle) < sphere.w ? NO_GROUP : i;
+        }
+        bool merged = true;
+        while (merged)
+        {
+            merged = false;
+            for (uint i = 0; i < count; i++)
+            {
+                float4 a = cloud_spheres_target[first + i];
+                for (uint j = 0; j < i; j++)
+                {
+                    if (group[i] == NO_GROUP || group[j] == NO_GROUP || group[i] == group[j])
+                        continue;
+                    float4 b = cloud_spheres_target[first + j];
+                    if (distance(a.xyz, b.xyz) >= a.w + b.w)
+                        continue;
+                    uint joined = min(group[i], group[j]);
+                    group[i] = joined;
+                    group[j] = joined;
+                    merged = true;
+                }
+            }
+        }
+        // Either side's group of the most volume, by its spheres' own.
+        uint largest[2] = { NO_GROUP, NO_GROUP };
+        float most[2] = { 0.0, 0.0 };
+        for (uint i = 0; i < count; i++)
+        {
+            if (group[i] == NO_GROUP)
+                continue;
+            float volume = 0.0;
+            for (uint j = 0; j < count; j++)
+            {
+                float radius = cloud_spheres_target[first + j].w;
+                if (group[j] == group[i])
+                    volume += radius * radius * radius;
+            }
+            uint side = cloud_spheres_target[first + i].x > middle ? 1 : 0;
+            if (volume > most[side])
+            {
+                most[side] = volume;
+                largest[side] = group[i];
+            }
+        }
+        // A kept sphere whose parent went hangs on the nearest of its parent's line that
+        // stayed, or on none.
+        uint kept_as[CLOUD_SPHERES_MAX];
+        uint kept = 0;
+        for (uint i = 0; i < count; i++)
+        {
+            bool stays = group[i] != NO_GROUP && (group[i] == largest[0] || group[i] == largest[1]);
+            kept_as[i] = stays ? kept : NO_PARENT;
+            if (!stays)
+                continue;
+            uint parent = cloud_parents_target[first + i];
+            while (parent != NO_PARENT && kept_as[parent] == NO_PARENT)
+                parent = cloud_parents_target[first + parent];
+            cloud_spheres_target[first + kept] = cloud_spheres_target[first + i];
+            cloud_parents_target[first + kept] = parent == NO_PARENT ? NO_PARENT : kept_as[parent];
+            kept++;
+        }
+        count = kept;
+        // A slide along the line between the two spheres nearest across the parting
+        // shortens their air by its length and no other pair's by more.
+        float air = FLOAT_MAX;
+        float3 towards = 0.0;
+        for (uint i = 0; i < count; i++)
+        {
+            float4 a = cloud_spheres_target[first + i];
+            if (a.x > middle)
+                continue;
+            for (uint j = 0; j < count; j++)
+            {
+                float4 b = cloud_spheres_target[first + j];
+                float apart = distance(a.xyz, b.xyz);
+                if (b.x < middle || apart - a.w - b.w >= air)
+                    continue;
+                air = apart - a.w - b.w;
+                towards = (a.xyz - b.xyz) / apart;
+            }
+        }
+        for (uint i = 0; i < count && air != FLOAT_MAX; i++)
+        {
+            float4 sphere = cloud_spheres_target[first + i];
+            sphere.xyz += (sphere.x > middle ? 0.5 : -0.5) * (air - gap) * towards;
+            cloud_spheres_target[first + i] = sphere;
+        }
+    }
+};
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void grow(uint3 thread: SV_DispatchThreadID)
+{
+    if (thread.x >= growth.counts.x)
+        return;
+    CloudRecord record = cloud_records[thread.x];
+    Cluster cluster = { CLOUD_SPHERES_MAX * thread.x, 0, Random(uint64_t(record.seed.x)) };
+    for (uint row = 0; row < 2; row++)
+    {
+        float z = row == 0 ? -0.9 : 0.9;
+        float x = -3.2 + 0.5 * float(row);
+        while (x < 3.2)
+        {
+            float radius = cluster.random.uniform(0.9, 1.25);
+            float y = 0.55 * radius + cluster.random.uniform(-0.1, 0.1);
+            cluster.add(float4(x, y, z + cluster.random.uniform(-0.3, 0.3), radius), NO_PARENT);
+            x += radius * cluster.random.uniform(1.05, 1.35);
+        }
+    }
+    cluster.grow(10, float2(0.65, 0.95), 0.35, 0.35, uint2(0, 0));
+    uint tower = cluster.count;
+    cluster.add(float4(0.8, 2.6, 0.2, 0.85), NO_PARENT);
+    cluster.add(float4(1.0, 3.5, 0.1, 0.7), NO_PARENT);
+    cluster.add(float4(1.15, 4.25, 0.25, 0.55), NO_PARENT);
+    cluster.grow(6, float2(0.3, 0.5), 0.0, 0.4, uint2(tower, cluster.count - tower));
+    cluster.grow(34, float2(0.3, 0.5), -0.25, 0.4, uint2(0, 0));
+    cluster.grow(60, float2(0.13, 0.24), -0.3, 0.45, uint2(0, 0));
+    if (record.turn.z > 0.0)
+        cluster.part(record.turn.z);
+    // From the recipe's frame to where the cloud lies.
+    for (uint k = 0; k < CLOUD_SPHERES_MAX; k++)
+    {
+        float4 sphere = k < cluster.count ? cloud_spheres_target[cluster.first + k] : float4(0.0);
+        float3 turned = float3(record.turn.x * sphere.x + record.turn.y * sphere.z, sphere.y, record.turn.x * sphere.z - record.turn.y * sphere.x);
+        cloud_spheres_target[cluster.first + k] = float4(record.place.xyz + record.place.w * turned, record.place.w * sphere.w);
+        if (k >= cluster.count)
+            cloud_parents_target[cluster.first + k] = NO_PARENT;
+    }
+}
