@@ -85,8 +85,6 @@ pub const CloudBenchUniforms = extern struct {
 
 pub const SphereGraphUniforms = extern struct {
     counts: [4]u32,
-    grid_origin: [4]f32,
-    grid_cells: [4]u32,
 };
 
 /// Field names are those of `assets.EarthMaps.Role`.

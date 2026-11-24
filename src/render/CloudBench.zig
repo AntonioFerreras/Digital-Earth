@@ -13,8 +13,9 @@
 //! (shaders/clouds/sphere_graph.slang, SphereGraph.zig), a solve over the cells of the
 //! clouds' spheres, which the host measures as they move (SphereCells.zig) and each
 //! frame sweeps on from where the last left its unknowns
-//! (shaders/modes/cloud_bench_spheres.slang); or from the octaves, which bake and solve
-//! nothing.
+//! (shaders/modes/cloud_bench_spheres.slang), read by the spheres that the cascades
+//! about the camera list per brick (clouds/Cascades.zig); or from the octaves, which
+//! bake and solve nothing.
 
 const std = @import("std");
 const gpu = @import("../gpu.zig");
@@ -25,6 +26,7 @@ const scene = @import("scene.zig");
 const ModeKernel = @import("ModeKernel.zig");
 const MultipleScatteringLut = @import("MultipleScatteringLut.zig");
 const SphereGraph = @import("SphereGraph.zig");
+const Cascades = @import("clouds/Cascades.zig");
 const CloudShape = @import("CloudShape.zig");
 const BlueNoise = @import("BlueNoise.zig");
 const GpuLaps = @import("GpuLaps.zig");
@@ -37,6 +39,7 @@ const volume_count = scene.CloudBench.volume_count;
 /// `resolve_main`, which writes the frame.
 kernel: ModeKernel,
 resolve_params: Params,
+resolve_cascade_params: CascadeParams,
 reference: BenchKernel,
 approximation: BenchKernel,
 preview: BenchKernel,
@@ -49,10 +52,13 @@ sun_bake: BenchKernel,
 graph_rates: BenchKernel,
 graph_deposits: BenchKernel,
 graph_sweep: BenchKernel,
-graph_lists: BenchKernel,
 graph_series: BenchKernel,
 graph_march: BenchKernel,
 graph: SphereGraph,
+/// The cascades the march finds a point's spheres by, and the kernels that list them,
+/// in `list_steps`' order.
+cascades: Cascades,
+list_kernels: [list_steps.len]BenchKernel,
 sky: gpu.Texture,
 /// The sky as the droplets' scatters blur it, a slice per count, as of
 /// `sky_scatters_key`: baked only while the sphere-graph light's view reads it.
@@ -125,23 +131,38 @@ const Global = enum {
     graph_deposits_target,
     graph_solution,
     graph_solution_target,
-    graph_lists,
-    graph_lists_target,
     graph_sun_table,
     graph_series,
     graph_series_target,
 };
 const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
-const binding_count_max = std.enums.values(Global).len;
+const CascadeParams = std.EnumArray(Cascades.Global, ?gpu.Kernel.Param);
+const binding_count_max = std.enums.values(Global).len + std.enums.values(Cascades.Global).len;
+
+/// A build of a cascade's sphere lists: shaders/modes/cloud_cascades.slang's entries in
+/// the order they run, each a thread to a brick of the cascade or to a sphere.
+const list_steps = [_]struct { entry: [*:0]const u8, over: enum { bricks, spheres } }{
+    .{ .entry = "clear_bricks", .over = .bricks },
+    .{ .entry = "near_spheres", .over = .spheres },
+    .{ .entry = "count_spheres", .over = .spheres },
+    .{ .entry = "claim_lists", .over = .bricks },
+    .{ .entry = "fill_lists", .over = .spheres },
+    .{ .entry = "sort_lists", .over = .bricks },
+};
+
+/// The cascades of sphere lists: bricks of 32 m, 128 an axis, so that the first reaches
+/// 2 km from the camera and the seventh 131 km.
+const cascade_settings: Cascades.Settings = .{ .bricks = 128, .count = 7, .edge = 3.2, .list_capacity = 1 << 21 };
 
 const BenchKernel = struct {
     mode_kernel: ModeKernel,
     params: Params,
+    cascade_params: CascadeParams,
 
     fn init(device: gpu.Device, module: [*:0]const u8, entry: [*:0]const u8, generic_args: []const [*:0]const u8) gpu.Kernel.LayoutError!BenchKernel {
         const mode_kernel: ModeKernel = try .init(device, module, entry, generic_args);
         errdefer mode_kernel.deinit();
-        return .{ .mode_kernel = mode_kernel, .params = try findParams(mode_kernel.kernel) };
+        return .{ .mode_kernel = mode_kernel, .params = try findParams(mode_kernel.kernel), .cascade_params = try findCascadeParams(mode_kernel.kernel) };
     }
 };
 
@@ -335,14 +356,21 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer graph_deposits.mode_kernel.deinit();
     const graph_sweep: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "sweep", &.{});
     errdefer graph_sweep.mode_kernel.deinit();
-    const graph_lists: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "list_spheres", &.{});
-    errdefer graph_lists.mode_kernel.deinit();
     const graph_series: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "bake_series", &.{});
     errdefer graph_series.mode_kernel.deinit();
     const graph_march: BenchKernel = try .init(device, "modes/cloud_bench", "sphere_graph_main", &.{});
     errdefer graph_march.mode_kernel.deinit();
     var graph: SphereGraph = try .init(device);
     errdefer graph.deinit();
+    const cascades: Cascades = try .init(device, cascade_settings);
+    errdefer cascades.deinit();
+    var list_kernels: [list_steps.len]BenchKernel = undefined;
+    var listed: usize = 0;
+    errdefer for (list_kernels[0..listed]) |list_kernel| list_kernel.mode_kernel.deinit();
+    for (&list_kernels, list_steps) |*list_kernel, step| {
+        list_kernel.* = try .init(device, "modes/cloud_cascades", step.entry, &.{});
+        listed += 1;
+    }
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
 
@@ -448,6 +476,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     return .{
         .kernel = kernel,
         .resolve_params = try findParams(kernel.kernel),
+        .resolve_cascade_params = try findCascadeParams(kernel.kernel),
         .reference = reference,
         .approximation = approximation,
         .preview = preview,
@@ -458,10 +487,11 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .graph_rates = graph_rates,
         .graph_deposits = graph_deposits,
         .graph_sweep = graph_sweep,
-        .graph_lists = graph_lists,
         .graph_series = graph_series,
         .graph_march = graph_march,
         .graph = graph,
+        .cascades = cascades,
+        .list_kernels = list_kernels,
         .sky = sky,
         .sky_scatters = sky_scatters_texture,
         .sky_scatters_key = null,
@@ -495,8 +525,10 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sun.deinit();
     mode.sky_scatters.deinit();
     mode.sky.deinit();
+    for (mode.list_kernels) |list_kernel| list_kernel.mode_kernel.deinit();
+    mode.cascades.deinit();
     mode.graph.deinit();
-    inline for (.{ "graph_march", "graph_series", "graph_lists", "graph_sweep", "graph_deposits", "graph_rates" }) |name| @field(mode, name).mode_kernel.deinit();
+    inline for (.{ "graph_march", "graph_series", "graph_sweep", "graph_deposits", "graph_rates" }) |name| @field(mode, name).mode_kernel.deinit();
     mode.sun_bake.mode_kernel.deinit();
     mode.sky_scatters_bake.mode_kernel.deinit();
     mode.sky_view_bake.mode_kernel.deinit();
@@ -606,7 +638,7 @@ pub fn record(
         accumulations.approximation_samples += 1;
     }
     bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
-    try mode.dispatch(.{ .mode_kernel = mode.kernel, .params = mode.resolve_params }, command_list, shared, &bench_frame, pixel_groups);
+    try mode.dispatch(.{ .mode_kernel = mode.kernel, .params = mode.resolve_params, .cascade_params = mode.resolve_cascade_params }, command_list, shared, &bench_frame, pixel_groups);
     try laps.end(command_list, "resolve");
 }
 
@@ -659,8 +691,41 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     }
     graph.cold = false;
     try laps.end(command_list, "light: sweeps");
-    try mode.dispatch(mode.graph_lists, command_list, shared, frame, mode.graph_lists.mode_kernel.kernel.groupCount(graph.shared.grid_cells[0..3].*));
-    try laps.end(command_list, "light: sphere lists");
+
+    const cascades = &mode.cascades;
+    cascades.follow(toBench(bench, frame.uniforms.camera_position));
+    var reach: f32 = 0;
+    for (mode.volumes) |volume| reach = @max(reach, volume.scale * ProceduralCloud.margin * ProceduralCloud.unit);
+    cascades.uniforms.edge[1] = reach;
+    const source: Cascades.ListKey.Source = .{ .spheres = graph.generation, .transport = @floatCast(transport), .blend_across = flags.graph_blend_across };
+    const bricks = cascades.uniforms.size[0];
+    for (0..cascades.count()) |cascade| {
+        const list_key = cascades.listKey(@intCast(cascade), reach, source);
+        if (cascades.built[cascade]) |built| {
+            if (std.meta.eql(built, list_key)) continue;
+        }
+        cascades.building = .{ @intCast(cascade), 0, 0, 0 };
+        for (mode.list_kernels, list_steps) |list_kernel, step| {
+            try mode.dispatch(list_kernel, command_list, shared, frame, list_kernel.mode_kernel.kernel.groupCount(switch (step.over) {
+                .bricks => .{ bricks, bricks, bricks },
+                .spheres => .{ counts[0], 1, 1 },
+            }));
+        }
+        cascades.built[cascade] = list_key;
+        try laps.end(command_list, "light: sphere lists");
+    }
+}
+
+/// The bench frame's position of `world`, planet-centred metres
+/// (shaders/clouds/bench_volume.slang's `to_bench`).
+fn toBench(bench: *const uniforms.CloudBenchUniforms, world: [4]f32) [3]f32 {
+    var u: [3]f32 = undefined;
+    for (&u, world[0..3], bench.origin[0..3]) |*at, w, origin| at.* = (w - origin) / bench.origin[3];
+    return .{
+        bench.turn[0] * u[0] + bench.turn[1] * u[2] + bench.turn[2],
+        u[1],
+        bench.turn[0] * u[2] - bench.turn[1] * u[0] + bench.turn[3],
+    };
 }
 
 /// Writes the sphere-graph light's solve as the last frame left it, for validation.
@@ -728,12 +793,14 @@ fn dispatch(
                 .graph_deposits, .graph_deposits_target => .{ .buffer = mode.graph.deposits },
                 .graph_solution => .{ .buffer = mode.graph.solution[mode.graph.latest] },
                 .graph_solution_target => .{ .buffer = mode.graph.solution[mode.graph.latest ^ 1] },
-                .graph_lists, .graph_lists_target => .{ .buffer = mode.graph.lists },
                 .graph_sun_table => .{ .texture = mode.graph.sun_tables[@intFromBool(mode.graph.exchange_through)] },
                 .graph_series, .graph_series_target => .{ .texture = mode.graph.series },
             };
             bindings.appendAssumeCapacity(.{ .param = param, .resource = resource });
         }
+    }
+    inline for (comptime std.enums.values(Cascades.Global)) |global| {
+        if (kernel.cascade_params.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.cascades.resource(global) });
     }
     try kernel.mode_kernel.dispatchGroups(command_list, shared, frame, bindings.items, groups);
 }
@@ -742,6 +809,13 @@ fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
     try kernel.checkLayout(uniforms.CloudBenchUniforms, "bench");
     var params: Params = undefined;
     inline for (comptime std.enums.values(Global)) |global| params.set(global, try kernel.paramOptional(@tagName(global)));
+    return params;
+}
+
+fn findCascadeParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!CascadeParams {
+    var params: CascadeParams = undefined;
+    inline for (comptime std.enums.values(Cascades.Global)) |global| params.set(global, try kernel.paramOptional(@tagName(global)));
+    if (params.get(.cascades) != null) try kernel.checkLayout(Cascades.Uniforms, "cascades");
     return params;
 }
 

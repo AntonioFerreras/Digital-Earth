@@ -5,7 +5,6 @@
 //     measure_rates   the sun's deposit at each of the cells' deposit points
 //     gather_deposits each cell's deposit, summed over its points, and the sky's light on it
 //     sweep           one block-Jacobi sweep over the cells, as many times as the frame sweeps
-//     list_spheres    the grid of sphere lists the view's march reads the solve by
 //
 // A cell's equations, one per monomial of its field, balance the light deposited in it
 // against what diffuses through its volume, what passes the faces it shares with the
@@ -47,7 +46,6 @@ StructuredBuffer<float4> graph_faces;
 StructuredBuffer<float4> graph_exchange;
 RWStructuredBuffer<float4> graph_deposits_target;
 RWStructuredBuffer<float4> graph_solution_target;
-RWStructuredBuffer<uint> graph_lists_target;
 [format("r32f")]
 RWTexture2D<float> graph_series_target;
 
@@ -199,60 +197,6 @@ void sweep(uint3 thread: SV_DispatchThreadID)
         }
     }
     graph_solution_target[GRAPH_UNKNOWNS * cell + row] = solved;
-}
-
-// A cell's list: every sphere that holds a point of the cell lies within half its
-// diagonal of its centre, and the sphere nearest any of its points within a whole
-// diagonal of the one nearest its centre, as a sphere's distance changes no faster
-// than the point moves. With CLOUD_BENCH_GRAPH_BLEND_ACROSS the spheres a transport
-// mean free path farther than the nearest count too.
-[shader("compute")]
-[numthreads(4, 4, 4)]
-void list_spheres(uint3 thread: SV_DispatchThreadID)
-{
-    uint3 cells = graph.grid_cells.xyz;
-    if (any(thread >= cells))
-        return;
-    uint count = graph.counts.x;
-    float edge = graph.grid_origin.w;
-    float3 centre = graph.grid_origin.xyz + (float3(thread) + 0.5) * edge;
-    float half_diagonal = 0.5 * sqrt(3.0) * edge;
-    float least = FLOAT_MAX;
-    for (uint i = 0; i < count; i++)
-    {
-        float4 sphere = graph_spheres[i];
-        if (sphere_solved(i))
-            least = min(least, distance(centre, sphere.xyz) - sphere.w);
-    }
-    float reach = max(least + 2.0 * half_diagonal, half_diagonal);
-    if ((bench.options.z & CLOUD_BENCH_GRAPH_BLEND_ACROSS) != 0)
-        reach = least + 2.0 * half_diagonal + 1.0 / graph_transport();
-    // By rising distance, so that a list too short for a crowded cell drops its
-    // farthest.
-    float gaps[GRAPH_LIST_LENGTH] = {};
-    uint members[GRAPH_LIST_LENGTH] = {};
-    uint length = 0;
-    for (uint i = 0; i < count; i++)
-    {
-        float4 sphere = graph_spheres[i];
-        float gap = distance(centre, sphere.xyz) - sphere.w;
-        if (!sphere_solved(i) || gap > reach)
-            continue;
-        uint slot = min(length, GRAPH_LIST_LENGTH - 1);
-        if (length == GRAPH_LIST_LENGTH && gap >= gaps[slot])
-            continue;
-        for (; slot > 0 && gaps[slot - 1] > gap; slot--)
-        {
-            gaps[slot] = gaps[slot - 1];
-            members[slot] = members[slot - 1];
-        }
-        gaps[slot] = gap;
-        members[slot] = i;
-        length = min(length + 1, GRAPH_LIST_LENGTH);
-    }
-    uint first = GRAPH_LIST_LENGTH * (thread.x + cells.x * (thread.y + cells.y * thread.z));
-    for (uint slot = 0; slot < GRAPH_LIST_LENGTH; slot++)
-        graph_lists_target[first + slot] = slot < length ? members[slot] : NO_SPHERE;
 }
 
 // Texel `thread` of `graph_series`: the forward series from its second term on, the

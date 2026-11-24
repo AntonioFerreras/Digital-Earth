@@ -37,7 +37,8 @@ cold: bool,
 transport: f64,
 depth_cap: f64,
 exchange_through: bool,
-lists: gpu.Buffer,
+/// Counts the times the spheres or their cells have changed.
+generation: u64,
 /// The sun's correction for the `walls` exchange, then for `through`.
 sun_tables: [2]gpu.Texture,
 series: gpu.Texture,
@@ -55,11 +56,7 @@ const sphere_count_max = 1024;
 const faces_per_cell = 48;
 const exchanges_per_cell = 96;
 const points_per_sphere = 3072;
-/// GRAPH_LIST_LENGTH in shaders/clouds/sphere_graph.slang.
-const list_length = 16;
 pub const unknowns = SphereCells.unknown_rows;
-/// Cells per axis of the grid of sphere lists at most.
-const grid_cells_max = 96;
 /// TABLE_NODES in shaders/clouds/sphere_light.slang.
 const table_nodes = 24;
 /// The sun's correction per exchange, written by python/clouds/sphere_graph_table.py:
@@ -109,8 +106,6 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
     errdefer solution_a.deinit();
     const solution_b = try initBuffer(device, cell_count * unknowns, [4]f32, solved, "sphere graph solution");
     errdefer solution_b.deinit();
-    const lists = try initBuffer(device, grid_cells_max * grid_cells_max * grid_cells_max * list_length, u32, written, "sphere graph lists");
-    errdefer lists.deinit();
     var sun_tables: [2]gpu.Texture = undefined;
     var uploaded_tables: usize = 0;
     errdefer for (sun_tables[0..uploaded_tables]) |table| table.deinit();
@@ -143,19 +138,18 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
         .transport = 0,
         .depth_cap = 0,
         .exchange_through = false,
-        .lists = lists,
+        .generation = 0,
         .sun_tables = sun_tables,
         .series = series,
         .series_baked = false,
         .placed = undefined,
-        .shared = .{ .counts = @splat(0), .grid_origin = @splat(0), .grid_cells = @splat(1) },
+        .shared = .{ .counts = @splat(0) },
     };
 }
 
 pub fn deinit(graph: *SphereGraph) void {
     graph.series.deinit();
     for (graph.sun_tables) |table| table.deinit();
-    graph.lists.deinit();
     for (graph.solution) |solution| solution.deinit();
     graph.deposits.deinit();
     graph.rates.deinit();
@@ -208,9 +202,8 @@ fn benchPosition(volume: *const uniforms.CloudBenchVolumeUniforms, scale: f32, q
 
 /// Places `clusters`' spheres in the bench frame and, where they have moved or the
 /// cloud's transport extinction per bench unit or the cells' cap or `exchange_through`
-/// has changed, builds their cells anew, uploads both and clears the unknowns; and
-/// sizes the grid of sphere lists over the volumes' boxes. Spheres past
-/// `sphere_count_max` are left out.
+/// has changed, builds their cells anew, uploads both and clears the unknowns. Spheres
+/// past `sphere_count_max` are left out.
 pub fn place(
     graph: *SphereGraph,
     gpa: std.mem.Allocator,
@@ -223,29 +216,13 @@ pub fn place(
 ) (gpu.Error || std.mem.Allocator.Error)!void {
     var placed: [sphere_count_max][4]f32 = undefined;
     var count: u32 = 0;
-    var radius_min: f32 = std.math.floatMax(f32);
-    var low: [3]f32 = @splat(std.math.floatMax(f32));
-    var high: [3]f32 = @splat(-std.math.floatMax(f32));
     for (clusters) |cluster| {
         for (cluster.spheres) |sphere| {
             if (count == sphere_count_max) break;
             const radius = cluster.scale * sphere[3];
             const centre = benchPosition(&cluster.volume, cluster.scale, sphere[0..3].*);
             placed[count] = .{ centre[0], centre[1], centre[2], radius };
-            radius_min = @min(radius_min, radius);
             count += 1;
-        }
-        // The grid's corners as placed, which its minimum corner is scaled to already.
-        const volume = cluster.volume;
-        for (0..8) |bits| {
-            var corner: [3]f32 = undefined;
-            for (&corner, volume.grid_min[0..3], volume.grid_size[0..3], 0..) |*at, min, voxels, axis| {
-                at.* = min + if (bits >> @intCast(axis) & 1 != 0) @as(f32, @floatFromInt(voxels)) * volume.grid_min[3] else 0;
-            }
-            for (&low, &high, benchPosition(&volume, 1, corner)) |*l, *h, at| {
-                l.* = @min(l.*, at);
-                h.* = @max(h.*, at);
-            }
         }
     }
     var laps: Laps = .start(io);
@@ -284,6 +261,7 @@ pub fn place(
         @memset(zeros, 0);
         if (zeros.len > 0) try graph.solution[graph.latest].upload(device, 0, zeros);
         graph.cold = true;
+        graph.generation += 1;
         graph.placed = placed;
         graph.transport = transport;
         graph.depth_cap = depth_cap;
@@ -294,18 +272,7 @@ pub fn place(
         var text: [Laps.text_len]u8 = undefined;
         log.info("{d} cells of {d} spheres, {d} faces, {d} exchanges, {d} deposit points: {s}", .{ cells.cells.len, count, cells.faces.len, cells.exchange.len, cells.points.len, laps.write(&text) });
     }
-    var extent_max: f32 = 0;
-    for (low, high) |l, h| extent_max = @max(extent_max, h - l);
-    // Cells half as wide as the smallest sphere, at which the default cloud's longest
-    // list takes 14 of the lists' 16 places.
-    const edge = @max(0.5 * radius_min, extent_max / grid_cells_max);
-    var cells: [4]u32 = @splat(0);
-    for (cells[0..3], low, high) |*n, l, h| n.* = std.math.clamp(@as(u32, @intFromFloat(@ceil((h - l) / edge))), 1, grid_cells_max);
-    graph.shared = .{
-        .counts = .{ count, cell_count, 0, point_count },
-        .grid_origin = .{ low[0], low[1], low[2], edge },
-        .grid_cells = cells,
-    };
+    graph.shared = .{ .counts = .{ count, cell_count, 0, point_count } };
 }
 
 /// Writes the solve as the last frame left it to `path`, for validation

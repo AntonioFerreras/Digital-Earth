@@ -75,8 +75,6 @@ public static const uint CELL_SOLVE = 1;
 public static const uint CELL_SKY = CELL_SOLVE + GRAPH_SUN_NUMBERS * GRAPH_ROW_VALUES;
 // Past the sky's rows, of its radiance's nine harmonics each.
 public static const uint GRAPH_CELL_STATICS = CELL_SKY + ((UNKNOWN_LEAVING + 1) * 9 + 3) / 4;
-public static const uint GRAPH_LIST_LENGTH = 16;
-public static const uint NO_SPHERE = 0xffffffff;
 public static const float SERIES_DEPTH_MAX = 90.0;
 // The transport extinction at unit density, per bench unit, which the solve takes the
 // whole cloud to have.

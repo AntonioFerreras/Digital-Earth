@@ -184,11 +184,6 @@ public struct SphereGraphUniforms {
     // x: the solved spheres; y: their cells; z: unused; w: the points the sun's deposit
     // is measured at.
     public uint4 counts;
-    // xyz: the minimum corner of the grid of sphere lists, bench frame; w: its cells'
-    // edge.
-    public float4 grid_origin;
-    // xyz: its cells per axis; w: unused.
-    public uint4 grid_cells;
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;

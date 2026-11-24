@@ -1,6 +1,6 @@
 // What the view's march reads of the sphere-graph light (clouds/sphere_graph.slang):
-// the solve's fluence at a point, by the grid of sphere lists; the sun's correction,
-// by its table; and the forward series.
+// the solve's fluence at a point, by the cascades' sphere lists
+// (clouds/sphere_lists.slang); the sun's correction, by its table; and the forward series.
 //
 // Importing this module declares their globals next to the solve's state's.
 
@@ -8,14 +8,12 @@ module sphere_light;
 
 import atmosphere.phase;
 import clouds.bench_volume;
+import clouds.sphere_lists;
 import clouds.sphere_graph;
 import common.constants;
 import shared.bindings;
 import shared.uniforms;
 
-// Per cell of the grid, GRAPH_LIST_LENGTH spheres, nearest first, NO_SPHERE after the
-// last: every sphere that holds a point of the cell, and the nearest to any.
-public StructuredBuffer<uint> graph_lists;
 // The sun's correction over its four inputs, each on TABLE_NODES nodes: the transport
 // depths towards the sun along x and past the point along y, the solve's value along
 // z within a slab, and its slope from slab to slab.
@@ -29,14 +27,6 @@ public static const uint TABLE_NODES = 24;
 // A point outside every sphere reads the nearest one's light this far in from
 // its surface, in radii.
 static const float SNAP_RADIUS = 0.995;
-
-
-uint list_first(float3 pos)
-{
-    uint3 cells = graph.grid_cells.xyz;
-    uint3 cell = uint3(clamp((pos - graph.grid_origin.xyz) / graph.grid_origin.w, 0.0, float3(cells - 1)));
-    return GRAPH_LIST_LENGTH * (cell.x + cells.x * (cell.y + cells.y * cell.z));
-}
 
 // Sphere `index`'s fluence at `pos`, a point it holds, and its derivative along each
 // axis: its cells' fields blended, every cell whose site is within two transport mean
@@ -88,16 +78,15 @@ public float4 graph_fluence(float3 pos, float transport, out float4 gradient[3])
 {
     for (uint axis = 0; axis < 3; axis++)
         gradient[axis] = 0.0;
-    uint first = list_first(pos);
+    SphereList list = SphereList(pos);
     bool held = false;
     float least_gap = FLOAT_MAX;
     float4 nearest = 0.0;
-    for (uint slot = 0; slot < GRAPH_LIST_LENGTH; slot++)
+    for (uint slot = 0; slot < list.count; slot++)
     {
-        uint index = graph_lists[first + slot];
-        if (index == NO_SPHERE)
+        float4 sphere = graph_spheres[cascade_lists[list.first + slot]];
+        if (list.gap_least(sphere) > least_gap)
             break;
-        float4 sphere = graph_spheres[index];
         float gap = distance(pos, sphere.xyz) - sphere.w;
         held = held || gap < 0.0;
         if (gap < least_gap)
@@ -113,16 +102,18 @@ public float4 graph_fluence(float3 pos, float transport, out float4 gradient[3])
     {
         // A sphere left out of the solve, or the surface's displacement, holds it.
         pos = nearest.xyz + SNAP_RADIUS * nearest.w * normalize(pos - nearest.xyz);
-        first = list_first(pos);
+        list = SphereList(pos);
     }
+    // No sphere whose surface lies farther than this from `pos` has a weight.
+    float gap_most = across ? least_gap + 1.0 / transport : 0.0;
     float4 fluence = 0.0;
     float weights = 0.0;
-    for (uint slot = 0; slot < GRAPH_LIST_LENGTH; slot++)
+    for (uint slot = 0; slot < list.count; slot++)
     {
-        uint index = graph_lists[first + slot];
-        if (index == NO_SPHERE)
-            break;
+        uint index = cascade_lists[list.first + slot];
         float4 sphere = graph_spheres[index];
+        if (list.gap_least(sphere) > gap_most)
+            break;
         float3 d = pos - sphere.xyz;
         float3 at = pos;
         float weight;
