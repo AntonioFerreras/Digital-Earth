@@ -711,7 +711,17 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     const transport: f32 = @floatCast(transportShare() * bench.medium[0] * bench.origin[3]);
     const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
     const laps = &mode.laps;
+    mode.cascades.follow(toBench(bench, frame.uniforms.camera_position));
+    var reach: f32 = 0;
+    for (mode.volumes) |volume| reach = @max(reach, volume.scale * ProceduralCloud.margin * ProceduralCloud.unit);
+    mode.cascades.uniforms.edge[1] = reach;
+    var source: Cascades.ListKey.Source = .{ .spheres = graph.generation, .measured = true, .transport = transport, .blend_across = flags.graph_blend_across };
     if (try graph.place(mode.device, clusters[0..mode.volumes.len], transport, @bitCast(bench.graph[2]), flags.graph_exchange_through)) {
+        mode.cascades.uniforms.bounds_low[0..3].* = graph.bounds[0];
+        mode.cascades.uniforms.bounds_high[0..3].* = graph.bounds[1];
+        // The cells' kernels find a sphere's neighbours by the lists.
+        source.measured = false;
+        try mode.listSpheres(command_list, shared, frame, source);
         for (mode.cell_kernels, cell_steps) |cell_kernel, step| {
             switch (step.over) {
                 .once => try mode.dispatch(cell_kernel, command_list, shared, frame, .{ 1, 1, 1 }),
@@ -721,7 +731,9 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
             try laps.end(command_list, step.lap);
         }
         graph.cellsBuilt();
+        source = .{ .spheres = graph.generation, .measured = true, .transport = transport, .blend_across = flags.graph_blend_across };
     }
+    try mode.listSpheres(command_list, shared, frame, source);
     if (!graph.series_baked) {
         try mode.dispatch(mode.graph_series, command_list, shared, frame, mode.graph_series.mode_kernel.kernel.groupCount(.{ SphereGraph.series_size[0], SphereGraph.series_size[1], 1 }));
         graph.series_baked = true;
@@ -738,28 +750,27 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     }
     graph.cold = false;
     try laps.end(command_list, "light: sweeps");
+}
 
+/// Builds the sphere lists of every cascade whose own were built of something else than
+/// it holds now and `source`.
+fn listSpheres(mode: *CloudBench, command_list: gpu.CommandList, shared: *const Renderer.Shared, frame: *const Renderer.Frame, source: Cascades.ListKey.Source) gpu.Error!void {
     const cascades = &mode.cascades;
-    cascades.follow(toBench(bench, frame.uniforms.camera_position));
-    var reach: f32 = 0;
-    for (mode.volumes) |volume| reach = @max(reach, volume.scale * ProceduralCloud.margin * ProceduralCloud.unit);
-    cascades.uniforms.edge[1] = reach;
-    const source: Cascades.ListKey.Source = .{ .spheres = graph.generation, .transport = @floatCast(transport), .blend_across = flags.graph_blend_across };
     const bricks = cascades.uniforms.size[0];
     for (0..cascades.count()) |cascade| {
-        const list_key = cascades.listKey(@intCast(cascade), reach, source);
+        const list_key = cascades.listKey(@intCast(cascade), cascades.uniforms.edge[1], source);
         if (cascades.built[cascade]) |built| {
             if (std.meta.eql(built, list_key)) continue;
         }
-        cascades.building = .{ @intCast(cascade), 0, 0, 0 };
+        cascades.building = .{ @intCast(cascade), @intFromBool(source.measured), 0, 0 };
         for (mode.list_kernels, list_steps) |list_kernel, step| {
             try mode.dispatch(list_kernel, command_list, shared, frame, list_kernel.mode_kernel.kernel.groupCount(switch (step.over) {
                 .bricks => .{ bricks, bricks, bricks },
-                .spheres => .{ counts[0], 1, 1 },
+                .spheres => .{ mode.graph.shared.counts[0], 1, 1 },
             }));
         }
         cascades.built[cascade] = list_key;
-        try laps.end(command_list, "light: sphere lists");
+        try mode.laps.end(command_list, "light: sphere lists");
     }
 }
 

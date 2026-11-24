@@ -1,9 +1,12 @@
 // The sphere lists of the clouds' cascades (clouds/cascade_grid.slang), built a cascade at
-// a time by src/render/clouds/Cascades.zig: per brick the spheres the light's read
+// a time by src/render/clouds/Cascades.zig: per brick every sphere that holds a point
+// of it, which a ray through the brick may meet, and the spheres the light's read
 // blends anywhere in it (clouds/sphere_light.slang), of any number. A sphere visits
 // the bricks about it three times: to leave each the gap to the nearest sphere, to be
 // counted in those that list it, and, once each brick has claimed a range of the
-// lists' elements for its count, to fill its place in it.
+// lists' elements for its count, to fill its place in it. Before the light's cells are
+// measured no sphere is known to have one, and a list holds the spheres that reach its
+// brick alone, as the cells' kernels need them.
 
 import clouds.bench_volume;
 import clouds.cascade_grid;
@@ -14,7 +17,7 @@ import shared.uniforms;
 
 struct ListUniforms
 {
-    // x: the cascade being built.
+    // x: the cascade being built; y: whether the light's cells are measured.
     uint4 build;
 };
 
@@ -115,11 +118,26 @@ void clear_bricks(uint3 thread: SV_DispatchThreadID)
         cascade_cursors[cascade] = 0;
 }
 
+// Whether `sphere` holds a point of `brick`.
+bool reaches(int3 brick, uint cascade, float4 sphere)
+{
+    float edge = brick_edge(cascade);
+    float3 low = float3(brick) * edge;
+    float3 d = sphere.xyz - clamp(sphere.xyz, low, low + edge);
+    return dot(d, d) <= sphere.w * sphere.w;
+}
+
+// Whether sphere `index` is known to have a cell to solve.
+bool solved(uint index)
+{
+    return lists.build.y != 0 && sphere_solved(index);
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void near_spheres(uint3 thread: SV_DispatchThreadID)
 {
-    if (thread.x >= graph.counts.x || !sphere_solved(thread.x))
+    if (thread.x >= graph.counts.x || !solved(thread.x))
         return;
     uint cascade = lists.build.x;
     float4 sphere = graph_spheres[thread.x];
@@ -143,31 +161,38 @@ bool listed(float gap, float least, uint cascade)
     return least != FLOAT_MAX && gap <= list_reach(least, cascade);
 }
 
-// The span of the bricks that may list a sphere.
-Span list_span(float4 sphere, uint cascade)
+// The span of the bricks that may list a sphere: one with a cell wherever the read may
+// blend it, one without where it reaches.
+Span list_span(float4 sphere, uint cascade, bool blended)
 {
-    return Span(sphere, list_reach(gap_bound(cascade), cascade), cascade);
+    return Span(sphere, blended ? list_reach(gap_bound(cascade), cascade) : half_diagonal(cascade), cascade);
+}
+
+// Whether `brick` lists `sphere`.
+bool lists_sphere(int3 brick, uint cascade, float4 sphere, bool blended)
+{
+    float least = ordered(cascade_scratch[SCRATCH_VALUES * local_slot(brick) + SCRATCH_GAP]);
+    return blended ? listed(gap_at(brick, cascade, sphere), least, cascade) : reaches(brick, cascade, sphere);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void count_spheres(uint3 thread: SV_DispatchThreadID)
 {
-    if (thread.x >= graph.counts.x || !sphere_solved(thread.x))
+    if (thread.x >= graph.counts.x)
         return;
     uint cascade = lists.build.x;
     uint size = cascades.size.x;
     float4 sphere = graph_spheres[thread.x];
-    Span span = list_span(sphere, cascade);
+    bool blended = solved(thread.x);
+    Span span = list_span(sphere, cascade, blended);
     for (int z = span.low.z; z < span.high.z; z++)
         for (int y = span.low.y; y < span.high.y; y++)
             for (int x = span.low.x; x < span.high.x; x++)
             {
                 int3 brick = int3(x, y, z);
-                uint slot = local_slot(brick);
-                float least = ordered(cascade_scratch[SCRATCH_VALUES * slot + SCRATCH_GAP]);
-                if (listed(gap_at(brick, cascade, sphere), least, cascade))
-                    InterlockedAdd(cascade_bricks_target[BRICK_VALUES * (size * size * size * cascade + slot) + BRICK_COUNT], 1);
+                if (lists_sphere(brick, cascade, sphere, blended))
+                    InterlockedAdd(cascade_bricks_target[BRICK_VALUES * (size * size * size * cascade + local_slot(brick)) + BRICK_COUNT], 1);
             }
 }
 
@@ -196,12 +221,13 @@ void claim_lists(uint3 thread: SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void fill_lists(uint3 thread: SV_DispatchThreadID)
 {
-    if (thread.x >= graph.counts.x || !sphere_solved(thread.x))
+    if (thread.x >= graph.counts.x)
         return;
     uint cascade = lists.build.x;
     uint size = cascades.size.x;
     float4 sphere = graph_spheres[thread.x];
-    Span span = list_span(sphere, cascade);
+    bool blended = solved(thread.x);
+    Span span = list_span(sphere, cascade, blended);
     for (int z = span.low.z; z < span.high.z; z++)
         for (int y = span.low.y; y < span.high.y; y++)
             for (int x = span.low.x; x < span.high.x; x++)
@@ -209,12 +235,11 @@ void fill_lists(uint3 thread: SV_DispatchThreadID)
                 int3 brick = int3(x, y, z);
                 uint slot = local_slot(brick);
                 uint entry = BRICK_VALUES * (size * size * size * cascade + slot);
-                float least = ordered(cascade_scratch[SCRATCH_VALUES * slot + SCRATCH_GAP]);
-                if (cascade_bricks_target[entry + BRICK_COUNT] == 0 || !listed(gap_at(brick, cascade, sphere), least, cascade))
+                if (cascade_bricks_target[entry + BRICK_COUNT] == 0 || !lists_sphere(brick, cascade, sphere, blended))
                     continue;
                 uint place;
                 InterlockedAdd(cascade_scratch[SCRATCH_VALUES * slot + SCRATCH_FILLED], 1, place);
-                cascade_lists_target[cascade_bricks_target[entry + BRICK_FIRST] + place] = thread.x;
+                cascade_lists_target[cascade_bricks_target[entry + BRICK_FIRST] + place] = thread.x | (blended ? 0 : LIST_UNSOLVED);
             }
 }
 
@@ -239,13 +264,13 @@ void sort_lists(uint3 thread: SV_DispatchThreadID)
     for (uint placed = 1; placed < count; placed++)
     {
         uint sphere = cascade_lists_target[first + placed];
-        float gap = gap_at(brick, cascade, graph_spheres[sphere]);
+        float gap = gap_at(brick, cascade, graph_spheres[sphere & LIST_SPHERE]);
         uint slot = placed;
         for (; slot > 0; slot--)
         {
             uint before = cascade_lists_target[first + slot - 1];
-            float gap_before = gap_at(brick, cascade, graph_spheres[before]);
-            if (gap_before < gap || (gap_before == gap && before < sphere))
+            float gap_before = gap_at(brick, cascade, graph_spheres[before & LIST_SPHERE]);
+            if (gap_before < gap || (gap_before == gap && (before & LIST_SPHERE) < (sphere & LIST_SPHERE)))
                 break;
             cascade_lists_target[first + slot] = before;
         }

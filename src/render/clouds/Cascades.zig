@@ -30,6 +30,8 @@ const scratch_values = 2;
 pub const Uniforms = extern struct {
     size: [4]u32,
     edge: [4]f32,
+    bounds_low: [4]f32,
+    bounds_high: [4]f32,
     firsts: [cascades_max][4]i32,
 };
 
@@ -51,8 +53,9 @@ pub const ListKey = struct {
     source: Source,
 
     pub const Source = struct {
-        /// Counts the spheres' changes.
+        /// Counts the spheres' changes, and whether their light's cells are measured.
         spheres: u64,
+        measured: bool,
         transport: f32,
         blend_across: bool,
     };
@@ -86,6 +89,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Error!Cascades {
         .uniforms = .{
             .size = .{ settings.bricks, settings.count, settings.list_capacity, 0 },
             .edge = .{ settings.edge, 0, 0, 0 },
+            .bounds_low = @splat(0),
+            .bounds_high = @splat(0),
             .firsts = @splat(@splat(0)),
         },
         .building = @splat(0),

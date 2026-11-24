@@ -17,7 +17,9 @@
 
 import atmosphere.phase;
 import clouds.bench_volume;
+import clouds.cascade_grid;
 import clouds.sphere_graph;
+import clouds.sphere_lists;
 import common.constants;
 import common.geometry;
 import common.spherical_harmonics;
@@ -53,34 +55,39 @@ RWTexture2D<float> graph_series_target;
 static const uint SERIES_MOMENTS = 256;
 static const uint SERIES_TERMS = 80;
 
-// The length of the spheres' union along the ray from `pos`: the intervals the ray
-// spends in each, merged from the nearest on.
-float union_chord(float3 pos, float3 dir, uint count)
+// The length of the spheres' union along the ray from `pos`: the stretches the ray
+// spends in each, merged from the nearest on, a brick of the cascades at a time. A
+// sphere is among those of the brick the ray enters it in.
+float union_chord(float3 pos, float3 dir)
 {
     float reach = 0.0;
     float chord = 0.0;
-    for (uint merged = 0; merged < count; merged++)
+    BrickWalk walk = BrickWalk(pos, dir, 0.0);
+    while (walk.next())
     {
-        float start = FLOAT_MAX;
-        float stop = 0.0;
-        for (uint j = 0; j < count; j++)
+        for (uint merged = 0; merged < walk.count; merged++)
         {
-            float4 sphere = graph_spheres[j];
-            float2 hit = ray_sphere(pos - sphere.xyz, dir, sphere.w);
-            // A miss lies behind as well.
-            if (hit.y <= reach)
-                continue;
-            float entry = max(hit.x, reach);
-            if (entry < start || (entry == start && hit.y > stop))
+            float start = FLOAT_MAX;
+            float stop = 0.0;
+            for (uint k = 0; k < walk.count; k++)
             {
-                start = entry;
-                stop = hit.y;
+                float4 sphere = graph_spheres[cascade_lists[walk.first + k] & LIST_SPHERE];
+                float2 hit = ray_sphere(pos - sphere.xyz, dir, sphere.w);
+                // A miss lies behind as well.
+                if (hit.y <= reach)
+                    continue;
+                float entry = max(hit.x, reach);
+                if (entry <= walk.exit && (entry < start || (entry == start && hit.y > stop)))
+                {
+                    start = entry;
+                    stop = hit.y;
+                }
             }
+            if (start == FLOAT_MAX)
+                break;
+            chord += stop - start;
+            reach = stop;
         }
-        if (start == FLOAT_MAX)
-            break;
-        chord += stop - start;
-        reach = stop;
     }
     return chord;
 }
@@ -113,7 +120,7 @@ void measure_chords(uint3 thread: SV_DispatchThreadID)
         return;
     float3 sun = bench_sun_direction();
     SunLine line = SunLine(graph_spheres[sphere], sun, thread.x % lines, lines);
-    graph_chords_target[thread.x] = union_chord(line.foot + line.half * sun, sun, graph.counts.x);
+    graph_chords_target[thread.x] = union_chord(line.foot + line.half * sun, sun);
 }
 
 // The Gauss-Legendre rule of 8 nodes over [-1, 1]: x a node, y its weight.

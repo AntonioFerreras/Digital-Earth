@@ -20,6 +20,9 @@ public struct CascadeUniforms
     // x: the edge of cascade 0's bricks, in the frame the spheres are in; y: how far
     // from a sphere's surface the cloud's own may lie.
     public float4 edge;
+    // xyz: the least and the greatest corner of a box that holds every sphere.
+    public float4 bounds_low;
+    public float4 bounds_high;
     // Per cascade, xyz: its first brick along each axis, in its own lattice.
     public int4 firsts[CASCADES_MAX];
 };
@@ -31,6 +34,10 @@ public ConstantBuffer<CascadeUniforms> cascades;
 public static const uint BRICK_VALUES = 2;
 public static const uint BRICK_FIRST = 0;
 public static const uint BRICK_COUNT = 1;
+// A list's element: a sphere, with LIST_UNSOLVED set where it has no cell to solve, so
+// that the light's read passes it by.
+public static const uint LIST_UNSOLVED = 0x80000000;
+public static const uint LIST_SPHERE = 0x7fffffff;
 
 public float brick_edge(uint cascade)
 {
@@ -79,3 +86,19 @@ public uint cascade_at(float3 pos)
     }
     return NO_CASCADE;
 }
+
+// The bricks of `cascade` that the box from `low` to `high` meets: the first along each
+// axis, and one past the last.
+public struct BrickSpan
+{
+    public int3 low;
+    public int3 high;
+
+    public __init(float3 box_low, float3 box_high, uint cascade)
+    {
+        float edge = brick_edge(cascade);
+        int3 first = cascades.firsts[cascade].xyz;
+        low = max(int3(floor(box_low / edge)), first);
+        high = min(int3(floor(box_high / edge)) + 1, first + int(cascades.size.x));
+    }
+};

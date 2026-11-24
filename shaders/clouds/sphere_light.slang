@@ -8,6 +8,7 @@ module sphere_light;
 
 import atmosphere.phase;
 import clouds.bench_volume;
+import clouds.cascade_grid;
 import clouds.sphere_lists;
 import clouds.sphere_graph;
 import common.constants;
@@ -84,9 +85,12 @@ public float4 graph_fluence(float3 pos, float transport, out float4 gradient[3])
     float4 nearest = 0.0;
     for (uint slot = 0; slot < list.count; slot++)
     {
-        float4 sphere = graph_spheres[cascade_lists[list.first + slot]];
+        uint listed = cascade_lists[list.first + slot];
+        float4 sphere = graph_spheres[listed & LIST_SPHERE];
         if (list.gap_least(sphere) > least_gap)
             break;
+        if ((listed & LIST_UNSOLVED) != 0)
+            continue;
         float gap = distance(pos, sphere.xyz) - sphere.w;
         held = held || gap < 0.0;
         if (gap < least_gap)
@@ -111,9 +115,11 @@ public float4 graph_fluence(float3 pos, float transport, out float4 gradient[3])
     for (uint slot = 0; slot < list.count; slot++)
     {
         uint index = cascade_lists[list.first + slot];
-        float4 sphere = graph_spheres[index];
+        float4 sphere = graph_spheres[index & LIST_SPHERE];
         if (list.gap_least(sphere) > gap_most)
             break;
+        if ((index & LIST_UNSOLVED) != 0)
+            continue;
         float3 d = pos - sphere.xyz;
         float3 at = pos;
         float weight;

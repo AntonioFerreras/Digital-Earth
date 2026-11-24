@@ -23,10 +23,14 @@
 // here and solved for the cell's own unknowns, so that a sweep only adds up what the
 // frame and the other cells give them. Every kernel but the first runs a thread to a
 // sphere or to a cell, which alone writes what is its own; a list of any length is
-// counted by its thread, which then claims its range of the list's buffer.
+// counted by its thread, which then claims its range of the list's buffer. A sphere
+// finds the others by the cascades' bricks (clouds/sphere_lists.slang), which list
+// every sphere that reaches them before the cells are measured.
 
 import clouds.bench_volume;
+import clouds.cascade_grid;
 import clouds.sphere_graph;
+import clouds.sphere_lists;
 import common.constants;
 import common.geometry;
 import common.spherical_harmonics;
@@ -320,6 +324,53 @@ bool overlaps(float4 a, float4 b)
     return dot(between, between) < reach * reach;
 }
 
+// A point both `own` and `other` hold: midway through their overlap along the line
+// between their centres, the same from either.
+float3 shared_point(float4 own, float4 other)
+{
+    float3 between = other.xyz - own.xyz;
+    float apart = length(between);
+    if (!(apart > 0.0))
+        return own.xyz;
+    float along = 0.5 * (max(-own.w, apart - other.w) + min(own.w, apart + other.w));
+    return own.xyz + along / apart * between;
+}
+
+// The spheres whose balls overlap `sphere`'s, each found once, in the list of the brick
+// that holds the two's `shared_point`: counted, and with `fill` written from `first`
+// on, `count` of them at most.
+uint neighbours(uint sphere, bool fill, uint first, uint count)
+{
+    float4 placed = graph_spheres[sphere];
+    uint found = 0;
+    for (uint cascade = 0; cascade < cascades.size.y; cascade++)
+    {
+        BrickSpan span = BrickSpan(placed.xyz - placed.w, placed.xyz + placed.w, cascade);
+        for (int z = span.low.z; z < span.high.z; z++)
+            for (int y = span.low.y; y < span.high.y; y++)
+                for (int x = span.low.x; x < span.high.x; x++)
+                {
+                    int3 brick = int3(x, y, z);
+                    uint slot = BRICK_VALUES * brick_slot(cascade, brick);
+                    uint listed = cascade_bricks[slot + BRICK_COUNT];
+                    for (uint k = 0; k < listed; k++)
+                    {
+                        uint other = cascade_lists[cascade_bricks[slot + BRICK_FIRST] + k] & LIST_SPHERE;
+                        float4 beside = graph_spheres[other];
+                        if (other == sphere || !overlaps(placed, beside))
+                            continue;
+                        float3 both = shared_point(placed, beside);
+                        if (cascade_at(both) != cascade || any(brick_at(both, cascade) != brick))
+                            continue;
+                        if (fill && found < count)
+                            graph_neighbours_target[first + found] = other;
+                        found++;
+                    }
+                }
+    }
+    return found;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void list_neighbours(uint3 thread: SV_DispatchThreadID)
@@ -327,17 +378,9 @@ void list_neighbours(uint3 thread: SV_DispatchThreadID)
     uint sphere = thread.x;
     if (sphere >= graph.counts.x)
         return;
-    float4 placed = graph_spheres[sphere];
-    uint count = 0;
-    for (uint other = 0; other < graph.counts.x; other++)
-        count += other != sphere && overlaps(placed, graph_spheres[other]) ? 1 : 0;
+    uint count = neighbours(sphere, false, 0, 0);
     uint first = claim(COUNTER_NEIGHBOURS, count, graph.capacities.x);
-    uint filled = 0;
-    for (uint other = 0; other < graph.counts.x && filled < count; other++)
-    {
-        if (other != sphere && overlaps(placed, graph_spheres[other]))
-            graph_neighbours_target[first + filled++] = other;
-    }
+    neighbours(sphere, true, first, count);
     uint4 lists = graph_sphere_cells_target[sphere];
     graph_sphere_cells_target[sphere] = uint4(lists.xy, first, count);
 }
@@ -693,14 +736,21 @@ void measure_fans(uint3 thread: SV_DispatchThreadID)
                 {
                     // Out of every sphere: on to the next one entered, which no other
                     // holds at its surface.
+                    // It is among the spheres of the first brick whose stretch of the ray
+                    // it is entered in.
                     float nearest = FLOAT_MAX;
-                    for (uint other = 0; other < graph.counts.x; other++)
+                    BrickWalk walk = BrickWalk(origin, dir, t);
+                    while (owner == NO_SPHERE && walk.next())
                     {
-                        Crossed crossed = Crossed(graph_spheres[other], origin, dir);
-                        if (other != sphere.index && crossed.hit && crossed.entry >= t && crossed.entry < nearest)
+                        for (uint k = 0; k < walk.count; k++)
                         {
-                            nearest = crossed.entry;
-                            owner = other;
+                            uint other = cascade_lists[walk.first + k] & LIST_SPHERE;
+                            Crossed crossed = Crossed(graph_spheres[other], origin, dir);
+                            if (other != sphere.index && crossed.hit && crossed.entry >= t && crossed.entry <= walk.exit && crossed.entry < nearest)
+                            {
+                                nearest = crossed.entry;
+                                owner = other;
+                            }
                         }
                     }
                     if (owner == NO_SPHERE)

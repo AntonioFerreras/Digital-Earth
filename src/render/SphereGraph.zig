@@ -53,8 +53,10 @@ sun_tables: [2]gpu.Texture,
 series: gpu.Texture,
 /// Filled by the first frame that solves.
 series_baked: bool,
-/// The spheres as last uploaded, of which `shared.counts[0]` are in use.
+/// The spheres as last uploaded, of which `shared.counts[0]` are in use, and the least
+/// and the greatest corner of the box about them.
 placed: [sphere_count_max][4]f32,
+bounds: [2][3]f32,
 /// What the kernels share, as the shaders' `graph` holds it.
 shared: uniforms.SphereGraphUniforms,
 
@@ -190,6 +192,7 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
         .series = series,
         .series_baked = false,
         .placed = undefined,
+        .bounds = @splat(@splat(0)),
         .shared = .{
             .counts = .{ 0, cell_count_max, 0, 0 },
             .capacities = .{ sphere_count_max * neighbours_per_sphere, cell_count_max * faces_per_cell, cell_count_max * exchanges_per_cell, 0 },
@@ -288,6 +291,13 @@ pub fn place(graph: *SphereGraph, device: gpu.Device, clusters: []const Cluster,
         if (count > 0) try graph.spheres.upload(device, 0, std.mem.sliceAsBytes(placed[0..count]));
         graph.placed = placed;
         graph.shared.counts[0] = count;
+        graph.bounds = .{ @splat(std.math.floatMax(f32)), @splat(-std.math.floatMax(f32)) };
+        for (placed[0..count]) |sphere| {
+            for (&graph.bounds[0], &graph.bounds[1], sphere[0..3]) |*low, *high, centre| {
+                low.* = @min(low.*, centre - sphere[3]);
+                high.* = @max(high.*, centre + sphere[3]);
+            }
+        }
         spheres += 1;
     }
     const key: CellKey = .{ .spheres = spheres, .transport = transport, .depth_cap = depth_cap, .exchange_through = exchange_through };
