@@ -1,8 +1,7 @@
 // A procedural cloud's voxels made on the GPU by src/render/CloudShape.zig, a kernel
-// to each step of src/assets/ProceduralCloud.zig's `Noise.passes`: the spheres' union
-// with its creases rounded, then per pass of the billows the distance to the surface
-// the pass before left, the pass's noise about it, the noise's stretch and mean, and
-// the surface moved by it.
+// to each step: the spheres' union with its creases rounded, then per pass of the
+// billows the distance to the surface the pass before left, the pass's noise about it,
+// the noise's stretch and mean, and the surface moved by it.
 //
 // Lengths are in recipe units. The grid is cut into bricks, and a brick farther from
 // every sphere's surface than the passes can move the cloud's holds no surface: its
@@ -63,7 +62,7 @@ RWTexture3D<float> shape_to;
 // The pass's noise, NOT_IN_BAND past its reach.
 [format("r32f")]
 RWTexture3D<float> shape_noise;
-// The density as src/render/DensityAtlas.zig encodes it, from `shape.density_first` on.
+// The density as src/render/DensityAtlas.zig holds it, from `shape.density_first` on.
 [format("r8")]
 RWTexture3D<float> shape_density;
 // The majorants per cell, each walk level's grid from a slice of its own on.
@@ -94,7 +93,7 @@ static const float FLOAT_MIN = 1.175494351e-38;
 // line's taps, and one more than the bits a side takes of a packed pair.
 static const uint FAR = 4095;
 static const uint PAIR_BITS = 12;
-// src/render/DensityAtlas.zig's `steps`.
+// The steps of a density's root in its 8 bits.
 static const float DENSITY_STEPS = 255.0;
 
 uint brick_head(uint3 voxel)
@@ -267,7 +266,6 @@ void distance_line(uint3 voxel: SV_DispatchThreadID)
         shape_to[voxel] = pair(least.x, least.y);
 }
 
-// src/assets/ProceduralCloud.zig's `latticeHash`.
 uint lattice_hash(int3 cell, uint seed)
 {
     uint h = uint(cell.x) * 374761393u + uint(cell.y) * 668265263u + uint(cell.z) * 2246822519u + seed * 3266489917u;
@@ -282,7 +280,7 @@ static const float3 LATTICE_GRADIENTS[16] = {
     float3(1, 1, 0), float3(-1, 1, 0), float3(0, -1, 1), float3(0, -1, -1),
 };
 
-// Its `gradientNoise`, on a lattice that does not repeat.
+// Perlin's improved noise.
 float lattice_noise(float3 point, uint seed)
 {
     float3 lowest = floor(point);
@@ -300,7 +298,7 @@ float lattice_noise(float3 point, uint seed)
     return sum;
 }
 
-// Its `roundedCells`.
+// A hemisphere's profile about each cell's feature point: one rounded bump a cell.
 float rounded_cells(float3 point, uint seed)
 {
     int3 cell = int3(floor(point));
@@ -318,7 +316,9 @@ float rounded_cells(float3 point, uint seed)
     return sqrt(saturate(1.0 - nearest / shape.features.y));
 }
 
-// Its `billows`: the pass's noise at `point`.
+// The pass's noise at `point`: rounded puffs with sharp creases between them, after
+// Houdini's cloud billowy noise, folded gradient noise over the octaves blended with
+// rounded cells.
 float billows(float3 point)
 {
     float sum = 0.0;
@@ -493,8 +493,9 @@ void displace(uint3 voxel: SV_DispatchThreadID)
     // The transform measures between centres either side of the surface, which lies
     // half a voxel nearer; a surface through a voxel's centre covers half.
     float to_surface = distance - (distance < 0.0 ? -0.5 : 0.5) * shape.origin.w - shift;
-    // As the host's half float holds it.
+    // To half precision, which the majorants' cells hold.
     float density = f16tof32(f32tof16(saturate(0.5 - to_surface / shape.origin.w)));
+    // Never zero where there is cloud, so that what holds cloud keeps holding it.
     shape_density[shape.density_first.xyz + voxel] = density > 0.0 ? max(1.0, round(sqrt(density) * DENSITY_STEPS)) / DENSITY_STEPS : 0.0;
     // The distance has served; the steps after read the density itself here.
     shape_from[voxel] = density;
@@ -508,8 +509,9 @@ float half_above(float value)
 }
 
 // A cell's majorant: the most density in its voxels and those around them, which a
-// trilinear read anywhere in it stays below, as the decoded density has it
-// (src/render/DensityAtlas.zig's `decodedMajorant`, the cloud's largest density one).
+// trilinear read anywhere in it stays below, as the density's 8 bits hold it: a root
+// rounds up by at most a step, and the filter interpolates roots, whose square never
+// exceeds that of the largest.
 [shader("compute")]
 [numthreads(4, 4, 4)]
 void majorants(uint3 cell: SV_DispatchThreadID)

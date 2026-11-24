@@ -45,8 +45,6 @@ cloud_volumes: CloudVolumes = .{ ProceduralCloud.stem, "", "", "" },
 cloud_seeds: [scene.CloudBench.volume_count]u32 = @splat(42),
 /// Per slot, whether that cloud's surface has its billowy noise.
 cloud_billows: [scene.CloudBench.volume_count]bool = @splat(true),
-/// How every such cloud's billows displace its surface.
-cloud_noise: ProceduralCloud.Noise = .passes,
 /// The air between the two parts every such cloud is parted into about its middle,
 /// where they come nearest (ProceduralCloud.Cluster); in the recipe's units, a hundred
 /// metres each at the bench's scale. Zero leaves the cloud whole.
@@ -129,7 +127,7 @@ pub fn setCloudVolume(config: *Config, gpa: std.mem.Allocator, slot: u32, stem: 
 /// The cloud `cloud_volumes` names for `slot`, or none.
 pub fn cloudSource(config: Config, io: Io, slot: usize) ?Renderer.CloudSource {
     if (config.cloud_volumes[slot].len == 0) return null;
-    return .{ .io = io, .seed = config.cloud_seeds[slot], .billowy = config.cloud_billows[slot], .noise = config.cloud_noise, .gap = config.cloud_gap };
+    return .{ .io = io, .seed = config.cloud_seeds[slot], .billowy = config.cloud_billows[slot], .gap = config.cloud_gap };
 }
 
 /// Far above any real config; guards against loading an unrelated file.

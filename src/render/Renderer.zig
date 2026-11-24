@@ -61,7 +61,6 @@ const assert = std.debug.assert;
 const gpu = @import("../gpu.zig");
 const Luts = @import("../assets/Luts.zig");
 const EarthMaps = @import("../assets/EarthMaps.zig");
-const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const uniforms = @import("uniforms.zig");
 const scene = @import("scene.zig");
 const DebugMode = @import("DebugMode.zig");
@@ -159,9 +158,9 @@ pub const InputFile = struct {
     path: []const u8,
 };
 
-/// A `cloud_bench` volume: assets/ProceduralCloud.zig's for a seed, with its billows of
-/// `noise` or without. `gap` is ProceduralCloud.Cluster's, recipe units.
-pub const CloudSource = struct { io: std.Io, seed: u32, billowy: bool, noise: ProceduralCloud.Noise, gap: f32 };
+/// A `cloud_bench` volume: assets/ProceduralCloud.zig's for a seed, with its billows or
+/// without. `gap` is ProceduralCloud.Cluster's, recipe units.
+pub const CloudSource = struct { io: std.Io, seed: u32, billowy: bool, gap: f32 };
 
 /// The `cloud_bench` mode's volumes, each slot holding one or none.
 pub const CloudVolumes = [scene.CloudBench.volume_count]?CloudSource;

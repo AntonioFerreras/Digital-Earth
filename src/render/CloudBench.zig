@@ -17,19 +17,14 @@
 //! nothing.
 
 const std = @import("std");
-const assert = std.debug.assert;
 const gpu = @import("../gpu.zig");
-const CloudVolume = @import("../assets/CloudVolume.zig");
 const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
-const BillowTables = @import("../assets/BillowTables.zig");
-const ErosionTables = @import("../assets/ErosionTables.zig");
 const DensityAtlas = @import("DensityAtlas.zig");
 const uniforms = @import("uniforms.zig");
 const scene = @import("scene.zig");
 const ModeKernel = @import("ModeKernel.zig");
 const MultipleScatteringLut = @import("MultipleScatteringLut.zig");
 const SphereGraph = @import("SphereGraph.zig");
-const Laps = @import("../Laps.zig");
 const CloudShape = @import("CloudShape.zig");
 const BlueNoise = @import("BlueNoise.zig");
 const Renderer = @import("Renderer.zig");
@@ -69,7 +64,7 @@ volumes: []Volume,
 /// Every volume's density.
 density: DensityAtlas,
 /// Every volume's majorant grids at walk levels 0, 1 and 2, stacked along z where
-/// each volume's `majorant_firsts` places them.
+/// each volume's `uniforms.firsts` places them.
 majorants: gpu.Texture,
 /// The sky's march reads the atmosphere's table, rebaked when the preset changes.
 atmosphere: MultipleScatteringLut,
@@ -81,8 +76,6 @@ cloud_shadow_placeholder: gpu.Texture,
 accumulations: ?Accumulations,
 /// What the light was baked for.
 light_key: ?LightKey,
-/// The volumes' sources', which times what the host builds; null without a volume.
-io: ?std.Io,
 device: gpu.Device,
 reference_key: ?Key,
 /// The approximation also restarts with the scene's model constants, with which light
@@ -206,6 +199,7 @@ const sky_view_stride = 4;
 const sh_count = 16;
 /// The sun's irradiance, then the sky's harmonics.
 const sun_texels = 1 + sh_count;
+
 /// A volume on the GPU but for its density and majorants, which the bench packs with
 /// the other volumes'.
 const Volume = struct {
@@ -220,79 +214,12 @@ const Volume = struct {
     uniforms: uniforms.CloudBenchVolumeUniforms,
     /// The cloud's spheres in its own frame, unscaled.
     spheres: [][4]f32,
-    /// What the GPU makes its voxels of, where the host holds none of them.
-    shaped: ?Shaped,
 
-    const Shaped = struct { io: std.Io, seed: u32, billowy: bool };
-
-    /// Makes the volume of `slot` from `source`, its encoded density into `density` and
-    /// its majorant grids, which bound the decoded density, into `majorants`; where its
-    /// data starts is the bench's to set, as it packs every volume's.
-    fn init(
-        gpa: std.mem.Allocator,
-        slot: u32,
-        source: Renderer.CloudSource,
-        billow_tables: *const BillowTables,
-        erosion_tables: *const ErosionTables,
-        density: *DensityAtlas.Volume,
-        majorants: *[walk_levels]CellGrid,
-    ) InitError!Volume {
-        if (source.noise == .passes or !source.billowy) return initShaped(gpa, slot, source, density, majorants);
-        var laps: Laps = .start(source.io);
-        var cloud = ProceduralCloud.generate(gpa, source.io, source.seed, source.billowy, source.noise, source.gap, billow_tables, erosion_tables) catch |err| switch (err) {
-            // The renderer's thread is never canceled.
-            error.Canceled => unreachable,
-            error.OutOfMemory => |other| return other,
-        };
-        errdefer gpa.free(cloud.spheres);
-        defer gpa.free(cloud.bands);
-        defer cloud.volume.deinit(gpa);
-        const volume = &cloud.volume;
-        laps.end("density");
-        const encoded: DensityAtlas.Volume = try .init(gpa, volume.size, volume.density);
-        errdefer encoded.deinit(gpa);
-        laps.end("encode");
-        const decoded_majorant = try gpa.alloc(f16, volume.majorant.len);
-        defer gpa.free(decoded_majorant);
-        for (decoded_majorant, volume.majorant) |*bound, majorant| bound.* = encoded.decodedMajorant(majorant);
-        var made: usize = 0;
-        errdefer for (majorants[0..made]) |grid| gpa.free(grid.values);
-        for (majorants, 0..) |*grid, level| {
-            grid.* = try .initMajorants(gpa, volume.cells, decoded_majorant, @as(u32, 1) << @intCast(level));
-            made += 1;
-        }
-        laps.end("majorant levels");
-        density.* = encoded;
-        var text: [Laps.text_len]u8 = undefined;
-        log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}: {s}", .{ slot, source.seed, laps.write(&text) });
-        return .{
-            .slot = slot,
-            .grid = .{ .min_corner = volume.min_corner, .voxel = volume.voxel, .size = volume.size },
-            .scale = 1,
-            .uniforms = .{
-                .shift = @splat(0),
-                .turn = .{ 1, 0, 0, 0 },
-                .grid_min = .{ volume.min_corner[0], volume.min_corner[1], volume.min_corner[2], volume.voxel },
-                .grid_size = .{ volume.size[0], volume.size[1], volume.size[2], volume.cell },
-                .density = .{ 0, 0, 0, encoded.scale },
-                .firsts = @splat(0),
-            },
-            .spheres = cloud.spheres,
-            .shaped = null,
-        };
-    }
-
-    /// A procedural cloud whose voxels the GPU makes (CloudShape.zig): its spheres and
-    /// its grid, with every grid of values left for `CloudShape.bake` to fill.
-    fn initShaped(
-        gpa: std.mem.Allocator,
-        slot: u32,
-        procedural: Renderer.CloudSource,
-        density: *DensityAtlas.Volume,
-        majorants: *[walk_levels]CellGrid,
-    ) InitError!Volume {
-        const cluster: ProceduralCloud.Cluster = try .init(gpa, procedural.seed, 0, procedural.gap);
-        errdefer gpa.free(cluster.spheres);
+    /// The cloud of `source` for `slot`: its spheres and its grid, whose voxels
+    /// `CloudShape.bake` makes. Where its data starts is the bench's to set, as it packs
+    /// every volume's.
+    fn init(gpa: std.mem.Allocator, slot: u32, source: Renderer.CloudSource) std.mem.Allocator.Error!Volume {
+        const cluster: ProceduralCloud.Cluster = try .init(gpa, source.seed, source.gap);
         const size = cluster.size;
         const voxel = ProceduralCloud.voxel * ProceduralCloud.unit;
         var min_corner = cluster.origin;
@@ -300,10 +227,7 @@ const Volume = struct {
         for (cluster.spheres) |*sphere| {
             for (sphere) |*value| value.* *= ProceduralCloud.unit;
         }
-        const cells = coarserCells(size, CloudVolume.majorant_cell);
-        for (majorants, 0..) |*grid, level| grid.* = .{ .cells = coarserCells(cells, @as(u32, 1) << @intCast(level)), .values = &.{} };
-        density.* = .{ .size = size, .scale = 1, .texels = &.{} };
-        log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}, {d} spheres", .{ slot, procedural.seed, cluster.spheres.len });
+        log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}, {d} spheres", .{ slot, source.seed, cluster.spheres.len });
         return .{
             .slot = slot,
             .grid = .{ .min_corner = min_corner, .voxel = voxel, .size = size },
@@ -312,12 +236,11 @@ const Volume = struct {
                 .shift = @splat(0),
                 .turn = .{ 1, 0, 0, 0 },
                 .grid_min = .{ min_corner[0], min_corner[1], min_corner[2], voxel },
-                .grid_size = .{ size[0], size[1], size[2], CloudVolume.majorant_cell },
-                .density = .{ 0, 0, 0, 1 },
+                .grid_size = .{ size[0], size[1], size[2], CloudShape.brick_voxels },
+                .density = @splat(0),
                 .firsts = @splat(0),
             },
             .spheres = cluster.spheres,
-            .shaped = .{ .io = procedural.io, .seed = procedural.seed, .billowy = procedural.billowy },
         };
     }
 
@@ -383,8 +306,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     const device = shared.device;
     var named: u32 = 0;
     for (shared.cloud_volumes) |file| named += @intFromBool(file != null);
-    // The reference and the bakes that track through the volumes are compiled for
-    // their count.
+    // The reference is compiled for the volumes' count.
     var count_text: [16]u8 = undefined;
     const volume_args = [_][*:0]const u8{(std.mem.printSentinel(&count_text, "{d}", .{named}, 0) catch unreachable).ptr};
 
@@ -416,10 +338,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer graph_series.mode_kernel.deinit();
     const graph_march: BenchKernel = try .init(device, "modes/cloud_bench", "sphere_graph_main", &.{});
     errdefer graph_march.mode_kernel.deinit();
-    var billow_tables: BillowTables = try .init(gpa);
-    defer billow_tables.deinit(gpa);
-    var erosion_tables: ErosionTables = try .init(gpa);
-    defer erosion_tables.deinit(gpa);
     var graph: SphereGraph = try .init(device);
     errdefer graph.deinit();
     const atmosphere: MultipleScatteringLut = try .init(device);
@@ -479,62 +397,48 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
 
     const volumes = try gpa.alloc(Volume, named);
     errdefer gpa.free(volumes);
-    var encoded: [volume_count]DensityAtlas.Volume = undefined;
     var loaded: u32 = 0;
-    defer for (encoded[0..loaded]) |volume| volume.deinit(gpa);
     errdefer for (volumes[0..loaded]) |*volume| volume.deinit(gpa);
-    var majorant_grids: [volume_count][walk_levels]CellGrid = undefined;
-    defer for (majorant_grids[0..loaded]) |grids| for (grids) |grid| gpa.free(grid.values);
+    // Without a volume the shared textures hold an empty one, which nothing reads.
+    var sizes: [volume_count][3]u32 = @splat(.{ 1, 1, 1 });
     for (shared.cloud_volumes, 0..) |maybe_source, slot| {
         const source = maybe_source orelse continue;
-        volumes[loaded] = try .init(gpa, @intCast(slot), source, &billow_tables, &erosion_tables, &encoded[loaded], &majorant_grids[loaded]);
+        volumes[loaded] = try .init(gpa, @intCast(slot), source);
+        sizes[loaded] = volumes[loaded].grid.size;
         loaded += 1;
     }
     if (named == 0) log.warn("no cloud volume: the bench shows the sky alone; name " ++ ProceduralCloud.stem ++ " in the config's cloud_volumes", .{});
-    // Without a volume the shared resources hold an empty one, which nothing reads.
-    var empty_texel = [_]u8{0};
-    const empty: DensityAtlas.Volume = .{ .size = .{ 1, 1, 1 }, .scale = 1, .texels = &empty_texel };
+    const packed_sizes = sizes[0..@max(named, 1)];
     var origins: [volume_count][3]u32 = undefined;
-    const packed_volumes: []const DensityAtlas.Volume = if (named > 0) encoded[0..named] else &.{empty};
-    const density: DensityAtlas = try .init(device, packed_volumes, origins[0..packed_volumes.len]);
+    const density: DensityAtlas = try .init(device, packed_sizes, origins[0..packed_sizes.len]);
     errdefer density.deinit();
-    for (volumes, origins[0..named]) |*volume, origin| {
-        for (volume.uniforms.density[0..3], origin) |*first, texel| first.* = @floatFromInt(texel);
-    }
-    var empty_value = [_]f16{0};
-    const empty_grids = [_]CellGrid{.{ .cells = .{ 1, 1, 1 }, .values = &empty_value }};
-    var majorant_firsts: [volume_count * walk_levels]u32 = undefined;
-    const packed_grids: []const CellGrid = if (named > 0) @ptrCast(majorant_grids[0..named]) else &empty_grids;
-    const majorant_texture = try uploadGrids(gpa, device, packed_grids, majorant_firsts[0..packed_grids.len], "cloud bench majorants");
+    var majorant_firsts: [volume_count][walk_levels]u32 = undefined;
+    const majorant_texture = try initMajorants(device, packed_sizes, majorant_firsts[0..packed_sizes.len]);
     errdefer majorant_texture.deinit();
-    for (volumes, 0..) |*volume, index| {
-        for (volume.uniforms.firsts[0..walk_levels], majorant_firsts[index * walk_levels ..][0..walk_levels]) |*first, z| first.* = z;
+    for (volumes, origins[0..named], majorant_firsts[0..named]) |*volume, origin, firsts| {
+        for (volume.uniforms.density[0..3], origin) |*first, texel| first.* = @floatFromInt(texel);
+        volume.uniforms.firsts[0..walk_levels].* = firsts;
     }
-    var shape_kernels: ?CloudShape.Kernels = null;
+    var shape_kernels: ?CloudShape.Kernels = if (named > 0) try .init(device) else null;
     defer if (shape_kernels) |*kernels| kernels.deinit();
-    for (volumes, origins[0..named], 0..) |*volume, origin, index| {
-        if (volume.shaped) |shaped| {
-            if (shape_kernels == null) shape_kernels = try .init(device);
-            const recipe_spheres = try gpa.dupe([4]f32, volume.spheres);
-            defer gpa.free(recipe_spheres);
-            for (recipe_spheres) |*sphere| {
-                for (sphere) |*value| value.* /= ProceduralCloud.unit;
-            }
-            var recipe_origin = volume.grid.min_corner;
-            for (&recipe_origin) |*value| value.* /= ProceduralCloud.unit;
-            var shape: CloudShape = try .init(device, &shape_kernels.?, recipe_spheres, volume.grid.size, recipe_origin);
-            defer shape.deinit();
-            try shape.bake(shaped.io, shaped.seed, shaped.billowy, .{
-                .density = density.texture,
-                .density_first = origin,
-                .majorants = majorant_texture,
-                .majorant_firsts = majorant_firsts[index * walk_levels ..][0..walk_levels],
-            });
+    for (volumes, origins[0..named], majorant_firsts[0..named]) |*volume, origin, *firsts| {
+        const source = shared.cloud_volumes[volume.slot].?;
+        const recipe_spheres = try gpa.dupe([4]f32, volume.spheres);
+        defer gpa.free(recipe_spheres);
+        for (recipe_spheres) |*sphere| {
+            for (sphere) |*value| value.* /= ProceduralCloud.unit;
         }
+        var recipe_origin = volume.grid.min_corner;
+        for (&recipe_origin) |*value| value.* /= ProceduralCloud.unit;
+        var shape: CloudShape = try .init(device, &shape_kernels.?, recipe_spheres, volume.grid.size, recipe_origin);
+        defer shape.deinit();
+        try shape.bake(source.io, source.seed, source.billowy, .{
+            .density = density.texture,
+            .density_first = origin,
+            .majorants = majorant_texture,
+            .majorant_firsts = firsts,
+        });
     }
-    const io: ?std.Io = for (shared.cloud_volumes) |source| {
-        if (source) |found| break found.io;
-    } else null;
 
     return .{
         .kernel = kernel,
@@ -566,7 +470,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .cloud_shadow_placeholder = cloud_shadow_placeholder,
         .accumulations = null,
         .light_key = null,
-        .io = io,
         .device = device,
         .reference_key = null,
         .approximation_key = null,
@@ -721,7 +624,7 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     const bench = &frame.cloud_bench;
     const transport = transportShare() * bench.medium[0] * bench.origin[3];
     const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
-    try graph.place(std.heap.page_allocator, mode.io.?, mode.device, clusters[0..mode.volumes.len], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through);
+    try graph.place(std.heap.page_allocator, shared.cloud_volumes[mode.volumes[0].slot].?.io, mode.device, clusters[0..mode.volumes.len], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through);
     if (!graph.series_baked) {
         try mode.dispatch(mode.graph_series, command_list, shared, frame, mode.graph_series.mode_kernel.kernel.groupCount(.{ SphereGraph.series_size[0], SphereGraph.series_size[1], 1 }));
         graph.series_baked = true;
@@ -820,53 +723,8 @@ fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
     return params;
 }
 
-/// A 3D texture of `format` holding `bytes`, its texels x fastest, for `usage`.
-pub fn uploadTexels(device: gpu.Device, size: [3]u32, format: gpu.Texture.Format, bytes: []const u8, usage: gpu.Texture.Usage, label: [*:0]const u8) gpu.Error!gpu.Texture {
-    assert(bytes.len == @as(u64, size[0]) * size[1] * size[2] * format.texelSize());
-    var texture_usage = usage;
-    texture_usage.copy_destination = true;
-    const texture: gpu.Texture = try .init(device, .{
-        .kind = .@"3d",
-        .format = format,
-        .width = size[0],
-        .height = size[1],
-        .depth_or_layers = size[2],
-        .usage = texture_usage,
-        .label = label,
-    });
-    errdefer texture.deinit();
-    const row_pitch = @as(u64, size[0]) * format.texelSize();
-    const slice_size = row_pitch * size[1];
-    // Slabs bound the staging memory of one upload.
-    const slab_slices = @max(1, upload_slab_bytes / slice_size);
-    var z: u32 = 0;
-    while (z < size[2]) {
-        const depth: u32 = @intCast(@min(slab_slices, size[2] - z));
-        const start = slice_size * z;
-        try texture.upload(device, .{ .x = 0, .y = 0, .z = z, .width = size[0], .height = size[1], .depth = depth }, bytes[start..][0 .. slice_size * depth], row_pitch);
-        z += depth;
-    }
-    return texture;
-}
-
-const upload_slab_bytes = 64 << 20;
-
 /// The walks' levels, of majorant cells 1, 2 and 4 times the volume's per axis.
 const walk_levels = 3;
-
-/// A volume's majorants at a walk level, on the host until the bench packs them.
-const CellGrid = struct {
-    cells: [3]u32,
-    values: []f16,
-
-    /// Of cells `factor` times as large per axis as `majorant`'s.
-    fn initMajorants(gpa: std.mem.Allocator, cells: [3]u32, majorant: []const f16, factor: u32) std.mem.Allocator.Error!CellGrid {
-        const coarse_cells = coarserCells(cells, factor);
-        const values = try gpa.alloc(f16, @as(usize, coarse_cells[0]) * coarse_cells[1] * coarse_cells[2]);
-        coarserMajorants(cells, majorant, factor, coarse_cells, values);
-        return .{ .cells = coarse_cells, .values = values };
-    }
-};
 
 pub fn coarserCells(cells: [3]u32, factor: u32) [3]u32 {
     var coarse_cells: [3]u32 = undefined;
@@ -874,45 +732,30 @@ pub fn coarserCells(cells: [3]u32, factor: u32) [3]u32 {
     return coarse_cells;
 }
 
-/// Stacks `grids` along z in one texture as wide and high as the largest, so that a
-/// read loads a value at its cell plus the grid's first z; `firsts` receives each
-/// grid's.
-fn uploadGrids(gpa: std.mem.Allocator, device: gpu.Device, grids: []const CellGrid, firsts: []u32, label: [*:0]const u8) (gpu.Error || std.mem.Allocator.Error)!gpu.Texture {
+/// A texture for the majorant grids of volumes of `sizes` voxels per axis, each walk
+/// level's stacked along z and as wide and high as the largest, so that a read loads a
+/// value at its cell plus the grid's first z; `firsts` receives each volume's.
+fn initMajorants(device: gpu.Device, sizes: []const [3]u32, firsts: [][walk_levels]u32) gpu.Error!gpu.Texture {
     var size: [3]u32 = .{ 0, 0, 0 };
-    for (grids, firsts) |grid, *first| {
-        size[0] = @max(size[0], grid.cells[0]);
-        size[1] = @max(size[1], grid.cells[1]);
-        first.* = size[2];
-        size[2] += grid.cells[2];
+    for (sizes, firsts) |voxels, *volume_firsts| {
+        const bricks = coarserCells(voxels, CloudShape.brick_voxels);
+        for (volume_firsts, 0..) |*first, level| {
+            const cells = coarserCells(bricks, @as(u32, 1) << @intCast(level));
+            size[0] = @max(size[0], cells[0]);
+            size[1] = @max(size[1], cells[1]);
+            first.* = size[2];
+            size[2] += cells[2];
+        }
     }
-    const values = try gpa.alloc(f16, @as(usize, size[0]) * size[1] * size[2]);
-    defer gpa.free(values);
-    @memset(values, 0);
-    for (grids, firsts) |grid, first| {
-        // The GPU fills a grid the host holds no values of.
-        if (grid.values.len == 0) continue;
-        for (0..grid.cells[2]) |z| for (0..grid.cells[1]) |y| {
-            const row = grid.values[(z * grid.cells[1] + y) * grid.cells[0] ..][0..grid.cells[0]];
-            @memcpy(values[((first + z) * size[1] + y) * size[0] ..][0..grid.cells[0]], row);
-        };
-    }
-    return uploadTexels(device, size, .r16_float, std.mem.sliceAsBytes(values), .{ .shader_resource = true, .unordered_access = true }, label);
-}
-
-/// Each of `coarse`, a cell `factor` times as large per axis, bounds the cells of
-/// `majorant` it covers.
-fn coarserMajorants(cells: [3]u32, majorant: []const f16, factor: u32, coarse_cells: [3]u32, coarse: []f16) void {
-    @memset(coarse, 0);
-    for (0..cells[2]) |z| for (0..cells[1]) |y| for (0..cells[0]) |x| {
-        const bound = &coarse[x / factor + coarse_cells[0] * (y / factor + coarse_cells[1] * (z / factor))];
-        bound.* = @max(bound.*, majorant[x + cells[0] * (y + cells[1] * z)]);
-    };
-}
-
-test "coarserMajorants bounds the cells each covers, past the grid's end too" {
-    var coarse: [2]f16 = undefined;
-    coarserMajorants(.{ 3, 1, 1 }, &.{ 0.25, 0.5, 0.75 }, 2, .{ 2, 1, 1 }, &coarse);
-    try std.testing.expectEqualSlices(f16, &.{ 0.5, 0.75 }, &coarse);
+    return .init(device, .{
+        .kind = .@"3d",
+        .format = .r16_float,
+        .width = size[0],
+        .height = size[1],
+        .depth_or_layers = size[2],
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud bench majorants",
+    });
 }
 
 fn initAccumulations(device: gpu.Device, size: [2]u32) gpu.Error!Accumulations {

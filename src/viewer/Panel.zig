@@ -279,11 +279,10 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
             config.setCloudVolume(gpa, @intCast(slot), if (picked != 0) ProceduralCloud.stem else "") catch std.log.scoped(.viewer).err("out of memory naming the cloud volume {d}", .{slot});
         }
         if (config.cloud_volumes[slot].len == 0) continue;
-        // Taken on Enter, as every seed's cloud takes seconds to make.
+        // Taken on Enter, so that typing a seed makes its cloud alone.
         var seed = config.cloud_seeds[slot];
         if (c.ImGui_InputScalarEx("seed", c.ImGuiDataType_U32, &seed, null, null, "%u", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_seeds[slot] = seed;
         _ = c.ImGui_Checkbox("billowy noise", &config.cloud_billows[slot]);
-        if (config.cloud_billows[slot]) enumCombo(ProceduralCloud.Noise, "noise shape (every cloud's)", &config.cloud_noise);
         // Taken on Enter, as the seed is.
         var gap = config.cloud_gap;
         if (c.ImGui_InputScalarEx("gap, 100 m (every cloud's)", c.ImGuiDataType_Float, &gap, null, null, "%.2f", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_gap = @max(gap, 0);

@@ -429,7 +429,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         defer job_config.deinit(gpa);
         applyRenderOverrides(&job_config, options, job.bench_view);
         if (job_config.mode != config.mode or job_config.preset != config.preset or !viewer.Config.cloudVolumesEql(job_config.cloud_volumes, config.cloud_volumes) or
-            !std.mem.eql(u32, &job_config.cloud_seeds, &config.cloud_seeds) or !std.mem.eql(bool, &job_config.cloud_billows, &config.cloud_billows) or job_config.cloud_noise != config.cloud_noise or job_config.cloud_gap != config.cloud_gap)
+            !std.mem.eql(u32, &job_config.cloud_seeds, &config.cloud_seeds) or !std.mem.eql(bool, &job_config.cloud_billows, &config.cloud_billows) or job_config.cloud_gap != config.cloud_gap)
         {
             log.err("{s}: every job renders the command's mode, preset and cloud volumes", .{job.out});
             return error.InvalidArguments;

@@ -1,21 +1,22 @@
-//! A procedural cloud's voxels made on the GPU (shaders/modes/cloud_shape.slang): the
-//! steps of src/assets/ProceduralCloud.zig's `Noise.passes`, each a kernel over the
-//! grid, from the cloud's spheres to all the bench reads of a volume: its density as
-//! DensityAtlas encodes it and its majorants. Nothing is read back: a pass's stretch
-//! and mean stay in a buffer the next kernel reads, and every result is written where
-//! the bench's shaders read it.
+//! A procedural cloud's voxels made on the GPU (shaders/modes/cloud_shape.slang), each
+//! step a kernel over the grid, from the cloud's spheres
+//! (src/assets/ProceduralCloud.zig) to all the bench reads of a volume: its density as
+//! DensityAtlas holds it and its majorants. The spheres' union has its creases rounded
+//! by a Gaussian; then each pass of the billows moves the surface the pass before left
+//! along its normal, by a noise read at the surface's point nearest each voxel and
+//! stretched so that the surface moves as far in as out. Nothing is read back: a pass's
+//! stretch and mean stay in a buffer the next kernel reads, and every result is written
+//! where the bench's shaders read it.
 //!
-//! The distance to the surface is the host's squared distance transform cut off at the
-//! taps a pass needs: exact wherever a pass reads its noise or its slope, and of the
-//! right sign everywhere else.
+//! The distance to the surface is a squared distance transform cut off at the taps a
+//! pass needs: exact wherever a pass reads its noise or its slope, and of the right
+//! sign everywhere else.
 
 const CloudShape = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
 const gpu = @import("../gpu.zig");
-const BillowTables = @import("../assets/BillowTables.zig");
-const CloudVolume = @import("../assets/CloudVolume.zig");
 const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const Laps = @import("../Laps.zig");
 const CloudBench = @import("CloudBench.zig");
@@ -102,8 +103,8 @@ const brick_values = 16;
 const histogram_bins = 1 << 18;
 const histogram_groups = 1 << 9;
 const far = 4095;
-/// A brick is a majorant's cell.
-const brick_voxels = CloudVolume.majorant_cell;
+/// Voxels per edge of a brick, which is a majorant's cell.
+pub const brick_voxels = 8;
 
 const log = std.log.scoped(.cloud_shape);
 
@@ -136,6 +137,7 @@ pub fn init(device: gpu.Device, kernels: *const Kernels, spheres: []const [4]f32
     const second = try initGrid(device, size, .r32_float, "cloud shape work");
     errdefer second.deinit();
 
+    const billows = ProceduralCloud.billows;
     var weights: [weight_rows][4]f32 = @splat(@splat(0));
     const radius = ProceduralCloud.gaussian_radius;
     var weight_sum: f32 = 0;
@@ -161,9 +163,9 @@ pub fn init(device: gpu.Device, kernels: *const Kernels, spheres: []const [4]f32
             .origin = .{ origin[0], origin[1], origin[2], ProceduralCloud.voxel },
             .pass = .{ 0, 0, 0, ProceduralCloud.margin },
             .line = @splat(0),
-            .noise_seeds = .{ 0, BillowTables.octave_count, BillowTables.octave_seed, BillowTables.cell_seed },
-            .noise = .{ BillowTables.octave_gain, BillowTables.fold_gain, BillowTables.cell_blend, BillowTables.cell_frequency },
-            .features = .{ BillowTables.feature_inset, BillowTables.bump_extent, 0, 0 },
+            .noise_seeds = .{ 0, billows.octave_count, billows.octave_seed, billows.cell_seed },
+            .noise = .{ billows.octave_gain, billows.fold_gain, billows.cell_blend, billows.cell_frequency },
+            .features = .{ billows.feature_inset, billows.bump_extent, 0, 0 },
             .density_first = @splat(0),
             .cells = @splat(0),
             .finer = @splat(0),

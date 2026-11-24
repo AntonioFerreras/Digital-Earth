@@ -53,11 +53,13 @@ DEPTH_SCALE = 3.0
 VALUE_MAX = 2.5
 SLOPE_SCALE = 0.6
 # src/assets/ProceduralCloud.zig's: metres per recipe unit; the coarsest billows' size and
-# each finer scale's share of it; and its `Grower`'s `attachment` and `jamming_coverage`.
+# each finer scale's share of it; and its `Grower`'s `attachment`.
 METRES_PER_RECIPE_UNIT = 100.0
 ELEMENT_SIZE = 1.3
 SIZE_FALLOFF = 0.5
 ATTACHMENT = 0.95
+# The share of a plane that discs dropped at random, none on another, cover when no
+# more fit (Feder 1980).
 JAMMING_COVERAGE = 0.5471
 # The billows' scales that are spheres, at most: a cloud of the set has none, one or two.
 SPHERE_SCALES_MAX = 2
@@ -99,8 +101,8 @@ def grow(spheres: list, rng: np.random.Generator, count: int, radii: tuple, cos_
 
 
 def cover(spheres: list, rng: np.random.Generator, size: float) -> None:
-    """`Grower.cover`: puffs of `size` across over the surface the spheres leave open, at most half their parent
-    across, as many as fit a width apart on average when placed at random."""
+    """A scale of the billows as spheres: puffs of `size` across over the surface the spheres leave open, at most half
+    their parent across, as many as fit a width apart on average when placed at random."""
     apart = math.sqrt(4.0 * JAMMING_COVERAGE / math.pi)
     parents = np.array(spheres)
     puffs = []

@@ -1,7 +1,7 @@
 // The cloud bench's volumes (src/render/CloudBench.zig): each a density grid in its
-// own frame, cloud units, stored as its encoded square root
-// (src/render/DensityAtlas.zig), with a majorant per cell of `grid_size.w` voxels per
-// edge that bounds the filtered density anywhere in the cell. Every volume's density
+// own frame, cloud units, stored as its square root (src/render/DensityAtlas.zig), with
+// a majorant per cell of `grid_size.w` voxels per edge that bounds the filtered
+// density anywhere in the cell. Every volume's density
 // and majorants share one texture each, so that a read binds nothing per volume. The
 // volumes' boxes may overlap, where their extinctions add; the `*_volumes` functions
 // track through them all, a volume at a time, the first `count` volumes: a kernel
@@ -22,7 +22,7 @@ import shared.bindings;
 import shared.uniforms;
 
 public ConstantBuffer<CloudBenchUniforms> bench;
-// Every volume's density's root over its largest, side by side.
+// Every volume's density's root, side by side.
 public Texture3D<float> bench_density;
 // Per volume, the majorants of its cells, then of cells 2 and 4 times as large per
 // axis, for walks of level 1 and 2, stacked along z.
@@ -108,8 +108,8 @@ public struct BenchVolume
     public float extinction;
     // Voxels per axis.
     public uint3 size;
-    // xyz: its first texel in `bench_density`; w: the density an encoded 1 stands for.
-    float4 density_origin;
+    // Its first texel in `bench_density`.
+    float3 density_origin;
     // Past which its density is clipped.
     float density_max;
     // Its first slice in `bench_majorants` of each walk level.
@@ -134,7 +134,7 @@ public struct BenchVolume
         cells = (size + grid_size.w - 1) / grid_size.w;
         cell_length = float(grid_size.w) * voxel;
         extinction = bench.medium.x * bench.origin.w;
-        density_origin = bench.volumes[index].density;
+        density_origin = bench.volumes[index].density.xyz;
         majorant_firsts = bench.volumes[index].firsts.xyz;
     }
 
@@ -164,8 +164,8 @@ public struct BenchVolume
         // The clamp to the outer voxels' centres gives what the sampler's clamp to the
         // edge gives, and keeps the filter off the neighbouring volumes' texels.
         float3 t = clamp(q, 0.5, float3(size) - 0.5);
-        float root = bench_density.SampleLevel(linear_clamp, (t + density_origin.xyz) * bench.atlas_texel.xyz, 0.0);
-        return min(density_origin.w * root * root, density_max);
+        float root = bench_density.SampleLevel(linear_clamp, (t + density_origin) * bench.atlas_texel.xyz, 0.0);
+        return min(root * root, density_max);
     }
 
     // The majorant of cell `cell` of walk level `level`.

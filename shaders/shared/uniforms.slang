@@ -130,8 +130,7 @@ public struct CloudBenchVolumeUniforms {
     public float4 grid_min;
     // xyz: voxels per axis; w: voxels per majorant cell edge.
     public uint4 grid_size;
-    // xyz: its first texel in the density's atlas; w: the density an encoded 1 stands
-    // for.
+    // xyz: its first texel in the density's atlas; w: unused.
     public float4 density;
     // xyz: its first slice in the majorants, of walk levels 0, 1 and 2; w: unused.
     public uint4 firsts;

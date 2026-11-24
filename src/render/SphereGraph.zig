@@ -1,8 +1,8 @@
 //! The sphere-graph light's state on the GPU (shaders/clouds/sphere_graph.slang): the
-//! spheres of the bench's clouds in the bench frame and their cells,
-//! both from the host as the clouds are placed (SphereCells.zig); what each frame's
-//! solve (shaders/modes/cloud_bench_spheres.slang) writes for them, whose unknowns are
-//! kept from frame to frame; and the method's two tables, the sun's correction and the
+//! spheres of the bench's clouds in the bench frame and their cells, both from the host
+//! as the clouds are placed (SphereCells.zig); what each frame's solve
+//! (shaders/modes/cloud_bench_spheres.slang) writes for them, whose unknowns are kept
+//! from frame to frame; and the method's two tables, the sun's correction and the
 //! forward series. CloudBench.zig runs the kernels.
 
 const SphereGraph = @This();
@@ -11,7 +11,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const gpu = @import("../gpu.zig");
 const uniforms = @import("uniforms.zig");
-const CloudBench = @import("CloudBench.zig");
 const SphereCells = @import("SphereCells.zig");
 const Laps = @import("../Laps.zig");
 
@@ -116,7 +115,7 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
     var uploaded_tables: usize = 0;
     errdefer for (sun_tables[0..uploaded_tables]) |table| table.deinit();
     for (&sun_tables, tables) |*texture, table| {
-        texture.* = try CloudBench.uploadTexels(device, .{ table_nodes, table_nodes, table_nodes * table_nodes }, .r16_float, table, .{ .shader_resource = true }, "sphere graph sun table");
+        texture.* = try initSunTable(device, table);
         uploaded_tables += 1;
     }
     const series: gpu.Texture = try .init(device, .{
@@ -168,6 +167,23 @@ pub fn deinit(graph: *SphereGraph) void {
     graph.sphere_cells.deinit();
     graph.spheres.deinit();
     graph.* = undefined;
+}
+
+/// A 3D texture holding `table`, one of `tables`.
+fn initSunTable(device: gpu.Device, table: []const u8) gpu.Error!gpu.Texture {
+    const size = [3]u32{ table_nodes, table_nodes, table_nodes * table_nodes };
+    const texture: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .r16_float,
+        .width = size[0],
+        .height = size[1],
+        .depth_or_layers = size[2],
+        .usage = .{ .shader_resource = true, .copy_destination = true },
+        .label = "sphere graph sun table",
+    });
+    errdefer texture.deinit();
+    try texture.upload(device, .{ .x = 0, .y = 0, .z = 0, .width = size[0], .height = size[1], .depth = size[2] }, table, size[0] * @sizeOf(f16));
+    return texture;
 }
 
 fn initBuffer(device: gpu.Device, count: u64, comptime Element: type, usage: gpu.Buffer.Usage, label: [*:0]const u8) gpu.Error!gpu.Buffer {
