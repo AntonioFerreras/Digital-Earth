@@ -142,7 +142,8 @@ pub fn rows(elements: u64) [3]u32 {
 /// Grows every cloud's spheres and fills their sun tables.
 pub fn make(spheres: *const Spheres, run: CloudBench.Run) gpu.Error!void {
     const clouds = spheres.shared.counts[0];
-    try run.dispatch(spheres.grow, spheres.grow.groups(.{ clouds, 1, 1 }));
+    // A group of threads to a cloud.
+    try run.dispatch(spheres.grow, .{ clouds, 1, 1 });
     try run.lap("spheres: grow");
     const side = spheres.shared.counts[1];
     try run.dispatch(spheres.measure_sun, spheres.measure_sun.groups(rows(@as(u64, spheres.poolThreads()) * side * side)));
