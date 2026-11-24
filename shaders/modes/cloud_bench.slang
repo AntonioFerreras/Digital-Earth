@@ -3,17 +3,17 @@
 // their own, which `resolve_main` shows. The reference path-traces them exactly; the
 // approximation takes all its light from the sphere-graph solve
 // (clouds/sphere_graph.slang), or from `Octaves`, or marches the sun's single
-// scattering alone. The droplets are grey, so paths carry one throughput.
+// scattering alone; `bricks_main` is the approximation through the bricks each frame
+// makes (clouds/brick_map.slang) in place of the volumes. The droplets are grey, so
+// paths carry one throughput.
 
 import atmosphere.media;
 import atmosphere.phase;
 import clouds.bench_volume;
-import clouds.sphere_graph;
-import clouds.cloud_record;
-import clouds.sphere_billows;
-import clouds.sphere_light;
+import clouds.brick_map;
 import clouds.sphere_pool;
-import clouds.view_cells;
+import clouds.sphere_graph;
+import clouds.sphere_light;
 import common.constants;
 import common.geometry;
 import common.rng;
@@ -249,16 +249,6 @@ void reference_main<let N : uint>(uint3 thread: SV_DispatchThreadID)
     bench_reference[ray.s.pixel] = float4(sum + (all(isfinite(radiance)) ? radiance : float3(0.0)), 1.0);
 }
 
-// The sun's light scattered at `pos` by `phase`, per unit of the sun's, its march's
-// steps read `offset` along. The march towards the sun stops where what it drops, the
-// phase over the isotropic one times exp(-depth), is below exp(-bench.medium.w): the
-// forward peak would show a cut at a fixed depth.
-float sun_scattering(float3 pos, float3 sun, float phase, float offset, uint count)
-{
-    float depth_max = bench.medium.w + log(max(4.0 * PI * phase, 1.0));
-    return phase * exp(-optical_depth_volumes(pos, sun, FLOAT_MAX, 1.0, depth_max, uint(bench.march.z), count, offset));
-}
-
 // What a march along the view gathers: `march_view` steps it through the cloud.
 interface IViewMarch
 {
@@ -413,25 +403,66 @@ struct Octaves
 // src/viewer/Panel.zig's `bench_octaves` holds the count below it.
 static const uint OCTAVES_MAX = 16;
 
-// The direction out of the cloud through `pos`, along which the octaves take the
-// sky's light to arrive: from the centre of the box of the volume that holds `pos`,
-// the first of `count` that does.
-float3 outwards(float3 pos, uint count)
+// Where a march's light crosses the clouds on its way to a point.
+interface ICloudDepths
 {
-    for (uint index = 0; index < count; index++)
-    {
-        BenchVolume volume = BenchVolume(index);
-        if (volume.contains(volume.local(pos)))
-            return normalize(pos - volume.bench_position(volume.grid_min + 0.5 * volume.grid_extent));
-    }
-    return float3(0.0, 1.0, 0.0);
-}
+    // The optical depth from `pos` along `dir` as far as `reach`, or a value past
+    // `depth_max` once it exceeds it, its steps read `offset` of their length along.
+    float towards(float3 pos, float3 dir, float reach, float depth_max, float offset);
+    // In xyz the direction along which the octaves take the sky's light to arrive at
+    // `pos`, and in w how far along it the cloud that shades it from that light lies.
+    float4 outwards(float3 pos);
+};
 
-// The approximation's march along the view through the first `count` volumes: what
-// it has gathered so far, and what each step adds.
-struct ViewMarch : IViewMarch
+// Through the first `count` volumes.
+struct VolumeDepths : ICloudDepths
 {
     uint count;
+
+    float towards(float3 pos, float3 dir, float reach, float depth_max, float offset)
+    {
+        return optical_depth_volumes(pos, dir, reach, 1.0, depth_max, uint(bench.march.z), count, offset);
+    }
+
+    // Out of the cloud through `pos`: from the centre of the box of the volume that
+    // holds it, the first that does, through whatever lies that way.
+    float4 outwards(float3 pos)
+    {
+        for (uint index = 0; index < count; index++)
+        {
+            BenchVolume volume = BenchVolume(index);
+            if (volume.contains(volume.local(pos)))
+                return float4(normalize(pos - volume.bench_position(volume.grid_min + 0.5 * volume.grid_extent)), FLOAT_MAX);
+        }
+        return float4(0.0, 1.0, 0.0, FLOAT_MAX);
+    }
+};
+
+// Through the bricks.
+struct BrickDepths : ICloudDepths
+{
+    // The cascade the view's march is in.
+    uint cascade;
+    float3 camera;
+
+    float towards(float3 pos, float3 dir, float reach, float depth_max, float offset)
+    {
+        return brick_optical_depth(pos, dir, cascade, bench.medium.x * bench.origin.w, reach, depth_max, offset);
+    }
+
+    // Out of the cloud that holds `pos` and no farther: in a sky of clouds a ray that
+    // goes on meets others, which a cloud's own shade is not.
+    float4 outwards(float3 pos)
+    {
+        return cloud_outwards(pos, camera);
+    }
+};
+
+// The approximation's march along the view: what it has gathered so far, and what
+// each step adds.
+struct ViewMarch<D : ICloudDepths> : IViewMarch
+{
+    D depths;
     Light light;
     bool sun_shines;
     float single_phase;
@@ -459,17 +490,72 @@ struct ViewMarch : IViewMarch
         if (octaves.count > 0)
         {
             float2 offsets = rng.next4().xy;
-            uint level = uint(bench.march.z);
             if (sun_shines)
-                radiance += weight * light.sun * octaves.sun_light(optical_depth_volumes(position, light.sun_direction, FLOAT_MAX, 1.0, octaves.sun_depth_max, level, count, offsets.x));
+                radiance += weight * light.sun * octaves.sun_light(depths.towards(position, light.sun_direction, FLOAT_MAX, octaves.sun_depth_max, offsets.x));
             if (light.sky)
-                radiance += weight * octaves.sky_light(optical_depth_volumes(position, outwards(position, count), FLOAT_MAX, 1.0, octaves.sky_depth_max, level, count, offsets.y));
+            {
+                float4 out_of = depths.outwards(position);
+                radiance += weight * octaves.sky_light(depths.towards(position, out_of.xyz, out_of.w, octaves.sky_depth_max, offsets.y));
+            }
         }
         else if (sun_shines)
-            radiance += weight * light.sun * sun_scattering(position, light.sun_direction, single_phase, rng.next4().x, count);
+        {
+            // The march towards the sun stops where what it drops, the phase over the
+            // isotropic one times exp(-depth), is below exp(-bench.medium.w): the
+            // forward peak would show a cut at a fixed depth.
+            float depth_max = bench.medium.w + log(max(4.0 * PI * single_phase, 1.0));
+            radiance += weight * light.sun * single_phase * exp(-depths.towards(position, light.sun_direction, FLOAT_MAX, depth_max, rng.next4().x));
+        }
         transmittance *= exp(-step_depth);
     }
+
+    __init(D depths, float3 dir, bool octaves_on)
+    {
+        this.depths = depths;
+        light = Light();
+        sun_shines = any(light.sun > 0.0);
+        single_phase = cloud_phase(dot(dir, light.sun_direction), false);
+        octaves = Octaves(dir, light, single_phase, octaves_on);
+        radiance = 0.0;
+        transmittance = 1.0;
+    }
 };
+
+// Steps `march` along the ray through the bricks, each step read `phase` of its length
+// along. A step is half a voxel of the cascade it is in, as the filter varies within
+// one, unless the density it reads makes that more optical depth than `march_steps`
+// allows a step: it is then cut to what is allowed, though no shorter than half a
+// voxel of the first cascade, and read again. A far cascade's voxel is many mean
+// free paths, and a step that long would read its light too deep in the cloud.
+void march_bricks(inout ViewMarch<BrickDepths> march, float3 pos, float3 dir, float phase, inout Rng rng)
+{
+    float extinction = bench.medium.x * bench.origin.w;
+    float shortest = MARCH_STEP_VOXELS * brick_edge(0) / float(BRICK_VOXELS) / bench.march.x;
+    for (BrickWalk walk = BrickWalk(pos, dir, 0.0, 0); walk.active() && march.active(); walk.advance())
+    {
+        if (walk.air())
+            continue;
+        march.depths.cascade = walk.cascade;
+        float longest = MARCH_STEP_VOXELS * walk.voxel() / bench.march.x;
+        float t = walk.start;
+        while (t < walk.stop && march.active())
+        {
+            float dt = min(longest, walk.stop - t);
+            float3 position = pos + (t + phase * dt) * dir;
+            float density = walk.density(position);
+            float allowed = max(STEP_MAJORANT_DEPTH * (1.0 + march.depth()) / (bench.march.x * extinction * density), shortest);
+            if (dt > allowed)
+            {
+                dt = allowed;
+                position = pos + (t + phase * dt) * dir;
+                density = walk.density(position);
+            }
+            if (density > 0.0)
+                march.step(position, extinction * density, dt, rng);
+            t += dt;
+        }
+    }
+}
 
 [shader("compute")]
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
@@ -483,334 +569,27 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     // The count is read at run time: compiled for a constant one the march runs
     // slower.
-    uint count = bench.volume_count.x;
-    ViewMarch march;
-    march.count = count;
-    march.light = Light();
-    march.sun_shines = any(march.light.sun > 0.0);
-    march.single_phase = cloud_phase(dot(dir, march.light.sun_direction), false);
-    bool octaves = bench.options.y > 1 && (bench.options.z & CLOUD_BENCH_OCTAVES) != 0;
-    march.octaves = Octaves(dir, march.light, march.single_phase, octaves);
-    march.radiance = 0.0;
-    march.transmittance = 1.0;
-    march_view(march, pos, dir, phase, count, ray.s.rng);
+    VolumeDepths depths = { bench.volume_count.x };
+    ViewMarch<VolumeDepths> march = ViewMarch<VolumeDepths>(depths, dir, bench.options.y > 1 && (bench.options.z & CLOUD_BENCH_OCTAVES) != 0);
+    march_view(march, pos, dir, phase, depths.count, ray.s.rng);
     float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
 }
 
-// The march along the view through the clouds as their spheres (`spheres_main`): what
-// it has gathered so far, and what each step adds.
-struct SphereMarch
-{
-    Light light;
-    bool sun_shines;
-    float single_phase;
-    Octaves octaves;
-    float3 radiance;
-    float transmittance;
-
-    bool active()
-    {
-        return transmittance > bench.medium.z;
-    }
-
-    float depth()
-    {
-        return -log(transmittance);
-    }
-
-    // A step of length `dt` and extinction `extinction` > 0, at optical depths
-    // `sun_depth` from the sun and `sky_depth` from the cloud's surface.
-    [mutating]
-    void step(float extinction, float dt, float sun_depth, float sky_depth)
-    {
-        float step_depth = extinction * dt;
-        float weight = extinction * transmittance * step_integral(step_depth) * dt;
-        if (octaves.count > 0)
-        {
-            if (sun_shines)
-                radiance += weight * light.sun * octaves.sun_light(sun_depth);
-            if (light.sky)
-                radiance += weight * octaves.sky_light(sky_depth);
-        }
-        else if (sun_shines)
-            radiance += weight * light.sun * single_phase * exp(-sun_depth);
-        transmittance *= exp(-step_depth);
-    }
-};
-
-// The spheres one ray's march holds at a time. Where a ray meets more within a slice
-// the march takes the slice in shorter stretches, halving their length until a stretch
-// holds no more than these, HALVINGS_MAX times a slice at most: past that a stretch
-// keeps the spheres the ray spends longest in, and the rest go unseen. Halving costs
-// a pass over the cell's list each time, far more than holding more spheres does.
-static const uint HITS_MAX = 64;
-static const uint HALVINGS_MAX = 6;
-// The union's surface fades over the edge of a voxel of the volumes, which the
-// reference reads, so that the two show one cloud.
-static const float SURFACE_BLUR = 0.2;
-// A step's optical depth where the view has attenuated by none, as the volumes'
-// march paces its own, before `bench.march.x` lengthens it.
-static const float STEP_DEPTH = 0.25;
-
-// The clouds as the union of their spheres (clouds/sphere_pool.slang), with no
-// volume: the ray walks its tile's cells (clouds/view_cells.slang) from the nearest
-// out, and within each marches the stretch its spheres cover, billows and all. A
-// step's density is the union's of the spheres as their clouds' billows displace them
-// (clouds/sphere_billows.slang), read only where no sphere settles the step without
-// them; its optical depth from the sun is the tables' of the smooth spheres that hold
-// it, weighted by how deep each holds it.
+// The approximation through the bricks: the sun's single scattering, or with more
+// bounces the octaves' light.
 [shader("compute")]
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
-void spheres_main(uint3 thread: SV_DispatchThreadID)
+void bricks_main(uint3 thread: SV_DispatchThreadID)
 {
     CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
     float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
-    SphereMarch march;
-    march.light = Light();
-    march.sun_shines = any(march.light.sun > 0.0);
-    march.single_phase = cloud_phase(dot(ray.dir, march.light.sun_direction), false);
-    march.octaves = Octaves(ray.dir, march.light, march.single_phase, bench.options.y > 1);
-    march.radiance = 0.0;
-    march.transmittance = 1.0;
-    SunFrame sun_frame = SunFrame(march.light.sun_direction);
-    bool billow_shade = (bench.options.z & CLOUD_BENCH_BILLOW_SHADE) != 0;
-    float extinction = bench.medium.x * bench.origin.w;
-    float spread = ray.s.pixel_spread();
-    uint2 tile = ray.s.pixel / cells.size.w;
-    // The ray is inside the clouds up to here at least, by the last point read.
-    float solid_until = 0.0;
-    // How long the ray spends, within a stretch, in each of the spheres it holds.
-    float stays[HITS_MAX];
-    for (uint h = 0; h < HITS_MAX; h++)
-        stays[h] = 0.0;
-    for (uint slice = 0; slice < cells.size.z && march.active(); slice++)
-    {
-        CellList list = CellList(cell_index(tile, slice));
-        if (list.count == 0)
-            continue;
-        float2 span = slice_span(slice);
-        // No finer than a pixel shows there.
-        float blur = max(SURFACE_BLUR, span.x * spread);
-        uint indices[HITS_MAX];
-        float4 spheres[HITS_MAX];
-        // Where each one's surface may lie once displaced (clouds/sphere_pool.slang).
-        float2 bands[HITS_MAX];
-        float from = span.x;
-        // The longest stretch the slice is still taken in, and how often it was halved.
-        float width = FLOAT_MAX;
-        uint halvings = 0;
-        while (from < span.y && march.active())
-        {
-            // The stretch from `from` that the march takes next, and within it where the
-            // ray's spheres begin and end.
-            float to = min(from + width, span.y);
-            uint count;
-            float start;
-            float stop;
-            while (true)
-            {
-                count = 0;
-                start = to;
-                stop = from;
-                bool full = false;
-                for (uint k = 0; k < list.count; k++)
-                {
-                    uint index = view_lists[list.first + k];
-                    float4 sphere = cloud_spheres[index];
-                    float2 band = sphere_bands[index];
-                    float2 hit = ray_sphere(ray.pos - sphere.xyz, ray.dir, max(sphere.w + band.y + 0.5 * blur, 0.0));
-                    if (hit.y <= from || hit.x >= to)
-                        continue;
-                    float2 within = float2(max(hit.x, from), min(hit.y, to));
-                    start = min(start, within.x);
-                    stop = max(stop, within.y);
-                    uint place = count;
-                    if (count == HITS_MAX)
-                    {
-                        full = true;
-                        // In place of the one the ray spends least time in, if less.
-                        place = 0;
-                        for (uint h = 1; h < HITS_MAX; h++)
-                            place = stays[h] < stays[place] ? h : place;
-                        if (stays[place] >= within.y - within.x)
-                            continue;
-                    }
-                    else
-                        count++;
-                    indices[place] = index;
-                    spheres[place] = sphere;
-                    bands[place] = band;
-                    stays[place] = within.y - within.x;
-                }
-                if (!full || halvings == HALVINGS_MAX)
-                    break;
-                halvings++;
-                to = 0.5 * (start + stop);
-                width = to - from;
-            }
-            float t = start;
-            while (t < stop && march.active())
-            {
-                float dt = min(max(STEP_DEPTH * (1.0 + march.depth()) / (bench.march.x * extinction), t * spread), stop - t);
-                float at = t + phase * dt;
-                float3 pos = ray.pos + at * ray.dir;
-                // How deep the smooth union holds the point, and by which sphere; how
-                // near the displaced union's surface is, negative inside it, as far as
-                // the spheres settle that with no billow read; and how far the point is
-                // from where any sphere's billows may reach.
-                float deepest = -FLOAT_MAX;
-                uint holder = 0;
-                float chord = 0.0;
-                float weight = 0.0;
-                // The sphere whose displaced surface was read nearest the point.
-                uint owner = HITS_MAX;
-                float nearest = FLOAT_MAX;
-                float clear = FLOAT_MAX;
-                // How deep inside the displaced union the point is, at least.
-                float inside = 0.0;
-                bool settled = false;
-                for (uint h = 0; h < count; h++)
-                {
-                    float held = spheres[h].w - distance(pos, spheres[h].xyz);
-                    if (held > deepest)
-                    {
-                        deepest = held;
-                        holder = h;
-                    }
-                    if (held > 0.0 && march.sun_shines)
-                    {
-                        float2 parts = sun_chord(indices[h], spheres[h], pos, sun_frame);
-                        chord += held * (max(parts.x, 0.0) + parts.y);
-                        weight += held;
-                    }
-                    float gap = -held;
-                    if (gap < bands[h].x - 0.5 * blur)
-                    {
-                        settled = true;
-                        nearest = min(nearest, gap - bands[h].x);
-                        inside = max(inside, bands[h].x - gap);
-                    }
-                    else if (gap > bands[h].y + 0.5 * blur)
-                        clear = min(clear, gap - bands[h].y - 0.5 * blur);
-                }
-                if (at < solid_until)
-                {
-                    settled = true;
-                    nearest = min(nearest, at - solid_until - 0.5 * blur);
-                }
-                // Whether the point lies where some sphere's billows may reach.
-                bool banded = false;
-                // The sphere that holds the point deepest is read first: where its
-                // displaced surface holds the point, no other is read.
-                for (uint n = 0; n < count && !settled; n++)
-                {
-                    uint h = n == 0 ? holder : n <= holder ? n - 1 : n;
-                    float gap = distance(pos, spheres[h].xyz) - spheres[h].w;
-                    // Past its band, or farther than a surface already read even were
-                    // it displaced the most.
-                    if (gap < bands[h].x - 0.5 * blur || gap - bands[h].y > min(nearest, 0.5 * blur))
-                        continue;
-                    banded = true;
-                    if (bands[h].y > bands[h].x)
-                    {
-                        CloudRecord cloud = cloud_records[indices[h] / CLOUD_SPHERES_MAX];
-                        float fade = blur / cloud.place.w;
-                        float4 sphere = float4(cloud.to_recipe(spheres[h].xyz), spheres[h].w / cloud.place.w);
-                        float rest = billow_reach(1, cloud.seed.z);
-                        float2 held_to = bands[h] / cloud.place.w + float2(rest, -rest);
-                        float2 read = cloud.place.w * displaced_distance(cloud.to_recipe(pos), sphere, cloud.seed.x, billows_shown(cloud.seed.z, fade), fade, held_to);
-                        inside = max(inside, -read.x / DISTANCE_SLACK - read.y);
-                        gap = read.x;
-                    }
-                    if (gap < nearest)
-                    {
-                        nearest = gap;
-                        owner = h;
-                    }
-                    // Inside one sphere's surface is inside the union.
-                    settled = nearest < -0.5 * blur;
-                }
-                float next = t + dt;
-                float density = saturate(0.5 - nearest / blur);
-                solid_until = max(solid_until, at + inside - 0.5 * blur);
-                if (density > 0.0)
-                {
-                    float sun_length = 0.0;
-                    if (march.sun_shines)
-                    {
-                        // The sphere whose billow the point lies in or under, how far
-                        // the sun's light has left to go in the smooth sphere, and
-                        // through how much cloud past it.
-                        uint local = owner < HITS_MAX ? owner : holder;
-                        float inside = 0.0;
-                        float ahead = 0.0;
-                        if (weight > 0.0)
-                        {
-                            float2 parts = sun_chord(indices[local], spheres[local], pos, sun_frame);
-                            inside = max(parts.x, 0.0);
-                            ahead = parts.y;
-                            sun_length = chord / weight;
-                        }
-                        else
-                        {
-                            // No smooth sphere holds the point, so no table is of its
-                            // line. The sphere whose disc, as the sun sees it, the line
-                            // crosses nearest the middle tells what cloud lies ahead, at
-                            // least: all of it where the point lies before the sphere,
-                            // and past the sphere what the table holds less what lies
-                            // between the sphere and the point.
-                            uint central = HITS_MAX;
-                            float offset = 1.0;
-                            for (uint h = 0; h < count; h++)
-                            {
-                                float2 across = sun_frame.across(pos - spheres[h].xyz);
-                                float off = dot(across, across) / (spheres[h].w * spheres[h].w);
-                                if (off < offset)
-                                {
-                                    offset = off;
-                                    central = h;
-                                }
-                            }
-                            if (central < HITS_MAX)
-                            {
-                                float2 parts = sun_chord(indices[central], spheres[central], pos, sun_frame);
-                                float across_chord = 2.0 * spheres[central].w * sqrt(1.0 - offset);
-                                ahead = parts.x > across_chord ? across_chord + parts.y : max(parts.x + parts.y, 0.0);
-                            }
-                            sun_length = ahead;
-                        }
-                        // With the billows' shade, the sun's light leaves a sphere as
-                        // large as the billow at the point makes that one, by the
-                        // distance to the displaced surface the step has read: longer
-                        // or shorter than through the smooth sphere, less what other
-                        // spheres cover past it anyway.
-                        bool read = owner < HITS_MAX || weight == 0.0;
-                        if (billow_shade && read && bands[local].y > bands[local].x)
-                        {
-                            float lift = distance(pos, spheres[local].xyz) - nearest - spheres[local].w;
-                            float longer = max(sun_inside(spheres[local], pos, sun_frame, lift), 0.0) - inside;
-                            sun_length = max(sun_length + (longer > 0.0 ? max(longer - ahead, 0.0) : min(longer + ahead, 0.0)), 0.0);
-                        }
-                    }
-                    march.step(extinction * density, dt, extinction * sun_length, extinction * max(-nearest, 0.0));
-                }
-                else if (!banded)
-                    // No billow reaches nearer than the nearest of the ray's spheres'
-                    // bands. Within a band the step stays as it is: what a point reads
-                    // as its distance to a displaced surface may be longer than the
-                    // distance, and a step that long passes thin billows by.
-                    next = max(next, t + clear);
-                if (!(next > t))
-                    break;
-                t = next;
-            }
-            from = to;
-        }
-    }
+    BrickDepths depths = { 0, ray.pos };
+    ViewMarch<BrickDepths> march = ViewMarch<BrickDepths>(depths, ray.dir, bench.options.y > 1);
+    march_bricks(march, ray.pos, ray.dir, phase, ray.s.rng);
     float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);

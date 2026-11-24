@@ -113,12 +113,9 @@ public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 9;
 // what the medium along the ray inside it emits; clear where it ends on the first, as
 // on a wall (modes/cloud_cells.slang).
 public static const uint CLOUD_BENCH_GRAPH_EXCHANGE_THROUGH = 1u << 10;
-// The approximation reads the clouds from their spheres, grown, listed and lit anew
-// each frame, in place of the volumes.
-public static const uint CLOUD_BENCH_SPHERE_DENSITY = 1u << 11;
-// With the sphere density, the billows shade: the sun's light leaves a step through a
-// sphere as large as the billow there makes it.
-public static const uint CLOUD_BENCH_BILLOW_SHADE = 1u << 12;
+// The approximation reads the clouds from bricks of voxels that each frame fills anew
+// from the clouds' spheres (clouds/brick_map.slang), in place of the volumes.
+public static const uint CLOUD_BENCH_BRICK_DENSITY = 1u << 11;
 
 // The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
 // in its own frame, "cloud units", turned about the vertical and shifted into the
@@ -186,7 +183,7 @@ public struct CloudBenchUniforms {
     public float4 octaves;
     // xyz: one over the density's atlas's texels per axis; w: unused.
     public float4 atlas_texel;
-    // The sky of clouds the sphere density takes in place of the volumes'
+    // The sky of clouds the brick density takes in place of the volumes'
     // (clouds/sphere_pool.slang). x: its clouds along a side, zero for none; y: the edge
     // of a cloud's tile, bench units; zw: how far the wind has carried it along x and z.
     public float4 sky;
@@ -204,9 +201,9 @@ public struct SphereGraphUniforms {
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).
 public struct SpherePoolUniforms {
-    // x: the clouds; y: the sun's lines along a side of a sphere's table; z: the clouds
-    // along a side of the sky's square about the camera, or zero where the host placed
-    // the clouds; w: the scales of billows a cloud of the sky has.
+    // x: the clouds; y: unused; z: the clouds along a side of the sky's square about the
+    // camera, or zero where the host placed the clouds; w: the scales of billows a cloud
+    // of the sky has.
     public uint4 counts;
     // The sky's clouds, in bench units. x: the edge of the tiles of sky that hold one
     // each; y: the height of their recipes' origins; z: lengths per recipe unit;
@@ -229,16 +226,20 @@ public struct BillowUniforms {
     public float4 scales[BILLOW_SCALES];
 };
 
-// The cells of the view that list the spheres a ray may meet (clouds/view_cells.slang).
-public struct ViewCellsUniforms {
-    // x, y: the tiles across and up the frame; z: the slices along a ray; w: the pixels
-    // along a tile's side.
+// The cascades of bricks the clouds' density lies in (clouds/brick_map.slang).
+public static const uint BRICK_CASCADES_MAX = 8;
+
+public struct BrickMapUniforms {
+    // x: the bricks along an axis of a cascade; y: the cascades; z: the bricks the pool
+    // has room for; w: the pool's bricks along its x and its y.
     public uint4 size;
-    // x: where the first slice ends along a ray, bench units; y: the log of how many
-    // times farther each later slice ends than it starts; zw: unused.
-    public float4 slices;
-    // x: the spheres the lists have room for; yzw: unused.
-    public uint4 room;
+    // x: the edge of the first cascade's bricks, bench units, each further cascade's
+    // twice the one before's; yzw: unused.
+    public float4 edge;
+    // xyz: one over the pool's texels per axis; w: unused.
+    public float4 texel;
+    // Per cascade, xyz: its lowest corner in the bench frame; w: unused.
+    public float4 corners[BRICK_CASCADES_MAX];
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;

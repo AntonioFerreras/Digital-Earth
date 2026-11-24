@@ -1,5 +1,8 @@
 # A sky of clouds rebuilt every frame: outline
 
+Superseded by `20261124_3-brick-sky-clouds.md`: the march through the spheres went,
+the growth and the placement stayed.
+
 Supersedes `20261124-device-sky-clouds.md`, whose code is kept on the branch
 `cloud-cascades`. Approved 2026-11-24.
 

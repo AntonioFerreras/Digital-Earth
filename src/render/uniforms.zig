@@ -53,9 +53,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     graph_sky_scatters: bool = false,
     graph_blend_across: bool = false,
     graph_exchange_through: bool = false,
-    sphere_density: bool = false,
-    billow_shade: bool = false,
-    _: u19 = 0,
+    brick_density: bool = false,
+    _: u20 = 0,
 };
 
 /// CLOUD_BENCH_VOLUMES.
@@ -101,10 +100,14 @@ pub const BillowUniforms = extern struct {
     scales: [billow_scales][4]f32,
 };
 
-pub const ViewCellsUniforms = extern struct {
+/// BRICK_CASCADES_MAX.
+pub const brick_cascades_max = 8;
+
+pub const BrickMapUniforms = extern struct {
     size: [4]u32,
-    slices: [4]f32,
-    room: [4]u32,
+    edge: [4]f32,
+    texel: [4]f32,
+    corners: [brick_cascades_max][4]f32,
 };
 
 pub const SphereGraphUniforms = extern struct {

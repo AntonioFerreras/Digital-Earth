@@ -77,7 +77,7 @@ public float finest_voxel(uint count)
 // exceed what floats resolve, so that the walk never finishes.
 static const float PARALLEL_COMPONENT = 1e-8;
 
-bool3 crosses(float3 dir)
+public bool3 crosses(float3 dir)
 {
     return abs(dir) >= PARALLEL_COMPONENT;
 }
@@ -314,7 +314,7 @@ public struct MajorantWalk
     }
 };
 
-static const float STEP_MAJORANT_DEPTH = 0.25;
+public static const float STEP_MAJORANT_DEPTH = 0.25;
 
 // `MajorantWalk.steps` over `span` under `majorant`.
 public void march_steps(float span, float majorant, float step, float step_max, float depth, float scale, out uint count, out float length)

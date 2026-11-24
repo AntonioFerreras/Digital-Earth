@@ -128,19 +128,12 @@ pub const CloudBench = struct {
     /// Scattering in the dense core goes on for thousands of bounces.
     bounce_limit: u32 = 4096,
     /// What the approximation reads the clouds from. `voxels`: the volumes the
-    /// reference reads. `spheres`: the union of the clouds' spheres, which every frame
-    /// grows from the clouds' seeds, lists in the cells of the view and marches, with
-    /// no volume and nothing kept from the frame before; a cloud made with billows has
-    /// its spheres' surfaces displaced by them as the march reads it, and the light is
-    /// `octaves`'.
+    /// reference reads. `bricks`: bricks of voxels in cascades about the camera, which
+    /// every frame fills from the clouds' spheres as it grows them from their seeds,
+    /// with nothing kept from the frame before; a cloud made with billows has its
+    /// spheres' surfaces displaced by them, and the light is `octaves`'.
     density: Density = .voxels,
-    /// With `density = .spheres`, whether a cloud's billows shade it. The sun's depth
-    /// at a step is the smooth spheres': with this the sun's light leaves the step
-    /// through a sphere as large as the billow there makes it, by the distance to the
-    /// displaced surface the step has read anyway. One billow does not shade the
-    /// next.
-    billow_shade: bool = true,
-    /// With `density = .spheres`, a sky of clouds in place of the config's: a square of
+    /// With `density = .bricks`, a sky of clouds in place of the config's: a square of
     /// `sky_side` tiles a side about the camera, `sky_tile_m` each, a cloud of its own
     /// seed somewhere in every tile, placed anew each frame, as high and as large as
     /// the first volume's placement says. None with a side of zero.
@@ -249,7 +242,7 @@ pub const CloudBench = struct {
     pub const GraphBlend = enum { across, holding };
     pub const GraphExchange = enum { through, walls };
     pub const DiffuseLight = enum { sphere_graph, octaves };
-    pub const Density = enum { voxels, spheres };
+    pub const Density = enum { voxels, bricks };
     /// Tagged by its walk level.
     pub const MarchCells = enum(u32) { @"1", @"2", @"4" };
 
@@ -352,8 +345,7 @@ pub const CloudBench = struct {
             .graph_sky_scatters = bench.graph_forward_sky == .scattered,
             .graph_blend_across = bench.graph_blend == .across,
             .graph_exchange_through = bench.graph_exchange == .through,
-            .sphere_density = bench.density == .spheres,
-            .billow_shade = bench.billow_shade,
+            .brick_density = bench.density == .bricks,
         };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },

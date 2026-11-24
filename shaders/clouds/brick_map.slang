@@ -1,0 +1,249 @@
+// The clouds' density as each frame makes it (src/render/clouds/BrickMap.zig): cubes
+// of bricks about the camera, the cascades, each with bricks twice the edge of the one
+// before's and as many an axis, so that each lies inside the next; a point reads the
+// finest cascade that holds it and no other. A brick is all air, all cloud, or, where
+// a cloud's surface may cross it, a block of voxels in the pool, which
+// modes/cloud_bricks.slang's kernels mark and fill.
+
+module brick_map;
+
+import clouds.bench_volume;
+import common.constants;
+import shared.bindings;
+import shared.uniforms;
+
+public ConstantBuffer<BrickMapUniforms> bricks;
+// Per brick, cascade by cascade, its BRICK_* flags and, from BRICK_SLOT_SHIFT up, one
+// more than its slot in the pool, zero for none.
+public StructuredBuffer<uint> brick_table;
+// Per group of GROUP_BRICKS bricks an axis, cascade by cascade, whether any holds
+// cloud.
+public StructuredBuffer<uint> brick_groups;
+// Per cascade, the rows of its bricks that hold cloud: the lowest, and one past the
+// highest; none where the first is not below the second.
+public StructuredBuffer<uint> brick_rows;
+// The pool. A slot holds the root of the density at the corners of its brick's voxels,
+// BRICK_SAMPLES an axis, so that a filtered read anywhere in a brick stays in its slot
+// and two bricks agree on the face they share.
+public Texture3D<float> brick_voxels;
+
+public static const uint BRICK_VOXELS = 8;
+public static const uint BRICK_SAMPLES = BRICK_VOXELS + 1;
+public static const uint GROUP_BRICKS = 8;
+// A cloud's surface may cross the brick.
+public static const uint BRICK_SURFACE = 1u << 0;
+// The brick lies inside a cloud whatever its billows do.
+public static const uint BRICK_SOLID = 1u << 1;
+public static const uint BRICK_CLAIMED = 1u << 2;
+public static const uint BRICK_SLOT_SHIFT = 8;
+
+public float brick_edge(uint cascade)
+{
+    return bricks.edge.x * float(1u << cascade);
+}
+
+public uint brick_index(uint cascade, uint3 brick)
+{
+    uint side = bricks.size.x;
+    return ((cascade * side + brick.z) * side + brick.y) * side + brick.x;
+}
+
+public uint group_index(uint cascade, uint3 group)
+{
+    uint side = bricks.size.x / GROUP_BRICKS;
+    return ((cascade * side + group.z) * side + group.y) * side + group.x;
+}
+
+// A slot's first texel in the pool.
+public uint3 slot_texel(uint slot)
+{
+    uint side = bricks.size.w;
+    return BRICK_SAMPLES * uint3(slot % side, slot / side % side, slot / (side * side));
+}
+
+bool cascade_holds(uint cascade, float3 pos)
+{
+    float3 local = pos - bricks.corners[cascade].xyz;
+    return all(local >= 0.0 && local < brick_edge(cascade) * float(bricks.size.x));
+}
+
+// The finest cascade that holds `pos`, or the cascades' count where none does, found
+// from `near`, a cascade taken to be near it.
+public uint cascade_of(float3 pos, uint near)
+{
+    uint cascade = min(near, bricks.size.y - 1);
+    while (cascade > 0 && cascade_holds(cascade - 1, pos))
+        cascade--;
+    while (cascade < bricks.size.y && !cascade_holds(cascade, pos))
+        cascade++;
+    return cascade;
+}
+
+// Where the ray leaves the box it is in.
+float box_exit(float3 pos, float3 dir, float3 inverse, float3 low, float3 high)
+{
+    float3 t = select(crosses(dir), (select(dir > 0.0, high, low) - pos) * inverse, float3(FLOAT_MAX));
+    return min(min(t.x, t.y), t.z);
+}
+
+// Where the ray enters the box, or FLOAT_MAX for a miss.
+float box_entry(float3 pos, float3 dir, float3 inverse, float3 low, float3 high)
+{
+    float3 a = (low - pos) * inverse;
+    float3 b = (high - pos) * inverse;
+    bool3 between = pos >= low && pos < high;
+    float3 near = select(crosses(dir), min(a, b), select(between, float3(-FLOAT_MAX), float3(FLOAT_MAX)));
+    float3 far = select(crosses(dir), max(a, b), float3(FLOAT_MAX));
+    float entry = max(max(near.x, near.y), near.z);
+    return entry < min(min(far.x, far.y), far.z) ? entry : FLOAT_MAX;
+}
+
+// A stretch's first point is read this far in, in the first cascade's bricks' edges,
+// so that it falls in the brick the ray enters and not, by rounding, in the one it
+// leaves.
+static const float WALK_NUDGE = 1e-3;
+// A walk gives up after this many stretches: far more than a ray across every cascade
+// takes.
+static const uint WALK_STRETCHES_MAX = 4096;
+
+// A ray's walk through the cascades from `start` on: stretch by stretch, [start,
+// stop), each within one brick, of table word `word`, or through air: a group of
+// bricks that holds no cloud, or what of a cascade lies above or below the rows of
+// its bricks that do. It ends where the ray leaves the last cascade.
+public struct BrickWalk
+{
+    public float start;
+    public float stop;
+    public uint word;
+    public uint cascade;
+    // The brick's lowest corner.
+    float3 low;
+    float3 pos;
+    float3 dir;
+    float3 inverse;
+    uint left;
+
+    // `near` is a cascade taken to be near where the walk starts.
+    public __init(float3 pos, float3 dir, float start, uint near)
+    {
+        this.pos = pos;
+        this.dir = dir;
+        inverse = safe_inverse(dir);
+        low = 0.0;
+        cascade = near;
+        left = WALK_STRETCHES_MAX;
+        enter(start);
+    }
+
+    public bool active()
+    {
+        return left > 0;
+    }
+
+    [mutating]
+    public void advance()
+    {
+        enter(stop);
+    }
+
+    [mutating]
+    void enter(float t)
+    {
+        start = t;
+        stop = t;
+        word = 0;
+        float probe = t + WALK_NUDGE * bricks.edge.x;
+        float3 at = pos + probe * dir;
+        cascade = cascade_of(at, cascade);
+        left = cascade < bricks.size.y ? left - 1 : 0;
+        if (left == 0)
+            return;
+        float edge = brick_edge(cascade);
+        float3 corner = bricks.corners[cascade].xyz;
+        uint3 brick = min(uint3((at - corner) / edge), bricks.size.x - 1);
+        uint3 group = brick / GROUP_BRICKS;
+        uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
+        if (brick.y >= rows.x && brick.y < rows.y && brick_groups[group_index(cascade, group)] != 0)
+        {
+            word = brick_table[brick_index(cascade, brick)];
+            low = corner + float3(brick) * edge;
+            stop = max(box_exit(pos, dir, inverse, low, low + edge), probe);
+            return;
+        }
+        if (brick.y >= rows.x && brick.y < rows.y)
+        {
+            float3 group_low = corner + float3(group) * (edge * float(GROUP_BRICKS));
+            stop = box_exit(pos, dir, inverse, group_low, group_low + edge * float(GROUP_BRICKS));
+        }
+        else
+        {
+            // Air as far as the rows that hold cloud, where the ray heads for them, or
+            // out of the cascade.
+            stop = box_exit(pos, dir, inverse, corner, corner + edge * float(bricks.size.x));
+            float towards = corner.y + edge * float(brick.y < rows.x ? rows.x : rows.y);
+            float entry = (towards - pos.y) * inverse.y;
+            stop = rows.x < rows.y && crosses(dir).y && entry > t ? min(stop, entry) : stop;
+        }
+        // Either may reach into the cascade before, whose own bricks hold what is there.
+        if (cascade > 0)
+        {
+            float3 inner = bricks.corners[cascade - 1].xyz;
+            float entry = box_entry(pos, dir, inverse, inner, inner + 0.5 * edge * float(bricks.size.x));
+            stop = entry > t ? min(stop, entry) : stop;
+        }
+        stop = max(stop, probe);
+    }
+
+    public bool solid()
+    {
+        return (word & BRICK_SOLID) != 0;
+    }
+
+    public bool air()
+    {
+        return !solid() && (word >> BRICK_SLOT_SHIFT) == 0;
+    }
+
+    // The edge of a voxel of the stretch's cascade.
+    public float voxel()
+    {
+        return brick_edge(cascade) / float(BRICK_VOXELS);
+    }
+
+    // The density at `at`, a point of a stretch that is not air.
+    public float density(float3 at)
+    {
+        if (solid())
+            return 1.0;
+        float3 within = saturate((at - low) / brick_edge(cascade)) * float(BRICK_VOXELS);
+        float3 texel = float3(slot_texel((word >> BRICK_SLOT_SHIFT) - 1)) + 0.5 + within;
+        float root = brick_voxels.SampleLevel(linear_clamp, texel * bricks.texel.xyz, 0.0);
+        return root * root;
+    }
+};
+
+// The optical depth from `pos`, near cascade `near`, along `dir` as far as `reach` or
+// to where the ray leaves the cascades, at `extinction` per unit density, or a value
+// past `depth_max` once it exceeds it: by steps of a voxel that lengthen as
+// `march_steps` has them, each read `offset` of its length along.
+public float brick_optical_depth(float3 pos, float3 dir, uint near, float extinction, float reach, float depth_max, float offset)
+{
+    float depth = 0.0;
+    for (BrickWalk walk = BrickWalk(pos, dir, 0.0, near); walk.active() && walk.start < reach && depth <= depth_max; walk.advance())
+    {
+        if (walk.air())
+            continue;
+        float span = min(walk.stop, reach) - walk.start;
+        if (walk.solid())
+        {
+            depth += extinction * span;
+            continue;
+        }
+        uint count;
+        float dt;
+        march_steps(span, extinction, walk.voxel(), FLOAT_MAX, depth, 1.0, count, dt);
+        for (uint i = 0; i < count; i++)
+            depth += extinction * walk.density(pos + (walk.start + (float(i) + offset) * dt) * dir) * dt;
+    }
+    return depth;
+}

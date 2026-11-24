@@ -82,7 +82,7 @@
         .sun = true,
         .sky = true,
         .bounce_limit = 4096,
-        .density = .spheres,
+        .density = .bricks,
         .sky_side = 32,
         .sky_tile_m = 3000,
         .sky_wind_m_s = 10,
