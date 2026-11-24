@@ -4,16 +4,14 @@
 // approximation marches the sun's single scattering exactly, and takes the diffuse
 // light, all but the sun's beam, which the view scatters into the high order scattering
 // and the sky's single scattering, from the transfer probes over every volume
-// (modes/cloud_bench_probes.slang) or from the MRPNN light's networks
-// (clouds/mrpnn.slang); or it takes all its light from the sphere-graph solve
-// (clouds/sphere_graph.slang), or from `Octaves`. The droplets are grey, so paths carry
-// one throughput.
+// (modes/cloud_bench_probes.slang); or it takes all its light from the sphere-graph
+// solve (clouds/sphere_graph.slang), or from `Octaves`. The droplets are grey, so paths
+// carry one throughput.
 
 import atmosphere.media;
 import atmosphere.phase;
 import clouds.bench_volume;
 import clouds.probe_field;
-import clouds.mrpnn;
 import clouds.sphere_density;
 import clouds.sphere_graph;
 import clouds.sphere_light;
@@ -29,8 +27,11 @@ RWTexture2D<float4> bench_reference;
 // rgb: radiance; a: the cloud's opacity along the view.
 [format("rgba32f")]
 RWTexture2D<float4> bench_approximation;
-// modes/cloud_bench_sky.slang's: the sky through the camera, for the background; the
-// sky by direction, for the light, is clouds/mrpnn.slang's `bench_sky`.
+// modes/cloud_bench_sky.slang's: at x 0 the sun's irradiance, from x 1 on the
+// harmonics of the sky's radiance; the sky by direction, for the light; and the sky
+// through the camera, for the background.
+Texture2D<float4> bench_sun;
+Texture2D<float4> bench_sky;
 Texture2D<float4> bench_sky_view;
 // modes/cloud_bench_sky.slang's `bench_sky_scatters_target`.
 Texture3D<float4> bench_sky_scatters;
@@ -226,15 +227,11 @@ float scattered_radiance(float4 light, float3 dir, float g)
 }
 
 // The diffuse light at `pos`, from the probes, read where a tent of `u` offsets it with
-// CLOUD_BENCH_PROBE_JITTER, or with CLOUD_BENCH_MRPNN from the networks, their stencil
-// turned by `u.x`, as `scattered_radiance` scatters it along `-dir`.
+// CLOUD_BENCH_PROBE_JITTER, as `scattered_radiance` scatters it along `-dir`.
 float3 diffuse_radiance(float3 pos, float3 dir, float g, float3 u)
 {
     float4 light[3];
-    if ((bench.options.z & CLOUD_BENCH_MRPNN) != 0)
-        mrpnn_light(pos, u.x, bench.volume_count.x, light);
-    else
-        probe_light(pos, u, light);
+    probe_light(pos, u, light);
     float3 radiance;
     for (uint c = 0; c < 3; c++)
         radiance[c] = scattered_radiance(light[c], dir, g);
@@ -562,10 +559,6 @@ struct ViewMarch : IViewMarch
     // Follows one scatter from the chosen step (`gathered_radiance`) instead of reading
     // the probes at every step.
     bool gather;
-    // Reads the diffuse light once, at the chosen step, past the march, as Hu et al.
-    // 2023 do: a network's read is costly, and one read a pixel is taken by all of a
-    // warp's at once, where reads along the march the warp's pixels reach apart.
-    bool reads_once;
     // The view's scatter splits into a forward peak, taken as straight on, and a broad
     // rest. Light the peak scatters keeps to the view, so with R the radiance arriving
     // along it, dR/dt = (1 - peak) sigma R - sigma (single scattering + (1 - peak) the
@@ -577,7 +570,7 @@ struct ViewMarch : IViewMarch
     float3 radiance;
     float transmittance;
     // The step chosen among those so far in proportion to the weight of the light it
-    // scatters, where `gather` follows a scatter or `reads_once` reads.
+    // scatters, where `gather` follows a scatter.
     float3 chosen_position;
     // The weight of the diffuse light all steps so far scatter.
     float diffuse_weight;
@@ -612,7 +605,7 @@ struct ViewMarch : IViewMarch
         {
             float diffuse_step = (1.0 - peak) * weight;
             diffuse_weight += diffuse_step;
-            if (gather || reads_once)
+            if (gather)
             {
                 if (rng.next4().x * diffuse_weight < diffuse_step)
                     chosen_position = position;
@@ -647,8 +640,7 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     bool octaves = bench.options.y > 1 && (bench.options.z & CLOUD_BENCH_OCTAVES) != 0;
     march.octaves = Octaves(dir, march.light, march.single_phase, octaves);
     march.multiple_scattering = bench.options.y > 1 && !octaves;
-    march.reads_once = (bench.options.z & CLOUD_BENCH_MRPNN) != 0;
-    march.gather = !march.reads_once && (bench.options.z & CLOUD_BENCH_PROBE_GATHER) != 0;
+    march.gather = (bench.options.z & CLOUD_BENCH_PROBE_GATHER) != 0;
     march.forward_peak = march.multiple_scattering && (bench.options.z & CLOUD_BENCH_FORWARD_PEAK) != 0;
     march.peak = march.forward_peak ? cloud_phase_peak(false) : 0.0;
     march.broad_g = march.forward_peak ? cloud_phase_broad_mean_cosine(false) : cloud_phase_mean_cosine(false);
@@ -658,13 +650,8 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     march.diffuse_weight = 0.0;
     march_view(march, pos, dir, phase, count, jitter, ray.s.rng);
     float3 radiance = march.radiance;
-    if (march.diffuse_weight > 0.0)
-    {
-        if (march.reads_once)
-            radiance += march.diffuse_weight * diffuse_radiance(march.chosen_position, dir, march.broad_g, jitter.next4().xyz);
-        else if (march.gather)
-            radiance += march.diffuse_weight * gathered_radiance(march.light, march.chosen_position, dir, march.forward_peak, count, ray.s.rng);
-    }
+    if (march.diffuse_weight > 0.0 && march.gather)
+        radiance += march.diffuse_weight * gathered_radiance(march.light, march.chosen_position, dir, march.forward_peak, count, ray.s.rng);
     radiance += march.transmittance * march.light.sky_background(ray.s.pixel);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);

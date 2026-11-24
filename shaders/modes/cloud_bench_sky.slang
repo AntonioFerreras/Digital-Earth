@@ -28,13 +28,7 @@ RWTexture2D<float4> bench_sky_target;
 [format("rgba16f")]
 RWTexture2D<float4> bench_sky_view_target;
 // Texel (0, 0): the sun's irradiance; texels (1 + j, 0): the sky's radiance projected
-// onto spherical harmonic j, for the approximation's sky light; texels
-// (BENCH_SUN_FRAME_SKY + j, 0), to order 2, onto those of the sun's frame
-// (clouds/bench_volume.slang's `sun_frame`, the sun as z); and texels
-// (BENCH_SKY_DIRECT_FLUX + 9 k + j, 0), the flux along axis k of the sky's light
-// weighed by harmonic j of the sun's frame, -integral L Y_j omega_k, so that the flux of
-// the sky's light through a transmittance of harmonics t_j is their dot with t. The
-// MRPNN light's sky network turns both about the sun as its stencil turns.
+// onto spherical harmonic j, for the approximation's sky light.
 [format("rgba32f")]
 RWTexture2D<float4> bench_sun_target;
 // Slice n: `bench_sky_target` after n scatters by the droplets' phase, the light from
@@ -108,22 +102,10 @@ void bake_sun(uint3 thread: SV_DispatchThreadID)
 {
     bench_sun_target[uint2(0, 0)] = float4(sun_irradiance(bench.centre.xyz, frame.sun_direction.xyz), 0.0);
 
-    float3 sun = bench_sun_direction();
-    float3 across;
-    float3 across2;
-    sun_frame(sun, across, across2);
     // A Fibonacci sphere of directions, each reading its nearest texel.
     float3 sky[SH3_COUNT];
     for (uint j = 0; j < SH3_COUNT; j++)
         sky[j] = 0.0;
-    float3 sun_frame_sky[SH2_COUNT];
-    float3 direct_flux[3][SH2_COUNT];
-    for (uint j = 0; j < SH2_COUNT; j++)
-    {
-        sun_frame_sky[j] = 0.0;
-        for (uint k = 0; k < 3; k++)
-            direct_flux[k][j] = 0.0;
-    }
     for (uint i = 0; i < SKY_PROJECTION_DIRECTION_COUNT; i++)
     {
         float z = 1.0 - (2.0 * float(i) + 1.0) / float(SKY_PROJECTION_DIRECTION_COUNT);
@@ -135,24 +117,10 @@ void bake_sun(uint3 thread: SV_DispatchThreadID)
         float basis[SH3_COUNT] = sh_basis<3>(dir);
         for (uint j = 0; j < SH3_COUNT; j++)
             sky[j] += radiance * basis[j];
-        float sun_frame_basis[SH2_COUNT] = sh_basis<2>(float3(dot(dir, across), dot(dir, across2), dot(dir, sun)));
-        for (uint j = 0; j < SH2_COUNT; j++)
-        {
-            sun_frame_sky[j] += radiance * sun_frame_basis[j];
-            // The light from `dir` travels against it.
-            for (uint k = 0; k < 3; k++)
-                direct_flux[k][j] -= radiance * sun_frame_basis[j] * dir[k];
-        }
     }
     float weight = 4.0 * PI / float(SKY_PROJECTION_DIRECTION_COUNT);
     for (uint j = 0; j < SH3_COUNT; j++)
         bench_sun_target[uint2(1 + j, 0)] = float4(weight * sky[j], 0.0);
-    for (uint j = 0; j < SH2_COUNT; j++)
-    {
-        bench_sun_target[uint2(BENCH_SUN_FRAME_SKY + j, 0)] = float4(weight * sun_frame_sky[j], 0.0);
-        for (uint k = 0; k < 3; k++)
-            bench_sun_target[uint2(BENCH_SKY_DIRECT_FLUX + k * SH2_COUNT + j, 0)] = float4(weight * direct_flux[k][j], 0.0);
-    }
 }
 
 // Slice `bench.volume_count.y`, after `bake_sky` and the slice before it: the sky's

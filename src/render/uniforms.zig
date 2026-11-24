@@ -56,7 +56,6 @@ pub const CloudBenchFlags = packed struct(u32) {
     probe_jitter: bool = false,
     blue_noise: bool = false,
     sun_linear: bool = false,
-    mrpnn: bool = false,
     sphere_graph: bool = false,
     graph_closure: bool = false,
     octaves: bool = false,
@@ -64,7 +63,7 @@ pub const CloudBenchFlags = packed struct(u32) {
     graph_blend_across: bool = false,
     graph_sun_map: bool = false,
     graph_exchange_through: bool = false,
-    _: u10 = 0,
+    _: u11 = 0,
 };
 
 /// CLOUD_BENCH_VOLUMES.
@@ -78,7 +77,6 @@ pub const CloudBenchVolumeUniforms = extern struct {
     density: [4]f32,
     firsts: [4]u32,
     photons: [4]u32,
-    lods: [4]u32,
 };
 
 pub const CloudBenchUniforms = extern struct {

@@ -128,11 +128,7 @@ pub const CloudBench = struct {
     /// Scattering in the dense core goes on for thousands of bounces.
     bounce_limit: u32 = 4096,
     /// Where the approximation takes the diffuse light, all but the sun's beam, that its
-    /// view scatters: the transfer probes, baked for the cloud, or `mrpnn`, after Hu et
-    /// al. 2023, networks that read a stencil of the density about the point at each of
-    /// the density's levels, the sun's with the sun's optical depth there, and bake
-    /// nothing for any cloud (shaders/clouds/mrpnn.slang). The networks are read once a
-    /// view, at one step drawn in proportion to the light it scatters. `sphere_graph`
+    /// view scatters: the transfer probes, baked for the cloud. `sphere_graph`
     /// takes all its light, the sun's beam too, from a diffusion solve over the spheres
     /// of the procedural clouds, swept on each frame
     /// (shaders/clouds/sphere_graph.slang); with any other volume the probes stand in.
@@ -204,7 +200,7 @@ pub const CloudBench = struct {
     /// method's authors' way: the light leaving the first sphere a ray meets.
     graph_exchange: GraphExchange = .through,
     /// How the approximation takes the light its view's scatter receives from the
-    /// probes; with `mrpnn` only whether the forward peak is carried along the view.
+    /// probes.
     first_scatter: FirstScatter = .forward_peak,
     /// How the approximation turns the probes' fluence and flux into the radiance it
     /// scatters: P1, which goes negative where the light is strongly directional, or a
@@ -286,7 +282,7 @@ pub const CloudBench = struct {
     pub const GraphExchange = enum { through, walls };
     pub const GraphSunDepths = enum { march, map };
     pub const GraphDensity = enum(u32) { voxels, spheres };
-    pub const DiffuseLight = enum { probes, mrpnn, sphere_graph, octaves };
+    pub const DiffuseLight = enum { probes, sphere_graph, octaves };
     /// Tagged by its multiple of 128 less one.
     pub const SunTexels = enum(u32) {
         @"128",
@@ -398,7 +394,6 @@ pub const CloudBench = struct {
             .sun_linear = bench.probe_sun_fit == .linear,
             .probe_jitter = bench.probe_jitter,
             .blue_noise = bench.blue_noise,
-            .mrpnn = bench.diffuse_light == .mrpnn,
             .sphere_graph = bench.diffuse_light == .sphere_graph,
             .graph_closure = bench.graph_view == .closure,
             .octaves = bench.diffuse_light == .octaves,

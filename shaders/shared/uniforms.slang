@@ -119,31 +119,28 @@ public static const uint CLOUD_BENCH_BLUE_NOISE = 1u << 12;
 // The probes fit the sun's fluence itself instead of its log, clamped at zero where
 // the harmonics ring below it (modes/cloud_bench_probes.slang).
 public static const uint CLOUD_BENCH_SUN_LINEAR = 1u << 13;
-// The approximation takes the diffuse light from the MRPNN light's networks instead
-// of the probes, read once a view (clouds/mrpnn.slang).
-public static const uint CLOUD_BENCH_MRPNN = 1u << 14;
 // The approximation takes all its light from the sphere-graph solve
 // (clouds/sphere_graph.slang); read by src/render/CloudBench.zig alone.
-public static const uint CLOUD_BENCH_SPHERE_GRAPH = 1u << 15;
+public static const uint CLOUD_BENCH_SPHERE_GRAPH = 1u << 14;
 // The sphere-graph light's fluence reaches the view through the cloud's whole
 // extinction, scattered by the droplets' phase with its flux, instead of isotropically
 // through the rescaled medium (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_GRAPH_CLOSURE = 1u << 16;
+public static const uint CLOUD_BENCH_GRAPH_CLOSURE = 1u << 15;
 // The approximation takes the light past the sun's and the sky's first scatter from
 // Wrenninge, Kulla and Lundqvist 2013's octaves instead of the probes
 // (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_OCTAVES = 1u << 17;
+public static const uint CLOUD_BENCH_OCTAVES = 1u << 16;
 // The sphere-graph light's rescaled view takes the sky its cloud scatters forward as
 // the droplets' scatters blur it (modes/cloud_bench.slang's `sky_forward`) instead of
 // as the sky's harmonics smooth it.
-public static const uint CLOUD_BENCH_GRAPH_SKY_SCATTERS = 1u << 18;
+public static const uint CLOUD_BENCH_GRAPH_SKY_SCATTERS = 1u << 17;
 // The sphere-graph light's fluence at a point blends the fields of every sphere within
 // a transport mean free path of the deepest there, instead of those that hold it
 // (clouds/sphere_light.slang's `graph_fluence`).
-public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 19;
+public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 18;
 // The sphere-graph light's march reads the sun's optical depths from its map of them
 // instead of marching the density for each (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_GRAPH_SUN_MAP = 1u << 20;
+public static const uint CLOUD_BENCH_GRAPH_SUN_MAP = 1u << 19;
 
 // The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
 // in its own frame, "cloud units", turned about the vertical and shifted into the
@@ -174,9 +171,6 @@ public struct CloudBenchVolumeUniforms {
     // x: the first of a round's photons that enter its box, y: their count; zw:
     // unused.
     public uint4 photons;
-    // x: its first slice in the density's levels (clouds/bench_volume.slang); yzw:
-    // unused.
-    public uint4 lods;
 };
 
 // The cloud bench (modes/cloud_bench.slang).

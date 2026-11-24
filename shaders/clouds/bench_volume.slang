@@ -27,12 +27,6 @@ public Texture3D<float> bench_density;
 // Per volume, the majorants of its cells, then of cells 2 and 4 times as large per
 // axis, for walks of level 1 and 2, stacked along z.
 public Texture3D<float> bench_majorants;
-// Per volume, its density's levels: its mean density over cells of 2^level voxels per
-// axis, air past its grid, for levels DENSITY_LOD_FIRST to DENSITY_LOD_LAST, one after
-// another along z from its `lods.x`.
-public Texture3D<float> bench_density_lods;
-public static const uint DENSITY_LOD_FIRST = 3;
-public static const uint DENSITY_LOD_LAST = 7;
 
 // `xz` turned by the angle of cosine and sine `turn`, counter-clockwise seen from
 // above.
@@ -127,8 +121,6 @@ public struct BenchVolume
     float density_max;
     // Its first slice in `bench_majorants` of each walk level.
     uint3 majorant_firsts;
-    // Its first slice in `bench_density_lods`.
-    uint lods_first;
 
     // Reads the fields one by one, as a copy of the whole indexed struct goes through
     // local memory.
@@ -151,7 +143,6 @@ public struct BenchVolume
         extinction = bench.medium.x * bench.origin.w;
         density_origin = bench.volumes[index].density;
         majorant_firsts = bench.volumes[index].firsts.xyz;
-        lods_first = bench.volumes[index].lods.x;
     }
 
     public float3 local(float3 pos)
@@ -190,35 +181,6 @@ public struct BenchVolume
         // Selected, not indexed: a vector indexed at run time goes through local memory.
         uint first = level == 0 ? majorant_firsts.x : level == 1 ? majorant_firsts.y : majorant_firsts.z;
         return min(bench_majorants.Load(int4(cell.xy, first + cell.z, 0)), density_max);
-    }
-
-    // Its first slice in `bench_density_lods` of the cells of 2^level voxels.
-    public uint lods_slice(uint level)
-    {
-        uint first = lods_first;
-        for (uint below = DENSITY_LOD_FIRST; below < level; below++)
-            first += (size.z + (1u << below) - 1) >> below;
-        return first;
-    }
-
-    // Where `q` reads the cells of 2^level voxels, DENSITY_LOD_FIRST to
-    // DENSITY_LOD_LAST, in `bench_density_lods`'s layout, trilinear between their
-    // centres: the texture coordinate.
-    public float3 lods_coordinate(float3 q, uint level)
-    {
-        uint3 cells = (size + (1u << level) - 1) >> level;
-        // Clamped to the outer cells' centres, which keeps the filter off the
-        // neighbouring levels' and volumes' cells.
-        float3 t = clamp((q - grid_min) / (voxel * float(1u << level)), 0.5, float3(cells) - 0.5);
-        uint3 texels;
-        bench_density_lods.GetDimensions(texels.x, texels.y, texels.z);
-        return float3(t.xy, t.z + float(lods_slice(level))) / float3(texels);
-    }
-
-    // The mean extinction over the cells of a level at `coordinate` of `lods_coordinate`.
-    public float mean_extinction(float3 coordinate)
-    {
-        return extinction * min(bench_density_lods.SampleLevel(linear_clamp, coordinate, 0.0), density_max);
     }
 
     public bool contains(float3 q)
@@ -267,11 +229,6 @@ public static const uint2 BENCH_SKY_SIZE = uint2(256, 128);
 // first. Past them the droplets' phase has faded the bands above the sky's harmonics
 // to a hundredth.
 public static const uint BENCH_SKY_SCATTERS = 6;
-// Where the sky's harmonics in the sun's frame start along modes/cloud_bench_sky.slang's
-// `bench_sun_target`, past the sun's irradiance and the sky's own harmonics, and then the
-// flux of the sky's light per harmonic of the transmittance, each axis's in turn.
-public static const uint BENCH_SUN_FRAME_SKY = 1 + SH3_COUNT;
-public static const uint BENCH_SKY_DIRECT_FLUX = BENCH_SUN_FRAME_SKY + SH2_COUNT;
 
 public float2 sky_uv(float3 dir)
 {

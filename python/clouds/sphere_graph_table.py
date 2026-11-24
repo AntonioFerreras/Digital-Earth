@@ -44,8 +44,8 @@ import numpy as np
 import taichi as ti
 import torch
 
+import common
 import sphere_graph_solve as graph
-from sun_network import common
 
 NODES = 24
 # The inputs' squashes onto [0, 1] (clouds/sphere_light.slang's `sun_correction`).

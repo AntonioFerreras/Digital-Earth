@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from sun_network import common
+import common
 
 # src/render/SphereCells.zig's.
 CELL_COUNTS = (1, 7, 15, 27)

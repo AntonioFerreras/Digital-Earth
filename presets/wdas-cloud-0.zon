@@ -70,7 +70,7 @@
         .sun = true,
         .sky = true,
         .bounce_limit = 4096,
-        .diffuse_light = .mrpnn,
+        .diffuse_light = .probes,
         .first_scatter = .forward_peak,
         .probe_closure = .von_mises_fisher,
         .probe_jitter = true,

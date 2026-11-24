@@ -20,7 +20,6 @@ const usage =
     \\  datagen         MLP training data
     \\  bake-textures   decode Earth maps into the raw cache
     \\  bake-probes     bake the cloud bench's probe field into a file, for validation
-    \\  bake-sky        the cloud bench's sky's harmonics over the sun's heights, for training
     \\  download        fetch the streamed terrain tiles (13 GB) into <data>/tiles/
     \\
     \\options:
@@ -73,12 +72,6 @@ const usage =
     \\  --out <file.eprb>              the baked field (required)
     \\  --half <file.eprb>             also the field at half the walks, for the split-half noise
     \\
-    \\bake-sky options (the config's cloud bench and atmosphere):
-    \\  --out <file.f32>               per sun, little-endian floats: its cos_zenith and
-    \\                                 azimuth in degrees, then the sky's radiance's
-    \\                                 harmonics to order 2, each its r, g and b
-    \\                                 (required)
-    \\
     \\datagen options (the symmetric scene's radiance at uvwz points):
     \\  --sampling uniform|grid        point set (default: uniform)
     \\  --count <n>                    uniform: points to draw (required); --points: use the first n
@@ -97,7 +90,7 @@ const usage =
     \\
 ;
 
-const Command = enum { view, render, datagen, @"bake-textures", @"bake-probes", @"bake-sky", download };
+const Command = enum { view, render, datagen, @"bake-textures", @"bake-probes", download };
 
 const Arguments = struct {
     command: Command = .view,
@@ -190,10 +183,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         },
         .@"bake-probes" => bakeProbes(gpa, io, arguments) catch |err| {
             log.err("bake-probes failed: {t}", .{err});
-            return 1;
-        },
-        .@"bake-sky" => bakeSky(gpa, io, arguments) catch |err| {
-            log.err("bake-sky failed: {t}", .{err});
             return 1;
         },
         .@"bake-textures" => bakeTextures(gpa, io, arguments) catch |err| {
@@ -597,62 +586,6 @@ fn bakeProbes(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
 /// The bake renders an image only to drive its frames.
 const bake_size = [2]u32{ 16, 16 };
 
-/// Writes the cloud bench's sky, projected onto the spherical harmonics to order 2 as
-/// the approximation bakes it (shaders/modes/cloud_bench_sky.slang's `bake_sun`), under
-/// suns from the lowest the bench takes to overhead, for the sky's network
-/// (python/clouds/sun_network/sky.py) to train under the skies it will see. The heights
-/// are spaced by the square of their share of the range, finest at the lowest sun,
-/// where the sky changes fastest.
-fn bakeSky(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
-    const out_path = arguments.out_path orelse {
-        log.err("bake-sky needs --out", .{});
-        return error.InvalidArguments;
-    };
-    var config = try initialConfig(gpa, io, arguments);
-    defer config.deinit(gpa);
-    config.mode = .cloud_bench;
-    config.cloud_bench.view = .approximation;
-    // The networks bake no probes; the sky's bake runs as the sun moves either way.
-    config.cloud_bench.diffuse_light = .mrpnn;
-    const data_root: assets.DataRoot = try .open(io, arguments.data_path);
-    defer data_root.close(io);
-    const device = try initHeadlessDevice(gpa, io, arguments);
-    defer device.deinit();
-    var renderer = try initOfflineRenderer(gpa, io, arguments, &config, bake_size, data_root, device, null, .{ .file = null });
-    defer renderer.deinit();
-
-    const CloudBench = render.CloudBench;
-    const Row = extern struct { cos_zenith: f32, azimuth_degrees: f32, harmonics: [CloudBench.sky_harmonics_order2][3]f32 };
-    const rows = try gpa.alloc(Row, bake_sky_heights * bake_sky_azimuths);
-    defer gpa.free(rows);
-    const lowest = render.Post.auto_exposure_table[0][0];
-    for (0..bake_sky_heights) |height| {
-        const share = @as(f64, @floatFromInt(height)) / @as(f64, @floatFromInt(bake_sky_heights - 1));
-        for (0..bake_sky_azimuths) |azimuth| {
-            config.bench_sun = .{
-                .cos_zenith = lowest + (1 - lowest) * share * share,
-                .azimuth_degrees = 360 * @as(f64, @floatFromInt(azimuth)) / @as(f64, @floatFromInt(bake_sky_azimuths)),
-            };
-            try renderer.render(config.camera.view(config.sunDirection()), config.tone());
-            const row = &rows[height * bake_sky_azimuths + azimuth];
-            row.* = .{ .cos_zenith = @floatCast(config.bench_sun.cos_zenith), .azimuth_degrees = @floatCast(config.bench_sun.azimuth_degrees), .harmonics = undefined };
-            try renderer.mode.cloud_bench.readSkyHarmonics(&row.harmonics);
-        }
-    }
-    const file = try Io.Dir.cwd().createFile(io, out_path, .{});
-    defer file.close(io);
-    var buffer: [1 << 16]u8 = undefined;
-    var file_writer = file.writer(io, &buffer);
-    try file_writer.interface.writeAll(std.mem.sliceAsBytes(rows));
-    try file_writer.interface.flush();
-    std.debug.print("bake-sky: {d} suns -> {s}\n", .{ rows.len, out_path });
-}
-
-/// The suns of `bake-sky`: the sky about a low sun changes over a few degrees, which 64
-/// heights spaced by their square step through in under a degree at the horizon; and
-/// azimuths all about, as the sun may stand anywhere about the cloud.
-const bake_sky_heights = 64;
-const bake_sky_azimuths = 8;
 /// Short enough for a dispatch not to stall a display GPU for long.
 const bake_rounds_per_frame = 32;
 

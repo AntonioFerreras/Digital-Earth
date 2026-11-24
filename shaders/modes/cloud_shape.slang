@@ -42,8 +42,8 @@ struct ShapeUniforms
     uint4 cells;
     // xyz: the cells per axis it reads there, twice as fine; w: their first slice.
     uint4 finer;
-    // x: what a density's level or the occupancy's distance is scaled by; y: the mean
-    // density past which an occupancy texel holds cloud.
+    // x: what the occupancy's distance is scaled by; y: the mean density past which an
+    // occupancy texel holds cloud.
     float4 scale;
     // The Gaussian's taps, the centre's at `line.z`.
     float4 weights[8];
@@ -69,8 +69,8 @@ RWTexture3D<float> shape_noise;
 // The density as src/render/DensityAtlas.zig encodes it, from `shape.density_first` on.
 [format("r8")]
 RWTexture3D<float> shape_density;
-// A volume's values per cell, each grid from a slice of its own on: the majorants, the
-// density's levels or the occupancy.
+// A volume's values per cell, each grid from a slice of its own on: the majorants or
+// the occupancy.
 [format("r16f")]
 RWTexture3D<float> shape_cells;
 // The pass's noise counted by value over its reach, HISTOGRAM_BINS, then over the
@@ -546,40 +546,6 @@ void coarser_majorants(uint3 cell: SV_DispatchThreadID)
             most = max(most, shape_cells[fine + uint3(0, 0, shape.finer.w)]);
     }
     shape_cells[cell + uint3(0, 0, shape.cells.w)] = most;
-}
-
-// The density's first level: its mean over a brick, air past the grid's end.
-[shader("compute")]
-[numthreads(4, 4, 4)]
-void levels(uint3 cell: SV_DispatchThreadID)
-{
-    if (any(cell >= shape.cells.xyz))
-        return;
-    uint3 first = cell * shape.voxels.w;
-    uint3 end = min(first + shape.voxels.w, shape.voxels.xyz);
-    float sum = 0.0;
-    for (uint z = first.z; z < end.z; z++)
-        for (uint y = first.y; y < end.y; y++)
-            for (uint x = first.x; x < end.x; x++)
-                sum += shape_from[uint3(x, y, z)];
-    shape_cells[cell + uint3(0, 0, shape.cells.w)] = sum * shape.scale.x;
-}
-
-// A level after it: the mean of the cells of the one before it covers.
-[shader("compute")]
-[numthreads(4, 4, 4)]
-void coarser_levels(uint3 cell: SV_DispatchThreadID)
-{
-    if (any(cell >= shape.cells.xyz))
-        return;
-    float sum = 0.0;
-    for (uint corner = 0; corner < 8; corner++)
-    {
-        uint3 fine = 2 * cell + uint3(corner & 1, corner >> 1 & 1, corner >> 2 & 1);
-        if (all(fine < shape.finer.xyz))
-            sum += shape_cells[fine + uint3(0, 0, shape.finer.w)];
-    }
-    shape_cells[cell + uint3(0, 0, shape.cells.w)] = sum * shape.scale.x;
 }
 
 // src/assets/ProceduralCloud.zig's `far`.

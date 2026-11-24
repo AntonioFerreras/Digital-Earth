@@ -84,7 +84,6 @@ earth [command] [options]
 | `bake-textures` | decode the NASA PNGs into `<data>/cache/` |
 | `download` | fetch the streamed terrain tiles into `<data>/tiles/` |
 | `datagen` | MLP training data and scattering tables from the symmetric path tracer |
-| `bake-sky` | the cloud bench's sky, in spherical harmonics, under suns from the horizon up, for the sky network's training (`python/clouds/sun_network/sky.py`) |
 
 Options for every command:
 

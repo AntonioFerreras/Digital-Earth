@@ -1,8 +1,7 @@
 //! A procedural cloud's voxels made on the GPU (shaders/modes/cloud_shape.slang): the
 //! steps of src/assets/ProceduralCloud.zig's `Noise.passes`, each a kernel over the
 //! grid, from the cloud's spheres to all the bench reads of a volume: its density as
-//! DensityAtlas encodes it, its majorants, its density's levels and the distances its
-//! occupancy starts from. Nothing is read back: a pass's stretch and mean stay in a
+//! DensityAtlas encodes it, its majorants and the distances its occupancy starts from. Nothing is read back: a pass's stretch and mean stay in a
 //! buffer the next kernel reads, and every result is written where the bench's shaders
 //! read it.
 //!
@@ -47,8 +46,6 @@ const Step = enum {
     displace,
     majorants,
     coarser_majorants,
-    levels,
-    coarser_levels,
     occupancy_seed,
     occupancy_line,
 };
@@ -83,11 +80,6 @@ pub const Targets = struct {
     majorants: gpu.Texture,
     /// The first slice of each walk level's cells, the finest level first.
     majorant_firsts: []const u32,
-    levels: gpu.Texture,
-    /// The first slice of the density's first level, the others after it, and how
-    /// many there are.
-    level_first: u32,
-    level_count: u32,
     occupancy: gpu.Texture,
 };
 
@@ -114,7 +106,7 @@ const brick_values = 16;
 const histogram_bins = 1 << 18;
 const histogram_groups = 1 << 9;
 const far = 4095;
-/// A brick is a majorant's cell and a cell of the density's first level.
+/// A brick is a majorant's cell.
 const brick_voxels = CloudVolume.majorant_cell;
 
 const log = std.log.scoped(.cloud_shape);
@@ -352,22 +344,6 @@ pub fn bake(shape: *CloudShape, io: std.Io, seed: u32, billowy: bool, targets: T
         try shape.record(part.commands, if (level == 0) .majorants else .coarser_majorants, work, cells);
     }
     try part.end(&laps, "majorants");
-
-    part = try .begin(shape);
-    cells = bricks;
-    var first = targets.level_first;
-    const level_bound: Bound = .{ .density = targets.density, .cells = targets.levels };
-    for (0..targets.level_count) |level| {
-        if (level > 0) {
-            shape.uniforms.finer = shape.uniforms.cells;
-            first += cells[2];
-            cells = CloudBench.coarserCells(cells, 2);
-        }
-        shape.uniforms.cells = .{ cells[0], cells[1], cells[2], first };
-        shape.uniforms.scale[0] = 1.0 / @as(f32, if (level == 0) brick_voxels * brick_voxels * brick_voxels else 8);
-        try shape.record(part.commands, if (level == 0) .levels else .coarser_levels, level_bound, cells);
-    }
-    try part.end(&laps, "density levels");
 
     part = try .begin(shape);
     const texels = CloudBench.coarserCells(voxels, CloudVolume.distance_downsample);

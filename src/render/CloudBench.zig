@@ -17,12 +17,7 @@
 //! medium, their layout, or where the volumes lie from the first changes, and are
 //! relit when the light does. Their sums resume from ProbeCache's for the same
 //! settings, and are stored there, read back from the GPU, when the bake stops, its
-//! settings change, or the bench closes. The MRPNN light (shaders/clouds/mrpnn.slang)
-//! stands in for the probes when asked, with nothing baked for any cloud: a network for
-//! the sun's light whose weights the build embeds (stencil_network.zig), which reads a
-//! stencil of the density's levels about each point and the sun's depths over them,
-//! baked as the sun or the volumes change (shaders/modes/cloud_bench_mrpnn.slang), and
-//! one for the sky's light that reads the same stencil's density (sky_network.zig).
+//! settings change, or the bench closes.
 //! The sphere-graph light (shaders/clouds/sphere_graph.slang, SphereGraph.zig) takes
 //! the approximation's place where every volume is a procedural cloud: a solve over
 //! the cells of the clouds' spheres, which the host measures as they move
@@ -80,7 +75,6 @@ probe_lighting: BenchKernel,
 probe_fill: BenchKernel,
 sun_least_bake: BenchKernel,
 sun_reach_bake: BenchKernel,
-sun_depths_bake: BenchKernel,
 /// The sphere-graph light's kernels, in the order a frame runs them, and the march
 /// that reads their solve.
 graph_rates: BenchKernel,
@@ -117,17 +111,6 @@ density: DensityAtlas,
 /// Every volume's majorant grids at walk levels 0, 1 and 2, stacked along z where
 /// each volume's `majorant_firsts` places them.
 majorants: gpu.Texture,
-/// Every volume's density levels, its means over cells of 2^level voxels for levels
-/// `density_lod_first` on, one after another along z from its `lods[0]`.
-density_lods: gpu.Texture,
-/// The MRPNN light's networks' weights, the sun's (src/render/stencil_network.zig) and
-/// the sky's (src/render/sky_network.zig), and the sun's optical depths over every
-/// volume's density levels that the sun's reads, laid out as `density_lods`, as of
-/// `sun_depths_key`.
-stencil_network: gpu.Buffer,
-sky_network: gpu.Buffer,
-sun_depths: gpu.Texture,
-sun_depths_key: ?SunDepthsKey,
 /// The sky's march reads the atmosphere's table, rebaked when the preset changes.
 atmosphere: MultipleScatteringLut,
 atmosphere_stale: bool,
@@ -213,11 +196,6 @@ const Global = enum {
     bench_probe_sky,
     bench_probe_light_values,
     bench_probe_light_target,
-    bench_density_lods,
-    bench_stencil_network,
-    bench_sky_network,
-    bench_sun_depths,
-    bench_sun_depths_target,
     graph,
     graph_spheres,
     graph_clouds,
@@ -288,7 +266,6 @@ const Arrangement = struct { first: [4]f32, others: [volume_count - 1]ProbeCache
 /// What a layout is built for: zero budget and ratio for the dense grid.
 const LayoutKey = struct { adaptive: bool, budget: u32, depth_ratio: f32, arrangement: Arrangement };
 const SunReachKey = struct { extinction: f32, arrangement: Arrangement, caps: [volume_count]f32 };
-const SunDepthsKey = struct { sun_direction: [4]f32, turn: [4]f32, extinction: f32, arrangement: Arrangement };
 const ProbeFitKey = struct { probe: ProbeKey, walks: u32, sun_order3: bool, sun_linear: bool };
 const ProbeLightKey = struct { probe: ProbeKey, walks: u32, light: LightKey, flags: u32 };
 
@@ -328,7 +305,6 @@ const Key = struct {
         flags.photons = false;
         flags.leaf_lengths = false;
         flags.sun_order3 = false;
-        flags.mrpnn = false;
         flags.sphere_graph = false;
         flags.graph_closure = false;
         flags.octaves = false;
@@ -357,13 +333,8 @@ const sky_scatter_count = 6;
 const sky_view_stride = 4;
 /// SH3_COUNT in shaders/common/spherical_harmonics.slang.
 const sh_count = 16;
-/// SH2_COUNT there.
-pub const sky_harmonics_order2 = 9;
-/// The texels `sun` holds past the sky's harmonics: those of the sky's to order 2 in the
-/// sun's frame, then three times as many of its light's flux (BENCH_SKY_DIRECT_FLUX in
-/// shaders/clouds/bench_volume.slang).
-const sun_frame_texels = 4 * sky_harmonics_order2;
-const sun_texels = 1 + sh_count + sun_frame_texels;
+/// The sun's irradiance, then the sky's harmonics.
+const sun_texels = 1 + sh_count;
 /// Probes per axis of the dense layout.
 const dense_resolution = 64;
 /// The colour channels, each a third of `Probes.atlas` along z.
@@ -376,15 +347,6 @@ const layout_settle_frames = 10;
 const refit_frames = 4;
 /// SUN_DEPTH_STRIDE in shaders/modes/cloud_bench_probes.slang.
 const sun_depth_stride = 8;
-const stencil_network_weights = @import("stencil_network.zig").weights;
-const sky_network_weights = @import("sky_network.zig").weights;
-
-comptime {
-    // STENCIL_NETWORK_VECTORS and SKY_NETWORK_VECTORS in shaders/clouds/mrpnn.slang,
-    // four weights each.
-    assert(stencil_network_weights.len == 4 * 6537);
-    assert(sky_network_weights.len == 4 * 5076);
-}
 /// SUN_BIN_COUNT in shaders/modes/cloud_bench_probes.slang; each bin sums four floats.
 const sun_bin_count = 64;
 /// SunTransfer in shaders/modes/cloud_bench_probes.slang: a float, then SUN_QUANTIZED
@@ -626,9 +588,9 @@ const Volume = struct {
     const Shaped = struct { io: std.Io, seed: u32, billowy: bool };
 
     /// Reads or makes the volume of `slot` from `source`, its encoded density into
-    /// `density`, its majorant grids, which bound the decoded density, into
-    /// `majorants`, and its density's levels into `lods`; where its data starts is the
-    /// bench's to set, as it packs every volume's.
+    /// `density` and its majorant grids, which bound the decoded density, into
+    /// `majorants`; where its data starts is the bench's to set, as it packs every
+    /// volume's.
     fn init(
         gpa: std.mem.Allocator,
         device: gpu.Device,
@@ -638,11 +600,10 @@ const Volume = struct {
         erosion_tables: *const ErosionTables,
         density: *DensityAtlas.Volume,
         majorants: *[walk_levels]CellGrid,
-        lods: *[density_lod_count]CellGrid,
     ) InitError!Volume {
         switch (source) {
             .file => {},
-            .procedural => |procedural| if (procedural.noise == .passes or !procedural.billowy) return initShaped(gpa, device, slot, procedural, density, majorants, lods),
+            .procedural => |procedural| if (procedural.noise == .passes or !procedural.billowy) return initShaped(gpa, device, slot, procedural, density, majorants),
         }
         var spheres: [][4]f32 = &.{};
         errdefer gpa.free(spheres);
@@ -690,16 +651,6 @@ const Volume = struct {
             made += 1;
         }
         laps.end("majorant levels");
-        var lods_made: usize = 0;
-        errdefer for (lods[0..lods_made]) |grid| gpa.free(grid.values);
-        for (lods, 0..) |*grid, index| {
-            grid.* = if (index == 0)
-                try .initMeans(gpa, volume.size, volume.density, 1 << density_lod_first)
-            else
-                try .initMeans(gpa, lods[index - 1].cells, lods[index - 1].values, 2);
-            lods_made += 1;
-        }
-        laps.end("density levels");
         const layout_depths: LayoutDepths = try .init(device, .init(volume.size, volume.voxel, volume.min_corner), volume.size, volume.distance);
         laps.end("layout depths");
         density.* = encoded;
@@ -721,7 +672,6 @@ const Volume = struct {
                 .density = .{ 0, 0, 0, encoded.scale },
                 .firsts = @splat(0),
                 .photons = @splat(0),
-                .lods = @splat(0),
             },
             .spheres = spheres,
             .analytic = analytic,
@@ -742,7 +692,6 @@ const Volume = struct {
         procedural: Renderer.CloudSource.Procedural,
         density: *DensityAtlas.Volume,
         majorants: *[walk_levels]CellGrid,
-        lods: *[density_lod_count]CellGrid,
     ) InitError!Volume {
         const cluster: ProceduralCloud.Cluster = try .init(gpa, procedural.seed, 0, procedural.gap);
         errdefer gpa.free(cluster.spheres);
@@ -755,7 +704,6 @@ const Volume = struct {
         }
         const cells = coarserCells(size, CloudVolume.majorant_cell);
         for (majorants, 0..) |*grid, level| grid.* = .{ .cells = coarserCells(cells, @as(u32, 1) << @intCast(level)), .values = &.{} };
-        for (lods, 0..) |*grid, index| grid.* = .{ .cells = if (index == 0) coarserCells(size, 1 << density_lod_first) else coarserCells(lods[index - 1].cells, 2), .values = &.{} };
         density.* = .{ .size = size, .scale = 1, .texels = &.{} };
         const layout_depths: LayoutDepths = try .init(device, .init(size, voxel, min_corner), size, null);
         log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}, {d} spheres", .{ slot, procedural.seed, cluster.spheres.len });
@@ -772,7 +720,6 @@ const Volume = struct {
                 .density = .{ 0, 0, 0, 1 },
                 .firsts = @splat(0),
                 .photons = @splat(0),
-                .lods = @splat(0),
             },
             .spheres = cluster.spheres,
             .analytic = false,
@@ -1135,8 +1082,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer sun_least_bake.mode_kernel.deinit();
     const sun_reach_bake: BenchKernel = try .init(device, "modes/cloud_bench_probes", "bake_sun_reach", &.{});
     errdefer sun_reach_bake.mode_kernel.deinit();
-    const sun_depths_bake: BenchKernel = try .init(device, "modes/cloud_bench_mrpnn", "bake_sun_depths", &.{});
-    errdefer sun_depths_bake.mode_kernel.deinit();
     const graph_rates: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "measure_rates", &.{});
     errdefer graph_rates.mode_kernel.deinit();
     const graph_deposits: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "gather_deposits", &.{});
@@ -1157,22 +1102,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     defer erosion_tables.deinit(gpa);
     var graph: SphereGraph = try .init(gpa, device, (scene.CloudBench{}).graph_sun_texels.texels(), &billow_tables, &erosion_tables);
     errdefer graph.deinit();
-    const stencil_network: gpu.Buffer = try .init(device, .{
-        .size = @sizeOf(@TypeOf(stencil_network_weights)),
-        .element_size = 4 * @sizeOf(f32),
-        .usage = .{ .shader_resource = true },
-        .memory = .device,
-        .label = "cloud bench stencil network",
-    }, std.mem.asBytes(&stencil_network_weights));
-    errdefer stencil_network.deinit();
-    const sky_network: gpu.Buffer = try .init(device, .{
-        .size = @sizeOf(@TypeOf(sky_network_weights)),
-        .element_size = 4 * @sizeOf(f32),
-        .usage = .{ .shader_resource = true },
-        .memory = .device,
-        .label = "cloud bench sky network",
-    }, std.mem.asBytes(&sky_network_weights));
-    errdefer sky_network.deinit();
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
 
@@ -1202,8 +1131,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .width = sun_texels,
         .height = 1,
         .depth_or_layers = 1,
-        // `readSkyHarmonics` reads it back.
-        .usage = .{ .shader_resource = true, .unordered_access = true, .copy_source = true },
+        .usage = .{ .shader_resource = true, .unordered_access = true },
         .label = "cloud bench sun",
     });
     errdefer sun.deinit();
@@ -1241,11 +1169,9 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer procedural.deinit(gpa);
     var majorant_grids: [volume_count][walk_levels]CellGrid = undefined;
     defer for (majorant_grids[0..loaded]) |grids| for (grids) |grid| gpa.free(grid.values);
-    var lod_grids: [volume_count][density_lod_count]CellGrid = undefined;
-    defer for (lod_grids[0..loaded]) |grids| for (grids) |grid| gpa.free(grid.values);
     for (shared.cloud_volumes, 0..) |maybe_source, slot| {
         const source = maybe_source orelse continue;
-        volumes[loaded] = try .init(gpa, device, @intCast(slot), source, &billow_tables, &erosion_tables, &encoded[loaded], &majorant_grids[loaded], &lod_grids[loaded]);
+        volumes[loaded] = try .init(gpa, device, @intCast(slot), source, &billow_tables, &erosion_tables, &encoded[loaded], &majorant_grids[loaded]);
         switch (source) {
             .file => {},
             .procedural => |made| try procedural.append(gpa, .{ .volume = loaded, .recipe = ProceduralCloud.recipe_version, .seed = made.seed, .billowy = if (made.billowy) 1 + @backingInt(made.noise) else 0, .gap = @bitCast(made.gap) }),
@@ -1273,11 +1199,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     for (volumes, 0..) |*volume, index| {
         for (volume.uniforms.firsts[0..walk_levels], majorant_firsts[index * walk_levels ..][0..walk_levels]) |*first, z| first.* = z;
     }
-    var lod_firsts: [volume_count * density_lod_count]u32 = undefined;
-    const packed_lods: []const CellGrid = if (named > 0) @ptrCast(lod_grids[0..named]) else &empty_grids;
-    const density_lods = try uploadGrids(gpa, device, packed_lods, lod_firsts[0..packed_lods.len], "cloud bench density levels");
-    errdefer density_lods.deinit();
-    for (volumes, 0..) |*volume, index| volume.uniforms.lods[0] = lod_firsts[index * density_lod_count];
     var shape_kernels: ?CloudShape.Kernels = null;
     defer if (shape_kernels) |*kernels| kernels.deinit();
     for (volumes, origins[0..named], 0..) |*volume, origin, index| {
@@ -1297,16 +1218,11 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
                 .density_first = origin,
                 .majorants = majorant_texture,
                 .majorant_firsts = majorant_firsts[index * walk_levels ..][0..walk_levels],
-                .levels = density_lods,
-                .level_first = lod_firsts[index * density_lod_count],
-                .level_count = density_lod_count,
                 .occupancy = volume.layout_depths.occupancy,
             });
         }
         try volume.layout_depths.mark(density, origin);
     }
-    const sun_depths = try initDepthCells(device, .{ density_lods.desc.width, density_lods.desc.height, density_lods.desc.depth_or_layers }, "cloud bench sun depths");
-    errdefer sun_depths.deinit();
     // The sun's reach stacks the volumes' cells as the majorants stack theirs.
     var sun_size: [3]u32 = .{ 1, 1, 0 };
     for (volumes) |*volume| {
@@ -1352,7 +1268,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .probe_fill = probe_fill,
         .sun_least_bake = sun_least_bake,
         .sun_reach_bake = sun_reach_bake,
-        .sun_depths_bake = sun_depths_bake,
         .graph_rates = graph_rates,
         .graph_deposits = graph_deposits,
         .graph_sweep = graph_sweep,
@@ -1375,11 +1290,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .sun_reach_key = null,
         .density = density,
         .majorants = majorant_texture,
-        .density_lods = density_lods,
-        .stencil_network = stencil_network,
-        .sky_network = sky_network,
-        .sun_depths = sun_depths,
-        .sun_depths_key = null,
         .atmosphere = atmosphere,
         .atmosphere_stale = true,
         .cloud_shadow_placeholder = cloud_shadow_placeholder,
@@ -1401,10 +1311,6 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     gpa.free(mode.procedural);
     mode.sun_reach.deinit();
     mode.sun_least.deinit();
-    mode.stencil_network.deinit();
-    mode.sky_network.deinit();
-    mode.sun_depths.deinit();
-    mode.density_lods.deinit();
     mode.majorants.deinit();
     mode.density.deinit();
     if (mode.accumulations) |accumulations| accumulations.deinit();
@@ -1419,7 +1325,6 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky.deinit();
     mode.graph.deinit();
     inline for (.{ "graph_march", "graph_series", "graph_sun_depths", "graph_lists", "graph_sweep", "graph_deposits", "graph_rates" }) |name| @field(mode, name).mode_kernel.deinit();
-    mode.sun_depths_bake.mode_kernel.deinit();
     mode.sun_reach_bake.mode_kernel.deinit();
     mode.sun_least_bake.mode_kernel.deinit();
     mode.probe_fill.mode_kernel.deinit();
@@ -1503,7 +1408,7 @@ pub fn record(
     // The sphere-graph light has spheres for procedural clouds alone; with any other
     // volume the probes stand in.
     const graph_on = diffuse_on and flags.sphere_graph and mode.volumes.len > 0 and mode.procedural.len == mode.volumes.len;
-    const probes_on = diffuse_on and !flags.mrpnn and !flags.octaves and !graph_on;
+    const probes_on = diffuse_on and !flags.octaves and !graph_on;
     var layout_key: LayoutKey = if (flags.adaptive_probes)
         .{ .adaptive = true, .budget = frame.cloud_bench.probes[0], .depth_ratio = frame.cloud_bench.medium[1], .arrangement = undefined }
     else
@@ -1523,15 +1428,6 @@ pub fn record(
         for (bench.volumes[0..mode.volumes.len], probes.photons[0..mode.volumes.len]) |*placed_volume, photons| placed_volume.photons = .{ photons[0], photons[1], 0, 0 };
         if (probes_on) doublings = try mode.bakeProbes(command_list, shared, &bench_frame, frame, light_key);
     }
-    if (diffuse_on and flags.mrpnn and flags.sun and mode.volumes.len > 0) {
-        const sun_depths_key: SunDepthsKey = .{ .sun_direction = frame.uniforms.sun_direction, .turn = bench.turn, .extinction = frame.cloud_bench.medium[0], .arrangement = layout_key.arrangement };
-        if (mode.sun_depths_key == null or !std.meta.eql(mode.sun_depths_key.?, sun_depths_key)) {
-            const desc = mode.sun_depths.desc;
-            try mode.dispatch(mode.sun_depths_bake, command_list, shared, &bench_frame, mode.sun_depths_bake.mode_kernel.kernel.groupCount(.{ desc.width, desc.height, desc.depth_or_layers }));
-            mode.sun_depths_key = sun_depths_key;
-        }
-    }
-
     if (graph_on) try mode.solveGraph(command_list, shared, &bench_frame);
     if (graph_on and flags.graph_sky_scatters and !flags.graph_closure and (mode.sky_scatters_key == null or !std.meta.eql(mode.sky_scatters_key.?, light_key))) {
         var scatter_frame = bench_frame;
@@ -1679,16 +1575,6 @@ pub fn saveProbes(mode: *CloudBench, gpa: std.mem.Allocator, io: std.Io, dir: st
     try ProbeCache.savePositions(gpa, io, dir, path, mode.device, probes.positions);
 }
 
-/// The sky's radiance as the approximation last baked it, projected onto the spherical
-/// harmonics to order 2 in the bench's frame (`sun`'s texels from 1), per harmonic its
-/// three colour channels, for `earth bake-sky`. Blocks until the GPU is done.
-pub fn readSkyHarmonics(mode: *CloudBench, harmonics: *[sky_harmonics_order2][3]f32) !void {
-    var texels: [sun_texels][4]f32 = undefined;
-    try mode.device.waitIdle();
-    try mode.sun.read(mode.device, 0, std.mem.sliceAsBytes(&texels));
-    for (harmonics, texels[1..][0..sky_harmonics_order2]) |*harmonic, texel| harmonic.* = texel[0..3].*;
-}
-
 /// The walks per probe, which the validation tools report.
 pub fn probeWalks(mode: *CloudBench) u32 {
     return mode.field.walks;
@@ -1794,10 +1680,6 @@ fn dispatch(
                 .bench_probe_sky => .{ .buffer = probes.*.?.sky },
                 .bench_probe_light_values => .{ .buffer = probes.*.?.light },
                 .bench_probe_light_target => .{ .texture = probes.*.?.atlas },
-                .bench_density_lods => .{ .texture = mode.density_lods },
-                .bench_stencil_network => .{ .buffer = mode.stencil_network },
-                .bench_sky_network => .{ .buffer = mode.sky_network },
-                .bench_sun_depths, .bench_sun_depths_target => .{ .texture = mode.sun_depths },
                 .graph => .{ .data = std.mem.asBytes(&mode.graph.shared) },
                 .graph_spheres => .{ .buffer = mode.graph.spheres },
                 .graph_clouds => .{ .buffer = mode.graph.clouds },
@@ -1869,13 +1751,8 @@ const upload_slab_bytes = 64 << 20;
 
 /// The walks' levels, of majorant cells 1, 2 and 4 times the volume's per axis.
 const walk_levels = 3;
-/// DENSITY_LOD_FIRST and DENSITY_LOD_LAST in shaders/clouds/bench_volume.slang: the
-/// density's levels, of cells 8 to 128 voxels per axis.
-const density_lod_first = 3;
-const density_lod_count = 5;
 
-/// A volume's values per cell, on the host until the bench packs them: its majorants
-/// at a walk level, or its density's mean at a level.
+/// A volume's majorants at a walk level, on the host until the bench packs them.
 const CellGrid = struct {
     cells: [3]u32,
     values: []f16,
@@ -1885,18 +1762,6 @@ const CellGrid = struct {
         const coarse_cells = coarserCells(cells, factor);
         const values = try gpa.alloc(f16, @as(usize, coarse_cells[0]) * coarse_cells[1] * coarse_cells[2]);
         coarserMajorants(cells, majorant, factor, coarse_cells, values);
-        return .{ .cells = coarse_cells, .values = values };
-    }
-
-    /// The means of `fine` over cells `factor` times as large per axis as its own.
-    fn initMeans(gpa: std.mem.Allocator, cells: [3]u32, fine: []const f16, factor: u32) std.mem.Allocator.Error!CellGrid {
-        const coarse_cells = coarserCells(cells, factor);
-        const count = @as(usize, coarse_cells[0]) * coarse_cells[1] * coarse_cells[2];
-        const sums = try gpa.alloc(f32, count);
-        defer gpa.free(sums);
-        coarserMeans(cells, fine, factor, coarse_cells, sums);
-        const values = try gpa.alloc(f16, count);
-        for (values, sums) |*value, sum| value.* = @floatCast(sum);
         return .{ .cells = coarse_cells, .values = values };
     }
 };
@@ -1940,25 +1805,6 @@ fn coarserMajorants(cells: [3]u32, majorant: []const f16, factor: u32, coarse_ce
         const bound = &coarse[x / factor + coarse_cells[0] * (y / factor + coarse_cells[1] * (z / factor))];
         bound.* = @max(bound.*, majorant[x + cells[0] * (y + cells[1] * z)]);
     };
-}
-
-/// Each of `coarse`, a cell `factor` times as large per axis, the mean of the values of
-/// `fine` it covers, air past the grid's end.
-fn coarserMeans(cells: [3]u32, fine: []const f16, factor: u32, coarse_cells: [3]u32, coarse: []f32) void {
-    @memset(coarse, 0);
-    for (0..cells[2]) |z| for (0..cells[1]) |y| {
-        const row = fine[cells[0] * (y + cells[1] * z) ..][0..cells[0]];
-        const coarse_row = coarse[coarse_cells[0] * (y / factor + coarse_cells[1] * (z / factor)) ..][0..coarse_cells[0]];
-        for (row, 0..) |value, x| coarse_row[x / factor] += value;
-    };
-    const cell_voxels: f32 = @floatFromInt(factor * factor * factor);
-    for (coarse) |*mean| mean.* /= cell_voxels;
-}
-
-test "coarserMeans averages the cells each covers, air past the grid's end" {
-    var coarse: [2]f32 = undefined;
-    coarserMeans(.{ 3, 1, 1 }, &.{ 0.25, 0.75, 1 }, 2, .{ 2, 1, 1 }, &coarse);
-    try std.testing.expectEqualSlices(f32, &.{ 0.125, 0.125 }, &coarse);
 }
 
 test "coarserMajorants bounds the cells each covers, past the grid's end too" {

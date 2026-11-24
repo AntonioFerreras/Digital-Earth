@@ -20,7 +20,6 @@
 
 import atmosphere.phase;
 import clouds.bench_volume;
-import clouds.mrpnn;
 import clouds.sphere_density;
 import clouds.sphere_graph;
 import common.constants;
@@ -29,6 +28,8 @@ import common.spherical_harmonics;
 import shared.bindings;
 import shared.uniforms;
 
+// modes/cloud_bench_sky.slang's: from x 1 on the harmonics of the sky's radiance.
+Texture2D<float4> bench_sun;
 // The points the sun's deposit is measured at, each cell's together: xyz, bench frame.
 StructuredBuffer<float4> graph_points;
 // Per point, the reduced beam's scattering rate there.
