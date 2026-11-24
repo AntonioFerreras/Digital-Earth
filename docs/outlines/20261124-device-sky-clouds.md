@@ -1,5 +1,8 @@
 # Clouds on the device at sky scale: outline and plan
 
+Superseded by `20261124_2-per-frame-sky-clouds.md`: this design rebuilds on change, not every
+frame. Its code is on the branch `cloud-cascades`.
+
 Everything a cloud needs, from its seed to its pixels, as GPU kernels, over one
 structure that holds every cloud of the sky: nested cascades of bricks about the
 camera, each brick with the spheres that reach it and, where the cloud's surface
