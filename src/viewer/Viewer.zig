@@ -259,6 +259,8 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         if (intent.toggle_gui) viewer.config.gui_visible = !viewer.config.gui_visible;
         if (intent.toggle_edit) viewer.editor.active = !viewer.editor.active;
         if (viewer.config.mode == .cloud_bench) viewer.dragSun(intent.sun_drag, intent.sun_drag_held);
+        const bench = &viewer.config.cloud_bench;
+        if (viewer.config.mode == .cloud_bench and bench.density == .spheres and bench.sky_side > 0) bench.sky_time_s += dt_s;
 
         // A hidden panel still needs ImGui frames, or its input capture flags go stale.
         c.en_ui_new_frame();

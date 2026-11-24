@@ -133,6 +133,15 @@ pub const CloudBench = struct {
     /// no volume and nothing kept from the frame before; it has no billows yet and
     /// takes the `octaves` light.
     density: Density = .voxels,
+    /// With `density = .spheres`, a sky of clouds in place of the config's: a square of
+    /// `sky_side` tiles a side about the camera, `sky_tile_m` each, a cloud of its own
+    /// seed somewhere in every tile, placed anew each frame, as high and as large as
+    /// the first volume's placement says. None with a side of zero.
+    sky_side: u32 = 0,
+    sky_tile_m: f64 = 3000,
+    /// The wind along x that carries the sky's clouds, and how long it has blown.
+    sky_wind_m_s: f64 = 10,
+    sky_time_s: f64 = 0,
     /// Where the approximation takes its light past the sun's single scattering.
     /// `sphere_graph` takes all its light, the sun's beam too, from a diffusion solve
     /// over the spheres of the clouds, swept on each frame
@@ -240,6 +249,11 @@ pub const CloudBench = struct {
     pub const volume_count = uniforms.cloud_bench_volumes;
     /// `graph_lines` at most.
     pub const graph_lines_max = 256;
+    /// `sky_side` at most: the square's clouds fill the sphere pool's blocks
+    /// (clouds/Spheres.zig's `clouds_max`).
+    pub const sky_side_max = 45;
+    /// The panel's `sky_wind_m_s` at most, a gale's.
+    pub const sky_wind_max_m_s = 30;
 
     /// A volume's grid with its base at `base_altitude_m`, its own frame moved `x_m`
     /// and `z_m` along the planet-centred frame's, scaled by `scale` and turned by
@@ -345,6 +359,12 @@ pub const CloudBench = struct {
             .graph = .{ bench.graph_sweeps, bench.graph_lines, @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), 0 },
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
             .atlas_texel = @splat(0),
+            .sky = .{
+                @floatFromInt(bench.sky_side),
+                @floatCast(bench.sky_tile_m / metres_per_unit),
+                @floatCast(bench.sky_wind_m_s * bench.sky_time_s / metres_per_unit),
+                0,
+            },
             .volumes = @splat(std.mem.zeroes(uniforms.CloudBenchVolumeUniforms)),
         };
     }

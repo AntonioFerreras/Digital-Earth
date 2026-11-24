@@ -1,6 +1,7 @@
 // Makes the clouds' spheres each frame (src/render/clouds/Spheres.zig,
-// clouds/sphere_pool.slang): `grow` grows them, and `measure_sun` then fills each
-// sphere's table of the cloud between it and the sun.
+// clouds/sphere_pool.slang): `place_clouds` writes the records of a sky of clouds,
+// where the host has not placed them, `grow` grows every cloud's spheres, and
+// `measure_sun` then fills each sphere's table of the cloud between it and the sun.
 //
 // `grow` runs a group of threads to a cloud, from its seed alone: two rows of large
 // spheres, lobes on them, a tower with its own lobes, then small and tiny spheres over
@@ -16,8 +17,11 @@ import clouds.cloud_record;
 import clouds.sphere_pool;
 import common.constants;
 import common.geometry;
+import common.rng;
+import shared.bindings;
 
 StructuredBuffer<CloudRecord> cloud_records;
+RWStructuredBuffer<CloudRecord> cloud_records_target;
 RWStructuredBuffer<float4> cloud_spheres_target;
 RWStructuredBuffer<uint> cloud_parents_target;
 RWStructuredBuffer<uint> cloud_sizes_target;
@@ -128,6 +132,31 @@ float3 fibonacci_direction(uint index, uint count)
 }
 
 // A cloud's spheres as they grow, in recipe units, in its block of the buffers.
+// A thread to a tile of the sky's square about the camera: the tiles lie on a grid
+// the wind carries, so that a cloud keeps its tile, and with it its seed and its
+// place there, while the camera and the wind move. The clouds' heights follow the
+// planet's curve away from the bench frame's origin.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void place_clouds(uint3 thread: SV_DispatchThreadID)
+{
+    uint side = pool.counts.z;
+    if (thread.x >= side * side)
+        return;
+    float edge = pool.sky.x;
+    float2 camera = to_bench(frame.camera_position.xyz).xz;
+    int2 tile = int2(floor((camera - pool.drift.xy) / edge)) - int(side / 2) + int2(thread.x % side, thread.x / side);
+    uint4 hash = pcg4d(uint4(uint2(tile), 0, 0));
+    float2 at = (float2(tile) + float2(hash.xy) / 4294967296.0) * edge + pool.drift.xy;
+    float turn = float(hash.z) / 4294967296.0 * 2.0 * PI;
+    float planet = PLANET_RADIUS / bench.origin.w;
+    CloudRecord record;
+    record.place = float4(at.x, pool.sky.y - dot(at, at) / (2.0 * planet), at.y, pool.sky.z);
+    record.turn = float4(cos(turn), sin(turn), 0.0, 0.0);
+    record.seed = uint4(hash.w, CLOUD_SPHERES_MAX, 0, 0);
+    cloud_records_target[thread.x] = record;
+}
+
 // A step of the growth: `wanted` spheres attached, each kept where more than
 // `exposed_min` of its surface sticks out of the cluster.
 struct GrowStep

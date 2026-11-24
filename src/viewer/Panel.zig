@@ -321,6 +321,14 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
     enumCombo(scene.CloudBench.Density, "density", &bench.density);
+    if (bench.density == .spheres) {
+        const side_min: u32 = 0;
+        const side_max: u32 = scene.CloudBench.sky_side_max;
+        _ = c.ImGui_SliderScalarEx("sky clouds a side", c.ImGuiDataType_U32, &bench.sky_side, &side_min, &side_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+        const wind_min: f64 = 0;
+        const wind_max: f64 = scene.CloudBench.sky_wind_max_m_s;
+        _ = c.ImGui_SliderScalarEx("sky wind m/s", c.ImGuiDataType_Double, &bench.sky_wind_m_s, &wind_min, &wind_max, "%.1f", c.ImGuiSliderFlags_AlwaysClamp);
+    }
     enumCombo(scene.CloudBench.DiffuseLight, "diffuse light", &bench.diffuse_light);
     if (bench.diffuse_light == .sphere_graph) {
         const sweeps_min: u32 = @intFromFloat(ranges.bench_graph_sweeps.min);

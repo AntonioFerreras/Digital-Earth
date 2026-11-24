@@ -100,7 +100,8 @@ approximation_key: ?struct {
     flags: ?u32,
     graph: ?[4]u32,
     octaves: ?[4]f32,
-    sphere_density: bool,
+    /// The sky's clouds, or null where the approximation reads the volumes.
+    sky: ?[4]f32,
 },
 
 /// The bench's globals that a kernel may declare, named as in the shaders.
@@ -129,6 +130,10 @@ const binding_count_max = std.enums.values(Global).len + std.enums.values(Sphere
 /// The cascades of sphere lists: bricks of 32 m, 128 an axis, so that the first reaches
 /// 2 km from the camera and the seventh 131 km.
 const cascade_settings: Cascades.Settings = .{ .bricks = 128, .count = 7, .edge = 3.2, .list_capacity = 1 << 21 };
+
+comptime {
+    std.debug.assert(scene.CloudBench.sky_side_max * scene.CloudBench.sky_side_max <= Spheres.clouds_max);
+}
 
 /// A sphere's sun table has this many lines a side: 64 lines a sphere are what the
 /// sun's deposit was measured to need (docs/research/20261124-sphere-light-scaling.md).
@@ -256,6 +261,7 @@ const Key = struct {
         key.bench.options[2] = @bitCast(flags);
         key.bench.graph = @splat(0);
         key.bench.octaves = @splat(0);
+        key.bench.sky = @splat(0);
         return key;
     }
 };
@@ -664,7 +670,16 @@ pub fn record(
     if (spheres_on) {
         var records: [volume_count]Spheres.Record = undefined;
         for (mode.volumes, records[0..mode.volumes.len]) |*volume, *cloud| cloud.* = volume.record(shared.cloud_volumes[volume.slot].?);
-        try mode.spheres.place(shared.device, records[0..mode.volumes.len]);
+        const sky = frame.cloud_bench.sky;
+        if (sky[0] > 0) {
+            mode.spheres.placeSky(.{
+                .side = @intFromFloat(sky[0]),
+                .tile = sky[1],
+                .height = records[0].place[1],
+                .scale = records[0].place[3],
+                .drift = .{ sky[2], sky[3] },
+            });
+        } else try mode.spheres.place(shared.device, records[0..mode.volumes.len]);
         mode.view_cells.fit(size);
         const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
         try mode.spheres.make(run);
@@ -697,7 +712,7 @@ pub fn record(
         .flags = if (diffuse_on) frame.cloud_bench.options[2] else null,
         .graph = if (graph_on) frame.cloud_bench.graph else null,
         .octaves = if (diffuse_on and (flags.octaves or spheres_on)) frame.cloud_bench.octaves else null,
-        .sphere_density = spheres_on,
+        .sky = if (spheres_on) frame.cloud_bench.sky else null,
     };
     if (mode.approximation_key == null or !std.meta.eql(mode.approximation_key.?, approximation_key)) {
         accumulations.approximation_samples = 0;

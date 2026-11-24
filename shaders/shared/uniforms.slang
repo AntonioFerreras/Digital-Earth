@@ -183,6 +183,10 @@ public struct CloudBenchUniforms {
     public float4 octaves;
     // xyz: one over the density's atlas's texels per axis; w: unused.
     public float4 atlas_texel;
+    // The sky of clouds the sphere density takes in place of the volumes'
+    // (clouds/sphere_pool.slang). x: its clouds along a side, zero for none; y: the edge
+    // of a cloud's tile, bench units; zw: how far the wind has carried it along x and z.
+    public float4 sky;
     public CloudBenchVolumeUniforms volumes[CLOUD_BENCH_VOLUMES];
 };
 
@@ -197,8 +201,16 @@ public struct SphereGraphUniforms {
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).
 public struct SpherePoolUniforms {
-    // x: the clouds; y: the sun's lines along a side of a sphere's table; zw: unused.
+    // x: the clouds; y: the sun's lines along a side of a sphere's table; z: the clouds
+    // along a side of the sky's square about the camera, or zero where the host placed
+    // the clouds; w: unused.
     public uint4 counts;
+    // The sky's clouds, in bench units. x: the edge of the tiles of sky that hold one
+    // each; y: the height of their recipes' origins; z: lengths per recipe unit;
+    // w: unused.
+    public float4 sky;
+    // xy: how far the wind has carried the sky along x and z; zw: unused.
+    public float4 drift;
 };
 
 // The cells of the view that list the spheres a ray may meet (clouds/view_cells.slang).

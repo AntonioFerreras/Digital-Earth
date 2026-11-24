@@ -81,11 +81,14 @@ pub const CloudBenchUniforms = extern struct {
     graph: [4]u32,
     octaves: [4]f32,
     atlas_texel: [4]f32,
+    sky: [4]f32,
     volumes: [cloud_bench_volumes]CloudBenchVolumeUniforms,
 };
 
 pub const SpherePoolUniforms = extern struct {
     counts: [4]u32,
+    sky: [4]f32,
+    drift: [4]f32,
 };
 
 pub const ViewCellsUniforms = extern struct {
