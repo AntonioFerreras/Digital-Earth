@@ -35,7 +35,6 @@ const Fixture = struct {
             .network = null,
             .lut4d = null,
             .cloud_volumes = @splat(null),
-            .probe_field = .cache,
             .earth_maps = undefined,
             .tiles = undefined,
         };

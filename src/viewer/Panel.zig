@@ -50,10 +50,6 @@ pub const ranges = struct {
     pub const cloud_profile_strength: Range = .{ .min = 0, .max = 1 };
     pub const cloud_profile_depth: Range = .{ .min = 0.1, .max = 100 };
     pub const bench_bounce_limit: Range = .{ .min = 1, .max = 16384 };
-    pub const bench_probe_walks: Range = .{ .min = 1, .max = 65536 };
-    /// The walks' sums take over a kilobyte per probe.
-    pub const bench_probe_budget: Range = .{ .min = 1 << 12, .max = 1 << 19 };
-    pub const bench_probe_depth_ratio: Range = .{ .min = 0.5, .max = 8 };
     /// From the march's shortest step to past a majorant cell, where the cap is off.
     pub const bench_view_step_max_voxels: Range = .{ .min = 0.5, .max = 64 };
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
@@ -87,8 +83,6 @@ pub const Actions = struct {
     load_preset: bool = false,
     screenshot: bool = false,
     rescan_networks: bool = false,
-    /// The cloud bench's probes, for their present settings.
-    reset_probes: bool = false,
 };
 
 /// Throughput of progressive rendering, which adds one sample per pixel per frame.
@@ -146,7 +140,7 @@ pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *In
     }
     // The cloud bench has a world of its own, which uses none of the Earth's settings.
     if (config.mode == .cloud_bench) {
-        drawCloudBench(gpa, config, renderer, editing, &text, &actions);
+        drawCloudBench(gpa, config, renderer, editing, &text);
     } else {
         drawEarth(config, networks, renderer, &text, &actions);
     }
@@ -270,26 +264,7 @@ fn inputCombo(label: [*:0]const u8, list: *InputList) bool {
     return c.ImGui_Button("rescan");
 }
 
-/// Over everything, panel or not, while the cloud bench's probes bake.
-pub fn drawBakeProgress(renderer: *const Renderer) void {
-    const progress = switch (renderer.mode) {
-        .cloud_bench => |*mode| mode.bakeProgress() orelse return,
-        else => return,
-    };
-    var text: [32]u8 = undefined;
-    const label = std.mem.printSentinel(&text, "Baking probes {d}%", .{@as(u32, @intFromFloat(progress * 100))}, 0) catch unreachable;
-    const draw_list = c.ImGui_GetForegroundDrawList();
-    const font_size = 3 * c.ImGui_GetFontSize();
-    const origin: c.ImVec2 = .{ .x = 24, .y = 24 };
-    const outline = 2;
-    for ([_][2]f32{ .{ -1, -1 }, .{ 0, -1 }, .{ 1, -1 }, .{ -1, 0 }, .{ 1, 0 }, .{ -1, 1 }, .{ 0, 1 }, .{ 1, 1 } }) |offset| {
-        const pos: c.ImVec2 = .{ .x = origin.x + outline * offset[0], .y = origin.y + outline * offset[1] };
-        c.ImDrawList_AddTextImFontPtr(draw_list, c.ImGui_GetFont(), font_size, pos, 0xff000000, label.ptr);
-    }
-    c.ImDrawList_AddTextImFontPtr(draw_list, c.ImGui_GetFont(), font_size, origin, 0xffffffff, label.ptr);
-}
-
-fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Renderer, editing: *bool, text: *[96]u8, actions: *Actions) void {
+fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Renderer, editing: *bool, text: *[96]u8) void {
     if (!c.ImGui_CollapsingHeader("cloud bench", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
     const bench = &config.cloud_bench;
     _ = c.ImGui_Checkbox("edit clouds (Tab)", editing);
@@ -317,9 +292,6 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         slider("z m", &placement.z_m, ranges.bench_volume_offset_m);
         slider("yaw degrees", &placement.yaw_degrees, ranges.bench_volume_yaw_degrees);
         slider("scale", &placement.scale, ranges.bench_volume_scale);
-        if (renderer.mode == .cloud_bench) if (renderer.mode.cloud_bench.volumeStatus(@intCast(slot))) |status| {
-            c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "{d} probes, finest spacing {d:.2}, {d} walks", .{ status.probes, status.spacing, status.walks }, 0) catch unreachable).ptr);
-        };
     }
     switch (renderer.mode) {
         .cloud_bench => |*mode| {
@@ -341,12 +313,6 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const bounce_limit_min: u32 = @intFromFloat(ranges.bench_bounce_limit.min);
     const bounce_limit_max: u32 = @intFromFloat(ranges.bench_bounce_limit.max);
     _ = c.ImGui_SliderScalarEx("bounces", c.ImGuiDataType_U32, &bench.bounce_limit, &bounce_limit_min, &bounce_limit_max, "%u", c.ImGuiSliderFlags_AlwaysClamp | c.ImGuiSliderFlags_Logarithmic);
-    const rounds_min: u32 = 1;
-    const rounds_max: u32 = 64;
-    _ = c.ImGui_SliderScalarEx("bake rounds per frame", c.ImGuiDataType_U32, &bench.probe_rounds_per_frame, &rounds_min, &rounds_max, "%u", c.ImGuiSliderFlags_AlwaysClamp | c.ImGuiSliderFlags_Logarithmic);
-    const probe_walks_min: u32 = @intFromFloat(ranges.bench_probe_walks.min);
-    const probe_walks_max: u32 = @intFromFloat(ranges.bench_probe_walks.max);
-    _ = c.ImGui_SliderScalarEx("probe walks", c.ImGuiDataType_U32, &bench.probe_walks, &probe_walks_min, &probe_walks_max, "%u", c.ImGuiSliderFlags_AlwaysClamp | c.ImGuiSliderFlags_Logarithmic);
     logSlider("view step max voxels", &bench.view_step_max_voxels, ranges.bench_view_step_max_voxels);
     slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
@@ -362,7 +328,10 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         if (bench.graph_sun_depths == .map) enumCombo(scene.CloudBench.SunTexels, "sphere graph sun texels", &bench.graph_sun_texels);
         enumCombo(scene.CloudBench.GraphExchange, "sphere graph exchange", &bench.graph_exchange);
         enumCombo(scene.CloudBench.GraphView, "sphere graph view", &bench.graph_view);
-        if (bench.graph_view == .closure) c.ImGui_TextDisabled("closure: by 'probe closure', its peak by 'first scatter'");
+        if (bench.graph_view == .closure) {
+            enumCombo(scene.CloudBench.Closure, "sphere graph closure", &bench.graph_closure);
+            _ = c.ImGui_Checkbox("sphere graph forward peak", &bench.graph_forward_peak);
+        }
     }
     if (bench.diffuse_light == .octaves) {
         const octaves_min: u32 = @intFromFloat(ranges.bench_octaves.min);
@@ -372,29 +341,10 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         slider("octave contribution", &bench.octave_contribution, ranges.bench_octave_contribution);
         slider("octave eccentricity", &bench.octave_eccentricity, ranges.bench_octave_eccentricity);
     }
-    enumCombo(scene.CloudBench.ProbeLayout, "probe layout", &bench.probe_layout);
-    if (bench.probe_layout == .adaptive) {
-        const probe_budget_min: u32 = @intFromFloat(ranges.bench_probe_budget.min);
-        const probe_budget_max: u32 = @intFromFloat(ranges.bench_probe_budget.max);
-        _ = c.ImGui_SliderScalarEx("probe budget", c.ImGuiDataType_U32, &bench.probe_budget, &probe_budget_min, &probe_budget_max, "%u", c.ImGuiSliderFlags_AlwaysClamp | c.ImGuiSliderFlags_Logarithmic);
-        slider("probe depth ratio", &bench.probe_depth_ratio, ranges.bench_probe_depth_ratio);
-    }
-    enumCombo(scene.CloudBench.ProbeBake, "probe bake", &bench.probe_bake);
-    switch (bench.probe_bake) {
-        .walks => enumCombo(scene.CloudBench.SunEstimate, "probe sun estimate", &bench.probe_sun_estimate),
-        .photons => enumCombo(scene.CloudBench.PhotonDeposit, "photon deposit", &bench.photon_deposit),
-    }
-    enumCombo(scene.CloudBench.SunOrder, "probe sun order", &bench.probe_sun_order);
-    enumCombo(scene.CloudBench.SunFit, "probe sun fit", &bench.probe_sun_fit);
-    enumCombo(scene.CloudBench.SkyOrder, "probe sky order", &bench.probe_sky_order);
-    enumCombo(scene.CloudBench.FirstScatter, "first scatter", &bench.first_scatter);
-    enumCombo(scene.CloudBench.Closure, "probe closure", &bench.probe_closure);
-    actions.reset_probes = c.ImGui_Button("delete probe cache and rebake");
     if (c.ImGui_Button("reset cloud bench")) bench.* = .{};
 }
 
-/// Per metre. Each extinction bakes probes of its own, so the slider keeps to a few that
-/// their caches can be reused for.
+/// Per metre: the slider's stops, a factor of two apart.
 const bench_extinctions = [_]f64{ 0.05, 0.1, 0.2, 0.4 };
 
 fn closestIndex(values: []const f64, value: f64) usize {
@@ -458,9 +408,6 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .cloud_profile_strength = defaults.cloud_scattering.profile_strength,
         .cloud_profile_depth = defaults.cloud_scattering.profile_depth,
         .bench_bounce_limit = @as(f64, @floatFromInt(defaults.cloud_bench.bounce_limit)),
-        .bench_probe_walks = @as(f64, @floatFromInt(defaults.cloud_bench.probe_walks)),
-        .bench_probe_budget = @as(f64, @floatFromInt(defaults.cloud_bench.probe_budget)),
-        .bench_probe_depth_ratio = defaults.cloud_bench.probe_depth_ratio,
         .bench_view_step_max_voxels = defaults.cloud_bench.view_step_max_voxels,
         .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
         .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,

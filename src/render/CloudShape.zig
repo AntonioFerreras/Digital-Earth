@@ -1,9 +1,9 @@
 //! A procedural cloud's voxels made on the GPU (shaders/modes/cloud_shape.slang): the
 //! steps of src/assets/ProceduralCloud.zig's `Noise.passes`, each a kernel over the
 //! grid, from the cloud's spheres to all the bench reads of a volume: its density as
-//! DensityAtlas encodes it, its majorants and the distances its occupancy starts from. Nothing is read back: a pass's stretch and mean stay in a
-//! buffer the next kernel reads, and every result is written where the bench's shaders
-//! read it.
+//! DensityAtlas encodes it and its majorants. Nothing is read back: a pass's stretch
+//! and mean stay in a buffer the next kernel reads, and every result is written where
+//! the bench's shaders read it.
 //!
 //! The distance to the surface is the host's squared distance transform cut off at the
 //! taps a pass needs: exact wherever a pass reads its noise or its slope, and of the
@@ -46,8 +46,6 @@ const Step = enum {
     displace,
     majorants,
     coarser_majorants,
-    occupancy_seed,
-    occupancy_line,
 };
 
 /// The steps' kernels, which every cloud's bake shares.
@@ -80,7 +78,6 @@ pub const Targets = struct {
     majorants: gpu.Texture,
     /// The first slice of each walk level's cells, the finest level first.
     majorant_firsts: []const u32,
-    occupancy: gpu.Texture,
 };
 
 /// shaders/modes/cloud_shape.slang's ShapeUniforms.
@@ -96,7 +93,6 @@ const Uniforms = extern struct {
     density_first: [4]u32,
     cells: [4]u32,
     finer: [4]u32,
-    scale: [4]f32,
     weights: [weight_rows][4]f32,
 };
 
@@ -171,7 +167,6 @@ pub fn init(device: gpu.Device, kernels: *const Kernels, spheres: []const [4]f32
             .density_first = @splat(0),
             .cells = @splat(0),
             .finer = @splat(0),
-            .scale = @splat(0),
             .weights = weights,
         },
     };
@@ -344,18 +339,6 @@ pub fn bake(shape: *CloudShape, io: std.Io, seed: u32, billowy: bool, targets: T
         try shape.record(part.commands, if (level == 0) .majorants else .coarser_majorants, work, cells);
     }
     try part.end(&laps, "majorants");
-
-    part = try .begin(shape);
-    const texels = CloudBench.coarserCells(voxels, CloudVolume.distance_downsample);
-    shape.uniforms.cells = .{ texels[0], texels[1], texels[2], 0 };
-    shape.uniforms.scale = .{ CloudVolume.distance_downsample * voxel * ProceduralCloud.unit, ProceduralCloud.surface_density, 0, 0 };
-    try shape.record(part.commands, .occupancy_seed, .{ .from = 0, .to = 1, .density = targets.density, .cells = targets.occupancy }, texels);
-    for (0..3) |axis| {
-        shape.uniforms.line = .{ 0, @intCast(axis), 0, @intFromBool(axis == 2) };
-        const from: u1 = @intCast((axis + 1) % 2);
-        try shape.record(part.commands, .occupancy_line, .{ .from = from, .to = from ^ 1, .density = targets.density, .cells = targets.occupancy }, texels);
-    }
-    try part.end(&laps, "occupancy");
 
     var text: [Laps.text_len]u8 = undefined;
     log.info("seed {d}: {d} x {d} x {d} voxels: {s}", .{ seed, voxels[0], voxels[1], voxels[2], laps.write(&text) });

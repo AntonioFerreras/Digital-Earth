@@ -1,17 +1,13 @@
 // The cloud bench (src/render/CloudBench.zig): volumes of cloud lit by the sun and
 // the sky (modes/cloud_bench_sky.slang), rendered two ways into accumulations of
 // their own, which `resolve_main` shows. The reference path-traces them exactly; the
-// approximation marches the sun's single scattering exactly, and takes the diffuse
-// light, all but the sun's beam, which the view scatters into the high order scattering
-// and the sky's single scattering, from the transfer probes over every volume
-// (modes/cloud_bench_probes.slang); or it takes all its light from the sphere-graph
-// solve (clouds/sphere_graph.slang), or from `Octaves`. The droplets are grey, so paths
-// carry one throughput.
+// approximation takes all its light from the sphere-graph solve
+// (clouds/sphere_graph.slang), or from `Octaves`, or marches the sun's single
+// scattering alone. The droplets are grey, so paths carry one throughput.
 
 import atmosphere.media;
 import atmosphere.phase;
 import clouds.bench_volume;
-import clouds.probe_field;
 import clouds.sphere_density;
 import clouds.sphere_graph;
 import clouds.sphere_light;
@@ -35,59 +31,32 @@ Texture2D<float4> bench_sky;
 Texture2D<float4> bench_sky_view;
 // modes/cloud_bench_sky.slang's `bench_sky_scatters_target`.
 Texture3D<float4> bench_sky_scatters;
-// modes/cloud_bench_probes.slang's atlas of the probes' light at each leaf's corners.
-Texture3D<float4> bench_probe_light;
 // src/render/BlueNoise.zig's tile.
 Texture2D<float4> blue_noise;
 
 // Of the approximation's march, in voxels: half a voxel, as the trilinear filter
 // varies within one.
 static const float MARCH_STEP_VOXELS = 0.5;
-// Half-width of the probe reads' tent offset, in finest spacings; a full spacing is a
-// tricubic B-spline of the lattice, narrower keeps more of its detail.
-static const float PROBE_JITTER_SPACINGS = 0.5;
 
-// The approximation's jitters, in [0, 1): with CLOUD_BENCH_BLUE_NOISE the blue noise
-// tile at the pixel, shifted per accumulated sample by the R4 sequence (Roberts 2018)
-// and per draw along the ray by another, so that every draw of a sample stays blue
-// across the screen while a pixel's samples and a ray's draws stratify; the shifts
-// wrap in 32-bit fixed point, which no sample count degrades. Without it, the hash.
-struct Jitter
+// Where along its length each of the approximation's steps is read, in [0, 1): with
+// CLOUD_BENCH_BLUE_NOISE the blue noise tile at the pixel, shifted per accumulated
+// sample by a step of the R4 sequence (Roberts 2018), so that the phases of a sample
+// stay blue across the screen while a pixel's samples stratify; the shift wraps in
+// 32-bit fixed point, which no sample count degrades. Without it, the hash.
+float step_phase(uint2 pixel, uint sample, Rng rng)
 {
-    uint4 fixed;
-    Rng rng;
-    bool blue;
-
-    __init(uint2 pixel, uint sample, Rng rng)
+    if ((bench.options.z & CLOUD_BENCH_BLUE_NOISE) == 0)
     {
-        this.rng = rng;
-        blue = (bench.options.z & CLOUD_BENCH_BLUE_NOISE) != 0;
-        uint2 size;
-        blue_noise.GetDimensions(size.x, size.y);
-        float4 texel = blue_noise.Load(int3(pixel % size, 0));
-        fixed = uint4(texel * 4294967295.0) + sample * JITTER_SAMPLE_SHIFT;
+        Rng hash = rng;
+        return hash.next4().x;
     }
-
-    [mutating]
-    float4 next4()
-    {
-        if (!blue)
-            return rng.next4();
-        float4 value = float4(fixed >> 8u) * (1.0 / 16777216.0);
-        fixed += JITTER_DRAW_SHIFT;
-        return value;
-    }
-};
-// 2^32 times the R4 sequence's steps, and the golden ratio's and R2's for the draws.
-static const uint4 JITTER_SAMPLE_SHIFT = uint4(3518318545u, 2882110344u, 2360940464u, 1933992832u);
-static const uint4 JITTER_DRAW_SHIFT = uint4(2654435769u, 3242174889u, 2447445413u, 3037000500u);
-
-// A tent over (-1, 1) from a uniform draw, by its inverse distribution, which keeps a
-// blue draw blue where the sum of two would not.
-float3 tent(float3 u)
-{
-    return select(u < 0.5, sqrt(2.0 * u) - 1.0, 1.0 - sqrt(2.0 - 2.0 * u));
+    uint2 size;
+    blue_noise.GetDimensions(size.x, size.y);
+    uint fixed = uint(blue_noise.Load(int3(pixel % size, 0)).x * 4294967295.0) + sample * PHASE_SAMPLE_SHIFT;
+    return float(fixed >> 8u) * (1.0 / 16777216.0);
 }
+// 2^32 times the R4 sequence's first step.
+static const uint PHASE_SAMPLE_SHIFT = 3518318545u;
 
 // The light: the sun's irradiance and the sky's radiance, each unless it is off, and
 // the direction towards the sun in the bench frame.
@@ -201,7 +170,7 @@ float closure_radiance(float4 light, float3 towards, float g)
     if (!(light.x > 0.0))
         return 0.0;
     float flux = length(light.yzw);
-    // Noise in the probes may leave |F| above phi.
+    // No such lobe has |F| above phi, which a solve's gradient may give.
     float mean_cosine = clamp(g * flux / light.x, -MEAN_COSINE_MAX, MEAN_COSINE_MAX);
     float cos_theta = flux > 0.0 ? sign(mean_cosine) * dot(light.yzw, towards) / flux : 0.0;
     float a = abs(mean_cosine);
@@ -224,46 +193,6 @@ float scattered_radiance(float4 light, float3 dir, float g)
     if ((bench.options.z & CLOUD_BENCH_P1_CLOSURE) != 0)
         return max(light.x - 3.0 * g * dot(light.yzw, dir), 0.0) / (4.0 * PI);
     return closure_radiance(light, -dir, g);
-}
-
-// The diffuse light at `pos`, from the probes, read where a tent of `u` offsets it with
-// CLOUD_BENCH_PROBE_JITTER, as `scattered_radiance` scatters it along `-dir`.
-float3 diffuse_radiance(float3 pos, float3 dir, float g, float3 u)
-{
-    float4 light[3];
-    probe_light(pos, u, light);
-    float3 radiance;
-    for (uint c = 0; c < 3; c++)
-        radiance[c] = scattered_radiance(light[c], dir, g);
-    return radiance;
-}
-
-// The probes' light at `pos`, interpolated over the corners of its leaf.
-void probe_light(float3 pos, float3 u, out float4 light[3])
-{
-    for (uint c = 0; c < 3; c++)
-        light[c] = 0.0;
-    uint3 cells = bench.probe_cells.xyz;
-    float3 spacing = bench.probe_spacing.xyz;
-    if ((bench.options.z & CLOUD_BENCH_PROBE_JITTER) != 0)
-        pos += tent(u) * PROBE_JITTER_SPACINGS * spacing;
-    // Clamped to the outermost probes.
-    float3 lattice = clamp((pos - bench.probe_origin.xyz) / spacing, 0.0, float3(cells));
-    uint3 cell = min(uint3(lattice), cells - 1);
-    uint leaf = probe_leaf(cell);
-    if (leaf == NO_LEAF)
-        return;
-    uint level = leaf >> LEAF_SLOT_BITS;
-    uint slot = leaf & ((1u << LEAF_SLOT_BITS) - 1);
-    float3 within = (lattice - float3((cell >> level) << level)) / float(1u << level);
-    uint3 size;
-    bench_probe_light.GetDimensions(size.x, size.y, size.z);
-    uint channel_depth = size.z / 3;
-    uint2 leaves = size.xy / 2;
-    // Between the leaf's texel centres the filter interpolates its corners exactly.
-    float3 texel = 2.0 * float3(slot % leaves.x, slot / leaves.x % leaves.y, slot / (leaves.x * leaves.y)) + 0.5 + within;
-    for (uint c = 0; c < 3; c++)
-        light[c] = bench_probe_light.SampleLevel(linear_clamp, float3(texel.xy, float(c * channel_depth) + texel.z) / float3(size), 0.0);
 }
 
 // The camera ray of the pixel, in the bench frame: through a point drawn within the
@@ -300,7 +229,7 @@ void reference_main<let N : uint>(uint3 thread: SV_DispatchThreadID)
     float3 radiance = 0.0;
     for (uint bounce = 0; bounce < bench.options.y; bounce++)
     {
-        float t = sample_collision_volumes(pos, dir, FLOAT_MAX, N, ray.s.rng).x;
+        float t = sample_collision_volumes(pos, dir, FLOAT_MAX, N, ray.s.rng);
         if (t < 0.0)
         {
             radiance += bounce == 0 ? light.sky_background(ray.s.pixel) : light.sky_radiance(dir);
@@ -326,41 +255,20 @@ float sun_scattering(float3 pos, float3 sun, float phase, float offset, uint cou
     return phase * exp(-optical_depth_volumes(pos, sun, FLOAT_MAX, 1.0, depth_max, uint(bench.march.z), count, offset));
 }
 
-// The light scattered at `pos` along `-dir` per unit scattering coefficient that has
-// scattered before, by one scatter followed exactly: towards a direction drawn from the
-// phase, or from its broad part alone, so that the phase cancels, the light from the
-// first collision, its sun single scattering marched and its diffuse light read, or the
-// sky's radiance where there is none. The diffuse light read then has scattered twice
-// before reaching `pos`, which varies far more slowly than once.
-float3 gathered_radiance(Light light, float3 pos, float3 dir, bool broad, uint count, inout Rng rng)
-{
-    float3 u = rng.next4().xyz;
-    float3 towards = broad ? sample_cloud_phase_broad(u, dir, false) : sample_cloud_phase(u, dir, false);
-    float2 collided = sample_collision_volumes(pos, towards, FLOAT_MAX, count, rng);
-    if (collided.x < 0.0)
-        return light.sky_radiance(towards);
-    float3 collision = pos + collided.x * towards;
-    float3 radiance = diffuse_radiance(collision, towards, cloud_phase_mean_cosine(true), rng.next4().xyz);
-    if (any(light.sun > 0.0))
-        radiance += light.sun * sun_scattering(collision, light.sun_direction, cloud_phase(dot(towards, light.sun_direction), true), rng.next4().x, count);
-    return radiance;
-}
-
 // What a march along the view gathers: `march_view` steps it through the cloud.
 interface IViewMarch
 {
     bool active();
     // The optical depth it has attenuated by so far, with which its steps lengthen.
     float depth();
-    // A step of length `dt` at `position`, of extinction `extinction` > 0; a read of
-    // the diffuse light there takes its jitters from `jitter`.
+    // A step of length `dt` at `position`, of extinction `extinction` > 0.
     [mutating]
-    void step(float3 position, float extinction, float dt, inout Jitter jitter, inout Rng rng);
+    void step(float3 position, float extinction, float dt, inout Rng rng);
 };
 
 // Steps `march` along the ray through the first `count` volumes, each step read
 // `phase` of its length along.
-void march_view<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, uint count, inout Jitter jitter, inout Rng rng)
+void march_view<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, uint count, inout Rng rng)
 {
     float voxel = finest_voxel(count);
     float step = MARCH_STEP_VOXELS * voxel;
@@ -390,7 +298,7 @@ void march_view<M : IViewMarch>(inout M march, float3 pos, float3 dir, float pha
                     float t = walk.start + (float(i) + phase) * dt;
                     float extinction = volume.extinction_cubic(local_pos + t * local_dir);
                     if (extinction > 0.0)
-                        march.step(pos + t * dir, extinction, dt, jitter, rng);
+                        march.step(pos + t * dir, extinction, dt, rng);
                 }
             }
         }
@@ -414,7 +322,7 @@ void march_view<M : IViewMarch>(inout M march, float3 pos, float3 dir, float pha
                         extinction += volume.extinction_cubic(q);
                 }
                 if (extinction > 0.0)
-                    march.step(position, extinction, dt, jitter, rng);
+                    march.step(position, extinction, dt, rng);
             }
         }
     }
@@ -424,7 +332,7 @@ void march_view<M : IViewMarch>(inout M march, float3 pos, float3 dir, float pha
 // (clouds/sphere_density.slang), with no volume read: the stretches of the ray that
 // may hold cloud, each paced a majorant cell's length at a time as a walk paces its
 // cells, under the cloud's whole extinction.
-void march_spheres<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, uint count, inout Jitter jitter, inout Rng rng)
+void march_spheres<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, uint count, inout Rng rng)
 {
     BenchVolume volume = BenchVolume(0);
     float voxel = finest_voxel(count);
@@ -442,7 +350,7 @@ void march_spheres<M : IViewMarch>(inout M march, float3 pos, float3 dir, float 
                 float3 position = pos + (start + (float(i) + phase) * dt) * dir;
                 float density = clouds_density(position, count);
                 if (density > 0.0)
-                    march.step(position, volume.extinction * density, dt, jitter, rng);
+                    march.step(position, volume.extinction * density, dt, rng);
             }
         }
     }
@@ -549,31 +457,13 @@ struct ViewMarch : IViewMarch
 {
     uint count;
     Light light;
-    float3 dir;
     bool sun_shines;
     float single_phase;
     // With a count, the sun's and the sky's light at every order, in place of the
-    // sun's single scattering and the diffuse light.
+    // sun's single scattering.
     Octaves octaves;
-    bool multiple_scattering;
-    // Follows one scatter from the chosen step (`gathered_radiance`) instead of reading
-    // the probes at every step.
-    bool gather;
-    // The view's scatter splits into a forward peak, taken as straight on, and a broad
-    // rest. Light the peak scatters keeps to the view, so with R the radiance arriving
-    // along it, dR/dt = (1 - peak) sigma R - sigma (single scattering + (1 - peak) the
-    // rest's in-scattering): the view attenuates at (1 - peak) sigma and scatters the
-    // sun's beam by the whole phase, which keeps the peak's halo exact.
-    bool forward_peak;
-    float peak;
-    float broad_g;
     float3 radiance;
     float transmittance;
-    // The step chosen among those so far in proportion to the weight of the light it
-    // scatters, where `gather` follows a scatter.
-    float3 chosen_position;
-    // The weight of the diffuse light all steps so far scatter.
-    float diffuse_weight;
 
     bool active()
     {
@@ -586,9 +476,9 @@ struct ViewMarch : IViewMarch
     }
 
     [mutating]
-    void step(float3 position, float extinction, float dt, inout Jitter jitter, inout Rng rng)
+    void step(float3 position, float extinction, float dt, inout Rng rng)
     {
-        float step_depth = (1.0 - peak) * extinction * dt;
+        float step_depth = extinction * dt;
         float weight = extinction * transmittance * step_integral(step_depth) * dt;
         if (octaves.count > 0)
         {
@@ -601,18 +491,6 @@ struct ViewMarch : IViewMarch
         }
         else if (sun_shines)
             radiance += weight * light.sun * sun_scattering(position, light.sun_direction, single_phase, rng.next4().x, count);
-        if (multiple_scattering)
-        {
-            float diffuse_step = (1.0 - peak) * weight;
-            diffuse_weight += diffuse_step;
-            if (gather)
-            {
-                if (rng.next4().x * diffuse_weight < diffuse_step)
-                    chosen_position = position;
-            }
-            else
-                radiance += diffuse_step * diffuse_radiance(position, dir, broad_g, jitter.next4().xyz);
-        }
         transmittance *= exp(-step_depth);
     }
 };
@@ -626,33 +504,21 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
         return;
     float3 pos = ray.pos;
     float3 dir = ray.dir;
-    Jitter jitter = Jitter(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
-    float phase = jitter.next4().x;
+    float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     // The count is read at run time: compiled for a constant one the march runs
     // slower.
     uint count = bench.volume_count.x;
     ViewMarch march;
     march.count = count;
     march.light = Light();
-    march.dir = dir;
     march.sun_shines = any(march.light.sun > 0.0);
     march.single_phase = cloud_phase(dot(dir, march.light.sun_direction), false);
     bool octaves = bench.options.y > 1 && (bench.options.z & CLOUD_BENCH_OCTAVES) != 0;
     march.octaves = Octaves(dir, march.light, march.single_phase, octaves);
-    march.multiple_scattering = bench.options.y > 1 && !octaves;
-    march.gather = (bench.options.z & CLOUD_BENCH_PROBE_GATHER) != 0;
-    march.forward_peak = march.multiple_scattering && (bench.options.z & CLOUD_BENCH_FORWARD_PEAK) != 0;
-    march.peak = march.forward_peak ? cloud_phase_peak(false) : 0.0;
-    march.broad_g = march.forward_peak ? cloud_phase_broad_mean_cosine(false) : cloud_phase_mean_cosine(false);
     march.radiance = 0.0;
     march.transmittance = 1.0;
-    march.chosen_position = 0.0;
-    march.diffuse_weight = 0.0;
-    march_view(march, pos, dir, phase, count, jitter, ray.s.rng);
-    float3 radiance = march.radiance;
-    if (march.diffuse_weight > 0.0 && march.gather)
-        radiance += march.diffuse_weight * gathered_radiance(march.light, march.chosen_position, dir, march.forward_peak, count, ray.s.rng);
-    radiance += march.transmittance * march.light.sky_background(ray.s.pixel);
+    march_view(march, pos, dir, phase, count, ray.s.rng);
+    float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
 }
@@ -663,7 +529,7 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
 // forward series fades through the whole extinction. The solve's fluence scatters and
 // fades as that beam does; or, with CLOUD_BENCH_GRAPH_CLOSURE, it scatters by the
 // droplets' phase, which the solve's flux gives a direction to, and fades through the
-// whole extinction less the phase's forward peak, as `ViewMarch`'s diffuse light does.
+// whole extinction less the phase's forward peak.
 struct GraphMarch : IViewMarch
 {
     Light light;
@@ -678,7 +544,10 @@ struct GraphMarch : IViewMarch
     // The rescaled medium's extinction at unit density.
     float transport;
     bool closure;
-    // `ViewMarch`'s, of the view's scatter of the fluence with `closure`.
+    // With `closure` the view's scatter of the fluence splits into a forward peak, taken
+    // as straight on with CLOUD_BENCH_FORWARD_PEAK, and a broad rest of this mean
+    // cosine: light the peak scatters keeps to the view, which then attenuates at
+    // (1 - peak) of the extinction.
     float peak;
     float broad_g;
     float3 radiance;
@@ -700,7 +569,7 @@ struct GraphMarch : IViewMarch
     }
 
     [mutating]
-    void step(float3 position, float extinction, float dt, inout Jitter jitter, inout Rng rng)
+    void step(float3 position, float extinction, float dt, inout Rng rng)
     {
         float step_depth = share * extinction * dt;
         float rescaled = share * extinction * transmittance * step_integral(step_depth) * dt / (4.0 * PI);
@@ -768,8 +637,7 @@ void sphere_graph_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
-    Jitter jitter = Jitter(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
-    float phase = jitter.next4().x;
+    float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     GraphMarch march;
     march.light = Light();
     march.dir = ray.dir;
@@ -788,9 +656,9 @@ void sphere_graph_main(uint3 thread: SV_DispatchThreadID)
     march.closure_transmittance = 1.0;
     march.view_depth = 0.0;
     if (graph.grid_cells.w != 0)
-        march_spheres(march, ray.pos, ray.dir, phase, bench.volume_count.x, jitter, ray.s.rng);
+        march_spheres(march, ray.pos, ray.dir, phase, bench.volume_count.x, ray.s.rng);
     else
-        march_view(march, ray.pos, ray.dir, phase, bench.volume_count.x, jitter, ray.s.rng);
+        march_view(march, ray.pos, ray.dir, phase, bench.volume_count.x, ray.s.rng);
     float behind = exp(-march.view_depth);
     float3 radiance = march.radiance;
     if (march.closure)

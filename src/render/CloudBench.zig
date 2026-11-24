@@ -1,28 +1,20 @@
 //! The `cloud_bench` render mode (shaders/modes/cloud_bench.slang): the cloud volumes
 //! that `Renderer.Shared.cloud_volumes` names, placed as the frame's `cloud_volumes`
-//! says, path-traced together as the reference and marched with the transfer probes
-//! over every volume as the approximation, each into an accumulation of its own, then
-//! resolved into the frame as `Renderer.Frame.cloud_bench`'s view asks. Each
-//! accumulation restarts only when its own inputs change, so the reference keeps
-//! converging while the approximation's settings are tuned, and only what the view
-//! shows is rendered. The light, the sky's radiance and the sun's irradiance at the
-//! clouds (shaders/modes/cloud_bench_sky.slang), is rebaked whenever the sun or the
-//! atmosphere changes, and the background, the sky through the camera at a quarter of
-//! the frame, whenever the reference restarts. The volumes' density, majorants and the
-//! sun's reach lie in 3D textures they share. The transfer probes
-//! (shaders/modes/cloud_bench_probes.slang) lie over every volume, in the first one's
-//! frame (ProbeLayout.zig), which the bench frame turns with, so that turning or moving
-//! the volumes together keeps them: they bake and fit a few rounds per frame while the
-//! approximation reads them, up to the bench's walk limit, restart only when their
-//! medium, their layout, or where the volumes lie from the first changes, and are
-//! relit when the light does. Their sums resume from ProbeCache's for the same
-//! settings, and are stored there, read back from the GPU, when the bake stops, its
-//! settings change, or the bench closes.
-//! The sphere-graph light (shaders/clouds/sphere_graph.slang, SphereGraph.zig) takes
-//! the approximation's place when asked: a solve over
-//! the cells of the clouds' spheres, which the host measures as they move
-//! (SphereCells.zig) and each frame sweeps on from where the last left its unknowns
-//! (shaders/modes/cloud_bench_spheres.slang).
+//! says, path-traced together as the reference and marched as the approximation, each
+//! into an accumulation of its own, then resolved into the frame as
+//! `Renderer.Frame.cloud_bench`'s view asks. Each accumulation restarts only when its
+//! own inputs change, so the reference keeps converging while the approximation's
+//! settings are tuned, and only what the view shows is rendered. The light, the sky's
+//! radiance and the sun's irradiance at the clouds
+//! (shaders/modes/cloud_bench_sky.slang), is rebaked whenever the sun or the atmosphere
+//! changes, and the background, the sky through the camera at a quarter of the frame,
+//! whenever the reference restarts. The volumes' density and majorants lie in 3D
+//! textures they share. The approximation takes its light from the sphere-graph light
+//! (shaders/clouds/sphere_graph.slang, SphereGraph.zig), a solve over the cells of the
+//! clouds' spheres, which the host measures as they move (SphereCells.zig) and each
+//! frame sweeps on from where the last left its unknowns
+//! (shaders/modes/cloud_bench_spheres.slang); or from the octaves, which bake and solve
+//! nothing.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -32,13 +24,10 @@ const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const BillowTables = @import("../assets/BillowTables.zig");
 const ErosionTables = @import("../assets/ErosionTables.zig");
 const DensityAtlas = @import("DensityAtlas.zig");
-const LayoutDepths = @import("LayoutDepths.zig");
 const uniforms = @import("uniforms.zig");
 const scene = @import("scene.zig");
 const ModeKernel = @import("ModeKernel.zig");
 const MultipleScatteringLut = @import("MultipleScatteringLut.zig");
-const ProbeCache = @import("ProbeCache.zig");
-const ProbeLayout = @import("ProbeLayout.zig");
 const SphereGraph = @import("SphereGraph.zig");
 const Laps = @import("../Laps.zig");
 const CloudShape = @import("CloudShape.zig");
@@ -59,22 +48,6 @@ sky_bake: BenchKernel,
 sky_view_bake: BenchKernel,
 sky_scatters_bake: BenchKernel,
 sun_bake: BenchKernel,
-probe_bake: BenchKernel,
-photon_clear: BenchKernel,
-photon_trace: BenchKernel,
-photon_counter_reset: BenchKernel,
-sky_transfer_bake: BenchKernel,
-/// The photons `trace_photons` has handed out in its dispatch.
-photon_counter: gpu.Buffer,
-sun_range_reset: BenchKernel,
-probe_range: BenchKernel,
-/// `range_probes`' least and greatest of each quantised coefficient.
-sun_ranges: gpu.Buffer,
-probe_fit: BenchKernel,
-probe_lighting: BenchKernel,
-probe_fill: BenchKernel,
-sun_least_bake: BenchKernel,
-sun_reach_bake: BenchKernel,
 /// The sphere-graph light's kernels, in the order a frame runs them, and the march
 /// that reads their solve.
 graph_rates: BenchKernel,
@@ -92,20 +65,8 @@ sky_scatters: gpu.Texture,
 sky_scatters_key: ?LightKey,
 sun: gpu.Texture,
 blue_noise: gpu.Texture,
-/// What the probes' globals bind while there are none.
-placeholders: Placeholders,
 /// The named volumes, in the order of their slots.
 volumes: []Volume,
-/// How ProceduralCloud made each, as ProbeCache keys them.
-procedural: []ProbeCache.Procedural,
-field: Field,
-/// Where the walks may skip the sun: per cell of each volume, the least optical depth
-/// through every volume towards any sun bin, and then over the cell's neighbours, the
-/// volumes stacked along z where each one's `firsts[3]` places it; as of
-/// `sun_reach_key`.
-sun_least: gpu.Texture,
-sun_reach: gpu.Texture,
-sun_reach_key: ?SunReachKey,
 /// Every volume's density.
 density: DensityAtlas,
 /// Every volume's majorant grids at walk levels 0, 1 and 2, stacked along z where
@@ -121,45 +82,21 @@ cloud_shadow_placeholder: gpu.Texture,
 accumulations: ?Accumulations,
 /// What the light was baked for.
 light_key: ?LightKey,
-/// ProbeCache's data root, and the device to read the sums back from when the bench
-/// closes; null without a volume.
-data: ?struct { io: std.Io, dir: std.Io.Dir },
-/// Owned by the renderer.
-probe_field: Renderer.ProbeField,
+/// The volumes' sources', which times what the host builds; null without a volume.
+io: ?std.Io,
 device: gpu.Device,
 reference_key: ?Key,
-/// The approximation also restarts with the scene's model constants, with how it reads
-/// the diffuse light, each time the probes double their walks, so that their first
-/// noisy estimates do not linger in its mean, and with the sphere-graph light's
-/// settings.
+/// The approximation also restarts with the scene's model constants, with which light
+/// it takes, and with that light's settings.
 approximation_key: ?struct {
     key: Key,
     scene: uniforms.SceneUniforms,
-    /// The bench's, or null where the approximation reads no diffuse light.
+    /// The bench's, or null where the approximation takes the sun's single scattering
+    /// alone.
     flags: ?u32,
-    probes: ?struct { layout: LayoutKey, doublings: u32 },
     graph: ?[4]u32,
     octaves: ?[4]f32,
 },
-
-/// The probes over the volumes, and how far their bake has come.
-const Field = struct {
-    /// Null until the first frame lays them out.
-    probes: ?Probes = null,
-    /// A layout asked for, built once asked for `layout_settle_frames` frames running,
-    /// so that dragging a slider builds none of the layouts it passes.
-    layout_request: ?struct { key: LayoutKey, frames: u32 } = null,
-    /// What the walks were baked for, with `Probes.others`, how many each probe has,
-    /// and how many of them ProbeCache holds.
-    probe_key: ?ProbeKey = null,
-    walks: u32 = 0,
-    cached_walks: u32 = 0,
-    /// Where the bake stops, or zero while the probes are off.
-    walk_limit: u32 = 0,
-    /// What the probes were last fitted and lit for.
-    fit_key: ?ProbeFitKey = null,
-    light_key: ?ProbeLightKey = null,
-};
 
 /// The bench's globals that a kernel may declare, named as in the shaders.
 const Global = enum {
@@ -174,28 +111,11 @@ const Global = enum {
     bench_sky_scatters_target,
     bench_sun,
     bench_sun_target,
-    bench_photon_counter,
-    bench_probe_sun_ranges,
     bench_density,
     bench_majorants,
-    bench_sun_least,
-    bench_sun_reach,
     blue_noise,
     multiple_scattering_lut,
     cloud_shadow_map,
-    bench_probe_blocks,
-    bench_probe_pages,
-    bench_probe_light,
-    bench_probe_positions,
-    bench_probe_corners,
-    bench_probe_transfer,
-    bench_probe_sun_bins,
-    bench_probe_sun_bins_raw,
-    bench_probe_volumes,
-    bench_probe_sun,
-    bench_probe_sky,
-    bench_probe_light_values,
-    bench_probe_light_target,
     graph,
     graph_spheres,
     graph_clouds,
@@ -260,32 +180,8 @@ const Accumulations = struct {
 /// The sky's light also depends on where the volumes' centre lies, and on how the
 /// bench frame turns, which its table's directions are of.
 const LightKey = struct { sun_direction: [4]f32, media: [4]f32, centre: [4]f32, turn: [4]f32 };
-/// The first volume's grid, scaled as placed, and where the others lie in its frame, as
-/// ProbeCache keys them.
-const Arrangement = struct { first: [4]f32, others: [volume_count - 1]ProbeCache.Other };
-/// What a layout is built for: zero budget and ratio for the dense grid.
-const LayoutKey = struct { adaptive: bool, budget: u32, depth_ratio: f32, arrangement: Arrangement };
-const SunReachKey = struct { extinction: f32, arrangement: Arrangement, caps: [volume_count]f32 };
-const ProbeFitKey = struct { probe: ProbeKey, walks: u32, sun_order3: bool, sun_linear: bool };
-const ProbeLightKey = struct { probe: ProbeKey, walks: u32, light: LightKey, flags: u32 };
-
-/// What the walks' sums depend on: ProbeCache's key, and per volume the most density it
-/// holds where that clips its own, zero where not.
-const ProbeKey = struct {
-    cache: ProbeCache.Key,
-    caps: [volume_count]f32,
-
-    /// `caps` as ProbeCache takes them, of `count` volumes.
-    fn clipping(key: *const ProbeKey, count: usize) []const f32 {
-        for (key.caps[0..count]) |cap| {
-            if (cap != 0) return key.caps[0..count];
-        }
-        return &.{};
-    }
-};
-
 /// What an accumulation's image depends on: the camera, the sun, the atmosphere, and
-/// the bench but for its view, its probes, and its sample counts.
+/// the bench but for its view and what the approximation alone reads.
 const Key = struct {
     frame: uniforms.FrameUniforms,
     media: [4]f32,
@@ -295,16 +191,9 @@ const Key = struct {
         var key: Key = .{ .frame = frame.uniforms, .media = frame.scene.media, .bench = frame.cloud_bench };
         key.frame.frame[0] = 0;
         key.bench.options[0] = 0;
-        key.bench.options[3] = 0;
         var flags: uniforms.CloudBenchFlags = @bitCast(key.bench.options[2]);
-        flags.probe_gather = false;
         flags.forward_peak = false;
         flags.p1_closure = false;
-        flags.ratio_tracking = false;
-        flags.adaptive_probes = false;
-        flags.photons = false;
-        flags.leaf_lengths = false;
-        flags.sun_order3 = false;
         flags.sphere_graph = false;
         flags.graph_closure = false;
         flags.octaves = false;
@@ -313,14 +202,8 @@ const Key = struct {
         flags.graph_sun_map = false;
         flags.graph_exchange_through = false;
         key.bench.options[2] = @bitCast(flags);
-        key.bench.probes = @splat(0);
         key.bench.graph = @splat(0);
         key.bench.octaves = @splat(0);
-        key.bench.probe_origin = @splat(0);
-        key.bench.probe_spacing = @splat(0);
-        key.bench.probe_cells = @splat(0);
-        key.bench.probe_counts = @splat(0);
-        for (&key.bench.volumes) |*volume| volume.photons = @splat(0);
         return key;
     }
 };
@@ -335,231 +218,8 @@ const sky_view_stride = 4;
 const sh_count = 16;
 /// The sun's irradiance, then the sky's harmonics.
 const sun_texels = 1 + sh_count;
-/// Probes per axis of the dense layout.
-const dense_resolution = 64;
-/// The colour channels, each a third of `Probes.atlas` along z.
-const channel_count = 3;
-/// Leaves per row and per layer of `Probes.atlas`, of two texels per axis each.
-const atlas_leaves_across = 64;
-const layout_settle_frames = 10;
-/// While the probes bake, their fit and light follow the walks only every this many
-/// frames, as each costs about a frame's rounds.
-const refit_frames = 4;
-/// SUN_DEPTH_STRIDE in shaders/modes/cloud_bench_probes.slang.
-const sun_depth_stride = 8;
-/// SUN_BIN_COUNT in shaders/modes/cloud_bench_probes.slang; each bin sums four floats.
-const sun_bin_count = 64;
-/// SunTransfer in shaders/modes/cloud_bench_probes.slang: a float, then SUN_QUANTIZED
-/// bytes of coefficients packed into uints.
-const sun_quantized = 35 + 3 * 4;
-const sun_transfer_bytes = @sizeOf(f32) + (sun_quantized + 3) / 4 * @sizeOf(u32);
-/// SkyTransfer there: a float, then the other 4 SH3_COUNT - 1 values as bytes.
-const sky_transfer_bytes = @sizeOf(f32) + (4 * sh_count - 1 + 3) / 4 * @sizeOf(u32);
-/// NO_LEAF in shaders/modes/cloud_bench.slang.
-const no_leaf: u32 = 0xffffffff;
-
-/// A layout's probes on the GPU: where they lie, how a point finds its leaf, and the
-/// walks' sums, fits, and light of each.
-const Probes = struct {
-    key: LayoutKey,
-    origin: [3]f32,
-    spacing: [3]f32,
-    cells: [3]u32,
-    count: u32,
-    leaf_count: u32,
-    /// The volumes past the first, as ProbeCache keys them.
-    others: []const ProbeCache.Other,
-    /// Per volume, the probes in its box, and the first of a round's photons that enter
-    /// it and their count, in proportion.
-    box_probes: [volume_count]u32,
-    photons: [volume_count][2]u32,
-    positions: gpu.Buffer,
-    blocks: gpu.Buffer,
-    pages: gpu.Buffer,
-    corners: gpu.Buffer,
-    /// Per probe, the integral of its trilinear weight over its leaves.
-    volumes: gpu.Buffer,
-    // Both copy both ways, for ProbeCache.
-    transfer: gpu.Buffer,
-    sun_bins: gpu.Buffer,
-    sun: gpu.Buffer,
-    sky: gpu.Buffer,
-    light: gpu.Buffer,
-    /// Each leaf's corners' light, for the approximation's filter.
-    atlas: gpu.Texture,
-
-    /// `boxes` holds each volume's box in the layout's frame.
-    fn init(device: gpu.Device, key: LayoutKey, layout: *const ProbeLayout, boxes: []const ProbeLayout.Box) gpu.Error!Probes {
-        const count: u32 = @intCast(layout.positions.len);
-        const leaf_count: u32 = @intCast(layout.corners.len);
-        var box_probes: [volume_count]u32 = @splat(0);
-        for (layout.positions) |position| {
-            for (boxes, box_probes[0..boxes.len]) |box, *inside| {
-                // A finest cell past the box, as the lattice's last corners may lie.
-                var within = true;
-                for (box.min, box.extent, position[0..3], layout.spacing) |low, extent, at, h| within = within and at >= low - h and at <= low + extent + h;
-                inside.* += @intFromBool(within);
-            }
-        }
-        var total: u64 = 0;
-        for (box_probes) |inside| total += inside;
-        var photons: [volume_count][2]u32 = @splat(.{ count, 0 });
-        var share: u64 = 0;
-        for (box_probes[0..boxes.len], photons[0..boxes.len]) |inside, *range| {
-            const first: u32 = @intCast(if (total > 0) count * share / total else 0);
-            share += inside;
-            const end: u32 = @intCast(if (total > 0) count * share / total else count);
-            range.* = .{ first, end - first };
-        }
-        const other_list = try std.heap.page_allocator.dupe(ProbeCache.Other, key.arrangement.others[0 .. boxes.len - 1]);
-        errdefer std.heap.page_allocator.free(other_list);
-        // Read back by ProbeCache.savePositions.
-        const positions = try gpu.Buffer.init(device, .{ .size = layout.positions.len * @sizeOf([4]f32), .element_size = @sizeOf([4]f32), .usage = .{ .shader_resource = true, .copy_source = true }, .memory = .device, .label = "cloud bench probe positions" }, std.mem.sliceAsBytes(layout.positions));
-        errdefer positions.deinit();
-        const blocks = try initBuffer(device, std.mem.sliceAsBytes(layout.blocks), @sizeOf(u32), "cloud bench probe blocks");
-        errdefer blocks.deinit();
-        // A layout of whole blocks has no pages, and a buffer holds at least one entry.
-        const pages = try initBuffer(device, if (layout.pages.len > 0) std.mem.sliceAsBytes(layout.pages) else std.mem.asBytes(&no_leaf), @sizeOf(u32), "cloud bench probe pages");
-        errdefer pages.deinit();
-        const corners = try initBuffer(device, std.mem.sliceAsBytes(layout.corners), @sizeOf(u32), "cloud bench probe corners");
-        errdefer corners.deinit();
-        const probe_volumes = try std.heap.page_allocator.alloc(f32, count);
-        defer std.heap.page_allocator.free(probe_volumes);
-        @memset(probe_volumes, 0);
-        for (layout.corners) |corner| {
-            var volume: f32 = 1;
-            for (0..3) |axis| volume *= layout.positions[corner[@as(usize, 1) << @intCast(axis)]][axis] - layout.positions[corner[0]][axis];
-            for (corner) |probe| probe_volumes[probe] += volume / 8;
-        }
-        const volumes = try initBuffer(device, std.mem.sliceAsBytes(probe_volumes), @sizeOf(f32), "cloud bench probe volumes");
-        errdefer volumes.deinit();
-        const sums_usage: gpu.Buffer.Usage = .{ .shader_resource = true, .unordered_access = true, .copy_source = true, .copy_destination = true };
-        const transfer: gpu.Buffer = try .init(device, .{
-            .size = @as(u64, count) * sh_count * 4 * @sizeOf(f32),
-            .element_size = 4 * @sizeOf(f32),
-            .usage = sums_usage,
-            .memory = .device,
-            .label = "cloud bench probe transfer",
-        }, null);
-        errdefer transfer.deinit();
-        const sun_bins: gpu.Buffer = try .init(device, .{
-            .size = @as(u64, count) * sun_bin_count * 4 * @sizeOf(f32),
-            .element_size = 4 * @sizeOf(f32),
-            .usage = sums_usage,
-            .memory = .device,
-            .label = "cloud bench probe sun bins",
-        }, null);
-        errdefer sun_bins.deinit();
-        const sun: gpu.Buffer = try .init(device, .{
-            .size = @as(u64, count) * sun_transfer_bytes,
-            .element_size = sun_transfer_bytes,
-            .usage = .{ .shader_resource = true, .unordered_access = true },
-            .memory = .device,
-            .label = "cloud bench probe sun transfer",
-        }, null);
-        errdefer sun.deinit();
-        const sky: gpu.Buffer = try .init(device, .{
-            .size = @as(u64, count) * sky_transfer_bytes,
-            .element_size = sky_transfer_bytes,
-            .usage = .{ .shader_resource = true, .unordered_access = true },
-            .memory = .device,
-            .label = "cloud bench probe sky transfer",
-        }, null);
-        errdefer sky.deinit();
-        const light: gpu.Buffer = try .init(device, .{
-            .size = @as(u64, count) * channel_count * 4 * @sizeOf(f32),
-            .element_size = 4 * @sizeOf(f32),
-            .usage = .{ .shader_resource = true, .unordered_access = true },
-            .memory = .device,
-            .label = "cloud bench probe light",
-        }, null);
-        errdefer light.deinit();
-        const layers = std.math.divCeil(u32, leaf_count, atlas_leaves_across * atlas_leaves_across) catch unreachable;
-        const atlas = try initAtlas(device, 2 * atlas_leaves_across, 2 * layers);
-        return .{
-            .key = key,
-            .origin = layout.origin,
-            .spacing = layout.spacing,
-            .cells = layout.cells,
-            .count = count,
-            .leaf_count = leaf_count,
-            .others = other_list,
-            .box_probes = box_probes,
-            .photons = photons,
-            .positions = positions,
-            .blocks = blocks,
-            .pages = pages,
-            .corners = corners,
-            .volumes = volumes,
-            .transfer = transfer,
-            .sun_bins = sun_bins,
-            .sun = sun,
-            .sky = sky,
-            .light = light,
-            .atlas = atlas,
-        };
-    }
-
-    fn initBuffer(device: gpu.Device, data: []const u8, element_size: u32, label: [*:0]const u8) gpu.Error!gpu.Buffer {
-        return .init(device, .{ .size = data.len, .element_size = element_size, .usage = .{ .shader_resource = true }, .memory = .device, .label = label }, data);
-    }
-
-    fn deinit(probes: Probes) void {
-        probes.atlas.deinit();
-        probes.light.deinit();
-        probes.sky.deinit();
-        probes.sun.deinit();
-        probes.sun_bins.deinit();
-        probes.transfer.deinit();
-        probes.volumes.deinit();
-        probes.corners.deinit();
-        probes.pages.deinit();
-        probes.blocks.deinit();
-        probes.positions.deinit();
-        std.heap.page_allocator.free(probes.others);
-    }
-};
-
-/// An atlas of `side` texels per row and `depth` per colour channel.
-fn initAtlas(device: gpu.Device, side: u32, depth: u32) gpu.Error!gpu.Texture {
-    return .init(device, .{
-        .kind = .@"3d",
-        .format = .rgba16_float,
-        .width = side,
-        .height = side,
-        .depth_or_layers = depth * channel_count,
-        .usage = .{ .shader_resource = true, .unordered_access = true },
-        .label = "cloud bench probe atlas",
-    });
-}
-
-/// What the probes' globals bind while there are none, which no shader then reads.
-const Placeholders = struct {
-    /// One `no_leaf`, for the blocks and the pages.
-    leaves: gpu.Buffer,
-    atlas: gpu.Texture,
-
-    fn init(device: gpu.Device) gpu.Error!Placeholders {
-        const leaves: gpu.Buffer = try .init(device, .{
-            .size = @sizeOf(u32),
-            .element_size = @sizeOf(u32),
-            .usage = .{ .shader_resource = true },
-            .memory = .device,
-            .label = "cloud bench empty probe leaves",
-        }, std.mem.asBytes(&no_leaf));
-        errdefer leaves.deinit();
-        const atlas = try initAtlas(device, 2, 2);
-        return .{ .leaves = leaves, .atlas = atlas };
-    }
-
-    fn deinit(placeholders: Placeholders) void {
-        placeholders.atlas.deinit();
-        placeholders.leaves.deinit();
-    }
-};
-
-/// A volume on the GPU but for its density, majorants and sun's reach, which the bench
-/// packs with the other volumes'.
+/// A volume on the GPU but for its density and majorants, which the bench packs with
+/// the other volumes'.
 const Volume = struct {
     /// Its place in the config's list, which places it.
     slot: u32,
@@ -567,11 +227,8 @@ const Volume = struct {
     grid: scene.CloudBench.Grid,
     /// As placed.
     scale: f32,
-    /// The volume's occupancy, from which ProbeLayout builds layouts.
-    layout_depths: LayoutDepths,
     /// The grid and where its data starts, as `uniforms.CloudBenchUniforms` carries
-    /// them; the grid, the shift and the turn follow the placement, and the photons the
-    /// layout, each frame.
+    /// them; the grid, the shift and the turn follow the placement each frame.
     uniforms: uniforms.CloudBenchVolumeUniforms,
     /// The cloud's spheres in its own frame, unscaled.
     spheres: [][4]f32,
@@ -591,7 +248,6 @@ const Volume = struct {
     /// data starts is the bench's to set, as it packs every volume's.
     fn init(
         gpa: std.mem.Allocator,
-        device: gpu.Device,
         slot: u32,
         source: Renderer.CloudSource,
         billow_tables: *const BillowTables,
@@ -599,7 +255,7 @@ const Volume = struct {
         density: *DensityAtlas.Volume,
         majorants: *[walk_levels]CellGrid,
     ) InitError!Volume {
-        if (source.noise == .passes or !source.billowy) return initShaped(gpa, device, slot, source, density, majorants);
+        if (source.noise == .passes or !source.billowy) return initShaped(gpa, slot, source, density, majorants);
         var laps: Laps = .start(source.io);
         var cloud = ProceduralCloud.generate(gpa, source.io, source.seed, source.billowy, source.noise, source.gap, billow_tables, erosion_tables) catch |err| switch (err) {
             // The renderer's thread is never canceled.
@@ -624,8 +280,6 @@ const Volume = struct {
             made += 1;
         }
         laps.end("majorant levels");
-        const layout_depths: LayoutDepths = try .init(device, .init(volume.size, volume.voxel, volume.min_corner), volume.size, volume.distance);
-        laps.end("layout depths");
         density.* = encoded;
         var text: [Laps.text_len]u8 = undefined;
         log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}: {s}", .{ slot, source.seed, laps.write(&text) });
@@ -633,7 +287,6 @@ const Volume = struct {
             .slot = slot,
             .grid = .{ .min_corner = volume.min_corner, .voxel = volume.voxel, .size = volume.size },
             .scale = 1,
-            .layout_depths = layout_depths,
             .uniforms = .{
                 .shift = @splat(0),
                 .turn = .{ 1, 0, 0, 0 },
@@ -641,7 +294,6 @@ const Volume = struct {
                 .grid_size = .{ volume.size[0], volume.size[1], volume.size[2], volume.cell },
                 .density = .{ 0, 0, 0, encoded.scale },
                 .firsts = @splat(0),
-                .photons = @splat(0),
             },
             .spheres = cloud.spheres,
             .analytic = cloud.analytic,
@@ -657,7 +309,6 @@ const Volume = struct {
     /// its grid, with every grid of values left for `CloudShape.bake` to fill.
     fn initShaped(
         gpa: std.mem.Allocator,
-        device: gpu.Device,
         slot: u32,
         procedural: Renderer.CloudSource,
         density: *DensityAtlas.Volume,
@@ -675,13 +326,11 @@ const Volume = struct {
         const cells = coarserCells(size, CloudVolume.majorant_cell);
         for (majorants, 0..) |*grid, level| grid.* = .{ .cells = coarserCells(cells, @as(u32, 1) << @intCast(level)), .values = &.{} };
         density.* = .{ .size = size, .scale = 1, .texels = &.{} };
-        const layout_depths: LayoutDepths = try .init(device, .init(size, voxel, min_corner), size, null);
         log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}, {d} spheres", .{ slot, procedural.seed, cluster.spheres.len });
         return .{
             .slot = slot,
             .grid = .{ .min_corner = min_corner, .voxel = voxel, .size = size },
             .scale = 1,
-            .layout_depths = layout_depths,
             .uniforms = .{
                 .shift = @splat(0),
                 .turn = .{ 1, 0, 0, 0 },
@@ -689,7 +338,6 @@ const Volume = struct {
                 .grid_size = .{ size[0], size[1], size[2], CloudVolume.majorant_cell },
                 .density = .{ 0, 0, 0, 1 },
                 .firsts = @splat(0),
-                .photons = @splat(0),
             },
             .spheres = cluster.spheres,
             .analytic = false,
@@ -702,34 +350,9 @@ const Volume = struct {
     }
 
     fn deinit(volume: *Volume, gpa: std.mem.Allocator) void {
-        volume.layout_depths.deinit();
         gpa.free(volume.bands);
         gpa.free(volume.spheres);
         volume.* = undefined;
-    }
-
-    /// Its cells of the sun's depths per axis, of `sun_depth_stride` voxels each.
-    fn sunCells(volume: *const Volume) [3]u32 {
-        var cells: [3]u32 = undefined;
-        for (&cells, volume.uniforms.grid_size[0..3]) |*n, size| n.* = std.math.divCeil(u32, size, sun_depth_stride) catch unreachable;
-        return cells;
-    }
-
-    /// As ProbeLayout covers it, in the frame of the first volume, whose shift is
-    /// `first_shift`.
-    fn layoutVolume(volume: *const Volume, first_shift: [4]f32) ProbeLayout.Volume {
-        const own = volume.uniforms;
-        const s = volume.scale;
-        const c = own.turn[0];
-        const n = own.turn[1];
-        const pivot = [3]f32{ own.turn[2], own.grid_min[1], own.turn[3] };
-        var shift: [3]f32 = undefined;
-        for (&shift, own.shift[0..3], first_shift[0..3], pivot) |*out, at, first, p| out.* = p + (at - first);
-        // Its own q lies at R (s (q - p)) + p + shift, s R q + (shift + p - s R p).
-        shift[0] -= s * (c * pivot[0] + n * pivot[2]);
-        shift[1] -= s * pivot[1];
-        shift[2] -= s * (c * pivot[2] - n * pivot[0]);
-        return .{ .grid = volume.layout_depths.grid, .scale = s, .turn = .{ c, n }, .shift = shift, .depths = volume.layout_depths.source() };
     }
 };
 
@@ -781,208 +404,6 @@ fn place(volumes: []Volume, placements: *const [volume_count]scene.CloudBench.Pl
     };
 }
 
-fn initDepthCells(device: gpu.Device, cells: [3]u32, label: [*:0]const u8) gpu.Error!gpu.Texture {
-    return .init(device, .{
-        .kind = .@"3d",
-        .format = .r16_float,
-        .width = cells[0],
-        .height = cells[1],
-        .depth_or_layers = cells[2],
-        .usage = .{ .shader_resource = true, .unordered_access = true },
-        .label = label,
-    });
-}
-
-fn arrangement(volumes: []const Volume) Arrangement {
-    var result: Arrangement = .{ .first = @splat(0), .others = @splat(std.mem.zeroes(ProbeCache.Other)) };
-    if (volumes.len == 0) return result;
-    const first = volumes[0].uniforms;
-    result.first = first.grid_min;
-    for (volumes[1..], result.others[0 .. volumes.len - 1]) |volume, *other| {
-        const own = volume.uniforms;
-        other.* = .{
-            .grid_size = own.grid_size,
-            .grid_min = own.grid_min,
-            .shift = .{ own.shift[0] - first.shift[0], own.shift[1] - first.shift[1], own.shift[2] - first.shift[2], std.math.atan2(own.turn[1], own.turn[0]) },
-        };
-    }
-    return result;
-}
-
-/// Bakes, fits, and lights the probes as far as this frame goes, with the frame's
-/// uniforms holding their layout; returns how many times their walks have doubled.
-fn bakeProbes(
-    mode: *CloudBench,
-    command_list: gpu.CommandList,
-    shared: *const Renderer.Shared,
-    bench_frame: *Renderer.Frame,
-    frame: *const Renderer.Frame,
-    light_key: LightKey,
-) gpu.Error!u32 {
-    const field = &mode.field;
-    const probes = &field.probes.?;
-    const extinction = frame.cloud_bench.medium[0];
-    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
-    const bounce_limit = frame.cloud_bench.options[1];
-    const rounds_per_frame = frame.cloud_bench.probes[1];
-    const first = mode.volumes[0].uniforms;
-    var probe_key: ProbeKey = .{
-        .cache = .{
-            .dense_resolution = if (probes.key.adaptive) 0 else dense_resolution,
-            .probe_budget = probes.key.budget,
-            .depth_ratio = probes.key.depth_ratio,
-            .grid_size = first.grid_size,
-            .grid_min = first.grid_min,
-            .extinction = extinction,
-            .bounce_limit = bounce_limit,
-            .options = .{ .ratio_tracking = flags.ratio_tracking, .photons = flags.photons, .leaf_lengths = flags.photons and flags.leaf_lengths },
-        },
-        .caps = @splat(0),
-    };
-    // A cap at or past the volume's largest density, which an encoded 1 stands for,
-    // clips nothing.
-    for (mode.volumes, probe_key.caps[0..mode.volumes.len]) |volume, *cap| {
-        const most = volume.uniforms.shift[3];
-        if (most < volume.uniforms.density[3]) cap.* = most;
-    }
-    const walk_limit = field.walk_limit;
-    const changed = field.probe_key == null or !std.meta.eql(field.probe_key.?, probe_key);
-    // The walks of the frame that reached the limit have run by the next one.
-    if (changed or field.walks >= walk_limit)
-        mode.storeProbes(std.heap.page_allocator) catch |err| log.warn("probes not stored: {t}", .{err});
-    if (changed) {
-        field.probe_key = probe_key;
-        field.walks = mode.loadProbes(probe_key, probes);
-        field.cached_walks = field.walks;
-    }
-    const probe_groups = mode.probe_bake.mode_kernel.kernel.groupCount(.{ probes.count, 1, 1 });
-    const sun_reach_key: SunReachKey = .{ .extinction = extinction, .arrangement = probes.key.arrangement, .caps = probe_key.caps };
-    if (field.walks < walk_limit and (mode.sun_reach_key == null or !std.meta.eql(mode.sun_reach_key.?, sun_reach_key))) {
-        // Every volume's least depths before any's reach reads its neighbours'.
-        inline for (.{ mode.sun_least_bake, mode.sun_reach_bake }) |kernel| {
-            for (mode.volumes, 0..) |*volume, index| {
-                bench_frame.cloud_bench.probes[2] = @intCast(index);
-                try mode.dispatch(kernel, command_list, shared, bench_frame, kernel.mode_kernel.kernel.groupCount(volume.sunCells()));
-            }
-        }
-        mode.sun_reach_key = sun_reach_key;
-    }
-    const frame_walks = @min(rounds_per_frame, walk_limit -| field.walks);
-    if (!flags.photons) {
-        for (0..frame_walks) |_| {
-            bench_frame.cloud_bench.samples = .{ 0, 0, field.walks, 0 };
-            try mode.dispatch(mode.probe_bake, command_list, shared, bench_frame, probe_groups);
-            field.walks += 1;
-        }
-    } else if (frame_walks > 0) {
-        // One dispatch traces the frame's rounds together.
-        bench_frame.cloud_bench.samples = .{ 0, 0, field.walks, frame_walks };
-        if (field.walks == 0) try mode.dispatch(mode.photon_clear, command_list, shared, bench_frame, probe_groups);
-        try mode.dispatch(mode.photon_counter_reset, command_list, shared, bench_frame, .{ 1, 1, 1 });
-        try mode.dispatch(mode.photon_trace, command_list, shared, bench_frame, probe_groups);
-        try mode.dispatch(mode.sky_transfer_bake, command_list, shared, bench_frame, probe_groups);
-        field.walks += frame_walks;
-    }
-    bench_frame.cloud_bench.samples = .{ 0, 0, field.walks, 0 };
-    var probe_fit_key: ProbeFitKey = .{ .probe = probe_key, .walks = field.walks, .sun_order3 = flags.sun_order3, .sun_linear = flags.sun_linear };
-    if (field.fit_key) |fitted| {
-        const lagging = field.walks < walk_limit and field.walks > fitted.walks and
-            field.walks < fitted.walks + refit_frames * rounds_per_frame;
-        if (lagging and std.meta.eql(fitted.probe, probe_key) and fitted.sun_order3 == flags.sun_order3 and fitted.sun_linear == flags.sun_linear)
-            probe_fit_key.walks = fitted.walks;
-    }
-    if (field.fit_key == null or !std.meta.eql(field.fit_key.?, probe_fit_key)) {
-        try mode.dispatch(mode.sun_range_reset, command_list, shared, bench_frame, .{ 1, 1, 1 });
-        try mode.dispatch(mode.probe_range, command_list, shared, bench_frame, probe_groups);
-        try mode.dispatch(mode.probe_fit, command_list, shared, bench_frame, probe_groups);
-        field.fit_key = probe_fit_key;
-    }
-    const probe_light_key: ProbeLightKey = .{ .probe = probe_key, .walks = probe_fit_key.walks, .light = light_key, .flags = frame.cloud_bench.options[2] };
-    if (field.light_key == null or !std.meta.eql(field.light_key.?, probe_light_key)) {
-        try mode.dispatch(mode.probe_lighting, command_list, shared, bench_frame, probe_groups);
-        const leaf_groups = mode.probe_fill.mode_kernel.kernel.groupCount(.{ probes.leaf_count, 1, 1 });
-        try mode.dispatch(mode.probe_fill, command_list, shared, bench_frame, leaf_groups);
-        field.light_key = probe_light_key;
-    }
-    return std.math.log2_int(u32, @max(field.walks, 1));
-}
-
-/// Stores the probes' walks in the cache, once the GPU is done with them, if they are
-/// at least ProbeCache.walks_min and it holds fewer.
-fn storeProbes(mode: *CloudBench, gpa: std.mem.Allocator) !void {
-    if (mode.probe_field != .cache) return;
-    const field = &mode.field;
-    const key = field.probe_key orelse return;
-    const probes = field.probes orelse return;
-    var buffer: ProbeCache.PathBuffer = undefined;
-    const data = mode.data.?;
-    const volumes = mode.cacheVolumes(&key, &probes);
-    const path = ProbeCache.cachePath(&buffer, key.cache, volumes);
-    // The positions never change for a layout, so they are written whenever the
-    // probes could be, which also stores them for a field loaded whole.
-    try ProbeCache.savePositions(gpa, data.io, data.dir, path, mode.device, probes.positions);
-    if (field.walks <= field.cached_walks or field.walks < ProbeCache.walks_min) return;
-    try mode.device.waitIdle();
-    try ProbeCache.save(gpa, data.io, data.dir, path, mode.device, key.cache, volumes, field.walks, probes.transfer, probes.sun_bins);
-    field.cached_walks = field.walks;
-}
-
-/// What tells the volumes of the field of `key` and `probes` apart, as ProbeCache takes
-/// them.
-fn cacheVolumes(mode: *const CloudBench, key: *const ProbeKey, probes: *const Probes) ProbeCache.Volumes {
-    return .{ .others = probes.others, .caps = key.clipping(mode.volumes.len), .procedural = mode.procedural };
-}
-
-/// Lays the probes out for `key`: at once if none are, else once it has been asked for
-/// `layout_settle_frames` frames running. The old layout's walks are stored first.
-fn requestLayout(mode: *CloudBench, key: LayoutKey) gpu.Error!void {
-    const field = &mode.field;
-    if (field.probes) |probes| {
-        if (std.meta.eql(probes.key, key)) {
-            field.layout_request = null;
-            return;
-        }
-        if (field.layout_request == null or !std.meta.eql(field.layout_request.?.key, key)) {
-            field.layout_request = .{ .key = key, .frames = 0 };
-            return;
-        }
-        field.layout_request.?.frames += 1;
-        if (field.layout_request.?.frames < layout_settle_frames) return;
-    }
-    mode.storeProbes(std.heap.page_allocator) catch |err| log.warn("probes not stored: {t}", .{err});
-    const gpa = std.heap.page_allocator;
-    const io = mode.data.?.io;
-    var sources: [volume_count]ProbeLayout.Volume = undefined;
-    var boxes: [volume_count]ProbeLayout.Box = undefined;
-    for (mode.volumes, sources[0..mode.volumes.len], boxes[0..mode.volumes.len]) |*volume, *source, *box| {
-        source.* = volume.layoutVolume(mode.volumes[0].uniforms.shift);
-        box.* = source.box();
-    }
-    const volumes = sources[0..mode.volumes.len];
-    const start = std.Io.Timestamp.now(io, .awake);
-    var layout = if (key.adaptive)
-        ProbeLayout.adaptive(gpa, io, volumes, key.budget, key.depth_ratio) catch |err| switch (err) {
-            // The renderer's thread is never canceled.
-            error.Canceled => unreachable,
-            else => |other| return other,
-        }
-    else
-        try ProbeLayout.dense(gpa, volumes, dense_resolution);
-    defer layout.deinit(gpa);
-    log.info("probe layout: {d} probes in {d} leaves, {d} pages, finest spacing {d:.2}, built in {d} ms", .{
-        layout.positions.len, layout.corners.len, layout.pages.len / ProbeLayout.page_len, layout.spacing[0], start.untilNow(io, .awake).toMilliseconds(),
-    });
-    // Frames in flight may still read the old probes.
-    try mode.device.waitIdle();
-    if (field.probes) |probes| probes.deinit();
-    field.probes = null;
-    field.probes = try .init(mode.device, key, &layout, boxes[0..mode.volumes.len]);
-    field.layout_request = null;
-    field.probe_key = null;
-    field.fit_key = null;
-    field.light_key = null;
-}
-
 pub const InitError = gpu.Kernel.LayoutError || std.mem.Allocator.Error;
 
 const log = std.log.scoped(.cloud_bench);
@@ -1012,46 +433,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer sky_scatters_bake.mode_kernel.deinit();
     const sun_bake: BenchKernel = try .init(device, "modes/cloud_bench_sky", "bake_sun", &.{});
     errdefer sun_bake.mode_kernel.deinit();
-    const probe_bake: BenchKernel = try .init(device, "modes/cloud_bench_probes", "bake_probes", &volume_args);
-    errdefer probe_bake.mode_kernel.deinit();
-    const photon_clear: BenchKernel = try .init(device, "modes/cloud_bench_probes", "clear_probe_sums", &.{});
-    errdefer photon_clear.mode_kernel.deinit();
-    const photon_trace: BenchKernel = try .init(device, "modes/cloud_bench_probes", "trace_photons", &volume_args);
-    errdefer photon_trace.mode_kernel.deinit();
-    const photon_counter_reset: BenchKernel = try .init(device, "modes/cloud_bench_probes", "reset_photon_counter", &.{});
-    errdefer photon_counter_reset.mode_kernel.deinit();
-    const sky_transfer_bake: BenchKernel = try .init(device, "modes/cloud_bench_probes", "bake_sky_transfer", &volume_args);
-    errdefer sky_transfer_bake.mode_kernel.deinit();
-    const photon_counter: gpu.Buffer = try .init(device, .{
-        .size = @sizeOf(u32),
-        .element_size = @sizeOf(u32),
-        .usage = .{ .shader_resource = true, .unordered_access = true },
-        .memory = .device,
-        .label = "cloud bench photon counter",
-    }, null);
-    errdefer photon_counter.deinit();
-    const sun_range_reset: BenchKernel = try .init(device, "modes/cloud_bench_probes", "reset_sun_ranges", &.{});
-    errdefer sun_range_reset.mode_kernel.deinit();
-    const probe_range: BenchKernel = try .init(device, "modes/cloud_bench_probes", "range_probes", &.{});
-    errdefer probe_range.mode_kernel.deinit();
-    const sun_ranges: gpu.Buffer = try .init(device, .{
-        .size = 2 * sun_quantized * @sizeOf(u32),
-        .element_size = @sizeOf(u32),
-        .usage = .{ .shader_resource = true, .unordered_access = true },
-        .memory = .device,
-        .label = "cloud bench sun ranges",
-    }, null);
-    errdefer sun_ranges.deinit();
-    const probe_fit: BenchKernel = try .init(device, "modes/cloud_bench_probes", "fit_probes", &.{});
-    errdefer probe_fit.mode_kernel.deinit();
-    const probe_lighting: BenchKernel = try .init(device, "modes/cloud_bench_probes", "light_probes", &.{});
-    errdefer probe_lighting.mode_kernel.deinit();
-    const probe_fill: BenchKernel = try .init(device, "modes/cloud_bench_probes", "fill_probe_atlas", &.{});
-    errdefer probe_fill.mode_kernel.deinit();
-    const sun_least_bake: BenchKernel = try .init(device, "modes/cloud_bench_probes", "bake_sun_least", &volume_args);
-    errdefer sun_least_bake.mode_kernel.deinit();
-    const sun_reach_bake: BenchKernel = try .init(device, "modes/cloud_bench_probes", "bake_sun_reach", &.{});
-    errdefer sun_reach_bake.mode_kernel.deinit();
     const graph_rates: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "measure_rates", &.{});
     errdefer graph_rates.mode_kernel.deinit();
     const graph_deposits: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "gather_deposits", &.{});
@@ -1116,8 +497,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     });
     errdefer blue_noise.deinit();
     try blue_noise.upload(device, .{ .x = 0, .y = 0, .z = 0, .width = BlueNoise.size, .height = BlueNoise.size, .depth = 1 }, &BlueNoise.generate(1), BlueNoise.size * BlueNoise.channels);
-    const placeholders: Placeholders = try .init(device);
-    errdefer placeholders.deinit();
     const cloud_shadow_placeholder: gpu.Texture = try .init(device, .{
         .kind = .@"2d_array",
         .format = .r16_float,
@@ -1135,14 +514,11 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     var loaded: u32 = 0;
     defer for (encoded[0..loaded]) |volume| volume.deinit(gpa);
     errdefer for (volumes[0..loaded]) |*volume| volume.deinit(gpa);
-    var procedural: std.ArrayList(ProbeCache.Procedural) = .empty;
-    errdefer procedural.deinit(gpa);
     var majorant_grids: [volume_count][walk_levels]CellGrid = undefined;
     defer for (majorant_grids[0..loaded]) |grids| for (grids) |grid| gpa.free(grid.values);
     for (shared.cloud_volumes, 0..) |maybe_source, slot| {
         const source = maybe_source orelse continue;
-        volumes[loaded] = try .init(gpa, device, @intCast(slot), source, &billow_tables, &erosion_tables, &encoded[loaded], &majorant_grids[loaded]);
-        try procedural.append(gpa, .{ .volume = loaded, .recipe = ProceduralCloud.recipe_version, .seed = source.seed, .billowy = if (source.billowy) 1 + @backingInt(source.noise) else 0, .gap = @bitCast(source.gap) });
+        volumes[loaded] = try .init(gpa, @intCast(slot), source, &billow_tables, &erosion_tables, &encoded[loaded], &majorant_grids[loaded]);
         loaded += 1;
     }
     if (named == 0) log.warn("no cloud volume: the bench shows the sky alone; name " ++ ProceduralCloud.stem ++ " in the config's cloud_volumes", .{});
@@ -1184,28 +560,12 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
                 .density_first = origin,
                 .majorants = majorant_texture,
                 .majorant_firsts = majorant_firsts[index * walk_levels ..][0..walk_levels],
-                .occupancy = volume.layout_depths.occupancy,
             });
         }
-        try volume.layout_depths.mark(density, origin);
     }
-    // The sun's reach stacks the volumes' cells as the majorants stack theirs.
-    var sun_size: [3]u32 = .{ 1, 1, 0 };
-    for (volumes) |*volume| {
-        const cells = volume.sunCells();
-        volume.uniforms.firsts[3] = sun_size[2];
-        sun_size = .{ @max(sun_size[0], cells[0]), @max(sun_size[1], cells[1]), sun_size[2] + cells[2] };
-    }
-    sun_size[2] = @max(sun_size[2], 1);
-    const sun_least = try initDepthCells(device, sun_size, "cloud bench sun least");
-    errdefer sun_least.deinit();
-    const sun_reach = try initDepthCells(device, sun_size, "cloud bench sun reach");
-    errdefer sun_reach.deinit();
-    const data: @FieldType(CloudBench, "data") = for (shared.cloud_volumes) |source| {
-        if (source) |found| break .{ .io = found.io, .dir = found.dir };
+    const io: ?std.Io = for (shared.cloud_volumes) |source| {
+        if (source) |found| break found.io;
     } else null;
-    const procedural_list = try procedural.toOwnedSlice(gpa);
-    errdefer gpa.free(procedural_list);
 
     return .{
         .kernel = kernel,
@@ -1217,20 +577,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .sky_view_bake = sky_view_bake,
         .sky_scatters_bake = sky_scatters_bake,
         .sun_bake = sun_bake,
-        .probe_bake = probe_bake,
-        .photon_clear = photon_clear,
-        .photon_trace = photon_trace,
-        .photon_counter_reset = photon_counter_reset,
-        .sky_transfer_bake = sky_transfer_bake,
-        .photon_counter = photon_counter,
-        .sun_range_reset = sun_range_reset,
-        .probe_range = probe_range,
-        .sun_ranges = sun_ranges,
-        .probe_fit = probe_fit,
-        .probe_lighting = probe_lighting,
-        .probe_fill = probe_fill,
-        .sun_least_bake = sun_least_bake,
-        .sun_reach_bake = sun_reach_bake,
         .graph_rates = graph_rates,
         .graph_deposits = graph_deposits,
         .graph_sweep = graph_sweep,
@@ -1244,13 +590,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .sky_scatters_key = null,
         .sun = sun,
         .blue_noise = blue_noise,
-        .placeholders = placeholders,
         .volumes = volumes,
-        .procedural = procedural_list,
-        .field = .{},
-        .sun_least = sun_least,
-        .sun_reach = sun_reach,
-        .sun_reach_key = null,
         .density = density,
         .majorants = majorant_texture,
         .atmosphere = atmosphere,
@@ -1258,8 +598,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .cloud_shadow_placeholder = cloud_shadow_placeholder,
         .accumulations = null,
         .light_key = null,
-        .data = data,
-        .probe_field = shared.probe_field,
+        .io = io,
         .device = device,
         .reference_key = null,
         .approximation_key = null,
@@ -1267,20 +606,12 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
 }
 
 pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
-    mode.storeProbes(gpa) catch |err| log.warn("probes not stored: {t}", .{err});
-    if (mode.field.probes) |probes| probes.deinit();
     for (mode.volumes) |*volume| volume.deinit(gpa);
     gpa.free(mode.volumes);
-    gpa.free(mode.procedural);
-    mode.sun_reach.deinit();
-    mode.sun_least.deinit();
     mode.majorants.deinit();
     mode.density.deinit();
     if (mode.accumulations) |accumulations| accumulations.deinit();
-    mode.sun_ranges.deinit();
-    mode.photon_counter.deinit();
     mode.cloud_shadow_placeholder.deinit();
-    mode.placeholders.deinit();
     mode.blue_noise.deinit();
     mode.atmosphere.deinit();
     mode.sun.deinit();
@@ -1288,18 +619,6 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky.deinit();
     mode.graph.deinit();
     inline for (.{ "graph_march", "graph_series", "graph_sun_depths", "graph_lists", "graph_sweep", "graph_deposits", "graph_rates" }) |name| @field(mode, name).mode_kernel.deinit();
-    mode.sun_reach_bake.mode_kernel.deinit();
-    mode.sun_least_bake.mode_kernel.deinit();
-    mode.probe_fill.mode_kernel.deinit();
-    mode.probe_lighting.mode_kernel.deinit();
-    mode.probe_fit.mode_kernel.deinit();
-    mode.probe_range.mode_kernel.deinit();
-    mode.sun_range_reset.mode_kernel.deinit();
-    mode.probe_bake.mode_kernel.deinit();
-    mode.sky_transfer_bake.mode_kernel.deinit();
-    mode.photon_counter_reset.mode_kernel.deinit();
-    mode.photon_trace.mode_kernel.deinit();
-    mode.photon_clear.mode_kernel.deinit();
     mode.sun_bake.mode_kernel.deinit();
     mode.sky_scatters_bake.mode_kernel.deinit();
     mode.sky_view_bake.mode_kernel.deinit();
@@ -1349,7 +668,6 @@ pub fn record(
         try mode.dispatch(mode.sky_bake, command_list, shared, &bench_frame, sky_groups);
         try mode.dispatch(mode.sun_bake, command_list, shared, &bench_frame, .{ 1, 1, 1 });
         mode.light_key = light_key;
-        mode.field.light_key = null;
     }
     const key: Key = .init(&bench_frame);
     if (mode.reference_key == null or !std.meta.eql(mode.reference_key.?, key)) {
@@ -1361,7 +679,6 @@ pub fn record(
     const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
     const pixel_groups = mode.kernel.kernel.groupCount(.{ size[0], size[1], 1 });
     if (view == .preview) {
-        mode.field.walk_limit = 0;
         try mode.dispatch(mode.preview, command_list, shared, &bench_frame, pixel_groups);
         return;
     }
@@ -1369,26 +686,6 @@ pub fn record(
     const bounce_limit = frame.cloud_bench.options[1];
     const diffuse_on = bounce_limit > 1 and view != .reference;
     const graph_on = diffuse_on and flags.sphere_graph and mode.volumes.len > 0;
-    const probes_on = diffuse_on and !flags.octaves and !graph_on;
-    var layout_key: LayoutKey = if (flags.adaptive_probes)
-        .{ .adaptive = true, .budget = frame.cloud_bench.probes[0], .depth_ratio = frame.cloud_bench.medium[1], .arrangement = undefined }
-    else
-        .{ .adaptive = false, .budget = 0, .depth_ratio = 0, .arrangement = undefined };
-    layout_key.arrangement = arrangement(mode.volumes);
-    var doublings: u32 = 0;
-    mode.field.walk_limit = if (probes_on) frame.cloud_bench.options[3] else 0;
-    if (mode.volumes.len > 0) {
-        // The approximation binds the probes even where it does not read them.
-        if (mode.field.probes == null or probes_on) try mode.requestLayout(layout_key);
-        const probes = &mode.field.probes.?;
-        const shift = mode.volumes[0].uniforms.shift;
-        bench.probe_origin = .{ probes.origin[0] + shift[0], probes.origin[1] + shift[1], probes.origin[2] + shift[2], 0 };
-        bench.probe_spacing = .{ probes.spacing[0], probes.spacing[1], probes.spacing[2], 0 };
-        bench.probe_cells = .{ probes.cells[0], probes.cells[1], probes.cells[2], 0 };
-        bench.probe_counts = .{ probes.count, probes.leaf_count, 0, 0 };
-        for (bench.volumes[0..mode.volumes.len], probes.photons[0..mode.volumes.len]) |*placed_volume, photons| placed_volume.photons = .{ photons[0], photons[1], 0, 0 };
-        if (probes_on) doublings = try mode.bakeProbes(command_list, shared, &bench_frame, frame, light_key);
-    }
     if (graph_on) try mode.solveGraph(command_list, shared, &bench_frame);
     if (graph_on and flags.graph_sky_scatters and !flags.graph_closure and (mode.sky_scatters_key == null or !std.meta.eql(mode.sky_scatters_key.?, light_key))) {
         var scatter_frame = bench_frame;
@@ -1404,7 +701,6 @@ pub fn record(
         .key = key,
         .scene = frame.scene,
         .flags = if (diffuse_on) frame.cloud_bench.options[2] else null,
-        .probes = if (probes_on) .{ .layout = layout_key, .doublings = doublings } else null,
         .graph = if (graph_on) frame.cloud_bench.graph else null,
         .octaves = if (diffuse_on and flags.octaves) frame.cloud_bench.octaves else null,
     };
@@ -1464,7 +760,7 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     const bench = &frame.cloud_bench;
     const transport = transportShare() * bench.medium[0] * bench.origin[3];
     const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
-    try graph.place(std.heap.page_allocator, mode.data.?.io, mode.device, clusters[0..mode.volumes.len], bench.graph[1], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through, bench.graph[3] != 0);
+    try graph.place(std.heap.page_allocator, mode.io.?, mode.device, clusters[0..mode.volumes.len], bench.graph[1], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through, bench.graph[3] != 0);
     if (!graph.series_baked) {
         try mode.dispatch(mode.graph_series, command_list, shared, frame, mode.graph_series.mode_kernel.kernel.groupCount(.{ SphereGraph.series_size[0], SphereGraph.series_size[1], 1 }));
         graph.series_baked = true;
@@ -1480,7 +776,7 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     graph.cold = false;
     try mode.dispatch(mode.graph_lists, command_list, shared, frame, mode.graph_lists.mode_kernel.kernel.groupCount(graph.shared.grid_cells[0..3].*));
     if (flags.graph_sun_map) {
-        var key: SphereGraph.SunDepthsKey = .{
+        const key: SphereGraph.SunDepthsKey = .{
             .sun_direction = frame.uniforms.sun_direction,
             .turn = bench.turn,
             .origin = bench.origin,
@@ -1489,8 +785,6 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
             .volumes = bench.volumes,
             .shared = graph.shared,
         };
-        // The photons' place among a volume's data is no part of its density.
-        for (&key.volumes) |*volume| volume.photons = @splat(0);
         if (graph.sun_depths_key == null or !std.meta.eql(graph.sun_depths_key.?, key)) {
             try mode.dispatch(mode.graph_sun_depths, command_list, shared, frame, mode.graph_sun_depths.mode_kernel.kernel.groupCount(.{ counts[2], counts[2], 1 }));
             graph.sun_depths_key = key;
@@ -1509,57 +803,6 @@ pub fn invalidate(mode: *CloudBench, scene_uniforms: *const uniforms.SceneUnifor
     mode.atmosphere_stale = true;
 }
 
-/// The walks of the probes' field for `key`, uploaded into `probes` from the cache or
-/// the field's file, or zero.
-fn loadProbes(mode: *const CloudBench, key: ProbeKey, probes: *const Probes) u32 {
-    var buffer: ProbeCache.PathBuffer = undefined;
-    const volumes = mode.cacheVolumes(&key, probes);
-    const data = mode.data.?;
-    const io, const dir, const path = switch (mode.probe_field) {
-        .cache => .{ data.io, data.dir, ProbeCache.cachePath(&buffer, key.cache, volumes) },
-        .file => |file| .{ (file orelse return 0).io, file.?.dir, file.?.path },
-    };
-    const loaded = ProbeCache.load(std.heap.page_allocator, io, dir, path, mode.device, key.cache, volumes, probes.transfer, probes.sun_bins) catch |err| {
-        log.err("probes {s} not loaded: {t}", .{ path, err });
-        return 0;
-    };
-    if (mode.probe_field == .file) log.info("probes: {d} walks from {s}", .{ loaded orelse 0, path });
-    return loaded orelse 0;
-}
-
-/// Writes the probe field to `path`, once the GPU is done with it, for validation.
-pub fn saveProbes(mode: *CloudBench, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
-    const key = mode.field.probe_key orelse return error.NoProbes;
-    const probes = mode.field.probes orelse return error.NoProbes;
-    try mode.device.waitIdle();
-    try ProbeCache.save(gpa, io, dir, path, mode.device, key.cache, mode.cacheVolumes(&key, &probes), mode.field.walks, probes.transfer, probes.sun_bins);
-    try ProbeCache.savePositions(gpa, io, dir, path, mode.device, probes.positions);
-}
-
-/// The walks per probe, which the validation tools report.
-pub fn probeWalks(mode: *CloudBench) u32 {
-    return mode.field.walks;
-}
-
-/// Deletes what ProbeCache holds for the present settings and bakes the probes anew.
-pub fn resetProbes(mode: *CloudBench) void {
-    if (mode.probe_field != .cache) return;
-    const key = mode.field.probe_key orelse return;
-    const probes = mode.field.probes orelse return;
-    var buffer: ProbeCache.PathBuffer = undefined;
-    const data = mode.data.?;
-    ProbeCache.delete(data.io, data.dir, ProbeCache.cachePath(&buffer, key.cache, mode.cacheVolumes(&key, &probes))) catch |err| log.warn("probes not deleted: {t}", .{err});
-    mode.field.walks = 0;
-    mode.field.cached_walks = 0;
-}
-
-/// How far the probes' bake has come, from 0 to 1, or null while it is not running.
-pub fn bakeProgress(mode: *const CloudBench) ?f32 {
-    const field = &mode.field;
-    if (field.walks >= field.walk_limit) return null;
-    return @as(f32, @floatFromInt(field.walks)) / @as(f32, @floatFromInt(field.walk_limit));
-}
-
 /// Samples in the reference and the approximation, for display.
 pub fn sampleCounts(mode: *const CloudBench) [2]u32 {
     const accumulations = mode.accumulations orelse return .{ 0, 0 };
@@ -1575,27 +818,7 @@ pub fn volumeGrid(mode: *const CloudBench, slot: u32) ?scene.CloudBench.Grid {
     return null;
 }
 
-/// The probes in the box of the config's volume `slot`, their spacing at its surface,
-/// and the field's walks, for display, or null for a slot without a volume.
-pub const VolumeStatus = struct { probes: u32, spacing: f32, walks: u32 };
-
-pub fn volumeStatus(mode: *const CloudBench, slot: u32) ?VolumeStatus {
-    const index = for (mode.volumes, 0..) |volume, index| {
-        if (volume.slot == slot) break index;
-    } else return null;
-    const probes = mode.field.probes orelse return .{ .probes = 0, .spacing = 0, .walks = mode.field.walks };
-    var finest: f32 = std.math.floatMax(f32);
-    for (mode.volumes) |volume| finest = @min(finest, volume.scale * volume.layout_depths.grid.texel);
-    const level = ProbeLayout.floorLevel(mode.volumes[index].scale * mode.volumes[index].layout_depths.grid.texel, finest);
-    return .{
-        .probes = probes.box_probes[index],
-        .spacing = probes.spacing[0] * @as(f32, @floatFromInt(@as(u32, 1) << level)),
-        .walks = mode.field.walks,
-    };
-}
-
-/// Dispatches `kernel` with the bench's globals it declares bound, the probes' to
-/// placeholders while there are none.
+/// Dispatches `kernel` with the bench's globals it declares bound.
 fn dispatch(
     mode: *const CloudBench,
     kernel: BenchKernel,
@@ -1605,8 +828,6 @@ fn dispatch(
     groups: [3]u32,
 ) gpu.Error!void {
     const accumulations = &mode.accumulations.?;
-    const probes = &mode.field.probes;
-    const placeholders = &mode.placeholders;
     var buffer: [binding_count_max]gpu.CommandList.Binding = undefined;
     var bindings: std.ArrayList(gpu.CommandList.Binding) = .initBuffer(&buffer);
     inline for (comptime std.enums.values(Global)) |global| {
@@ -1619,28 +840,11 @@ fn dispatch(
                 .bench_sky_view, .bench_sky_view_target => .{ .texture = accumulations.sky_view },
                 .bench_sky_scatters, .bench_sky_scatters_target => .{ .texture = mode.sky_scatters },
                 .bench_sun, .bench_sun_target => .{ .texture = mode.sun },
-                .bench_photon_counter => .{ .buffer = mode.photon_counter },
-                .bench_probe_sun_ranges => .{ .buffer = mode.sun_ranges },
                 .bench_density => .{ .texture = mode.density.texture },
                 .bench_majorants => .{ .texture = mode.majorants },
-                .bench_sun_least => .{ .texture = mode.sun_least },
-                .bench_sun_reach => .{ .texture = mode.sun_reach },
                 .blue_noise => .{ .texture = mode.blue_noise },
                 .multiple_scattering_lut => .{ .texture = mode.atmosphere.texture },
                 .cloud_shadow_map => .{ .texture = mode.cloud_shadow_placeholder },
-                .bench_probe_blocks => .{ .buffer = if (probes.*) |filled| filled.blocks else placeholders.leaves },
-                .bench_probe_pages => .{ .buffer = if (probes.*) |filled| filled.pages else placeholders.leaves },
-                .bench_probe_light => .{ .texture = if (probes.*) |filled| filled.atlas else placeholders.atlas },
-                // Only the bake declares these, which runs with probes alone.
-                .bench_probe_positions => .{ .buffer = probes.*.?.positions },
-                .bench_probe_corners => .{ .buffer = probes.*.?.corners },
-                .bench_probe_transfer => .{ .buffer = probes.*.?.transfer },
-                .bench_probe_sun_bins, .bench_probe_sun_bins_raw => .{ .buffer = probes.*.?.sun_bins },
-                .bench_probe_volumes => .{ .buffer = probes.*.?.volumes },
-                .bench_probe_sun => .{ .buffer = probes.*.?.sun },
-                .bench_probe_sky => .{ .buffer = probes.*.?.sky },
-                .bench_probe_light_values => .{ .buffer = probes.*.?.light },
-                .bench_probe_light_target => .{ .texture = probes.*.?.atlas },
                 .graph => .{ .data = std.mem.asBytes(&mode.graph.shared) },
                 .graph_spheres => .{ .buffer = mode.graph.spheres },
                 .graph_clouds => .{ .buffer = mode.graph.clouds },

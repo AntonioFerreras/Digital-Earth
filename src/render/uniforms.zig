@@ -43,19 +43,10 @@ pub const SceneUniforms = extern struct {
 
 pub const CloudBenchFlags = packed struct(u32) {
     sky: bool = false,
-    ratio_tracking: bool = false,
-    probe_gather: bool = false,
+    sun: bool = false,
     forward_peak: bool = false,
     p1_closure: bool = false,
-    adaptive_probes: bool = false,
-    photons: bool = false,
-    leaf_lengths: bool = false,
-    sun_order3: bool = false,
-    sun: bool = false,
-    sky_order2: bool = false,
-    probe_jitter: bool = false,
     blue_noise: bool = false,
-    sun_linear: bool = false,
     sphere_graph: bool = false,
     graph_closure: bool = false,
     octaves: bool = false,
@@ -63,7 +54,7 @@ pub const CloudBenchFlags = packed struct(u32) {
     graph_blend_across: bool = false,
     graph_sun_map: bool = false,
     graph_exchange_through: bool = false,
-    _: u11 = 0,
+    _: u20 = 0,
 };
 
 /// CLOUD_BENCH_VOLUMES.
@@ -76,7 +67,6 @@ pub const CloudBenchVolumeUniforms = extern struct {
     grid_size: [4]u32,
     density: [4]f32,
     firsts: [4]u32,
-    photons: [4]u32,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -87,15 +77,10 @@ pub const CloudBenchUniforms = extern struct {
     march: [4]f32,
     options: [4]u32,
     samples: [4]u32,
-    probes: [4]u32,
     volume_count: [4]u32,
     graph: [4]u32,
     octaves: [4]f32,
     atlas_texel: [4]f32,
-    probe_origin: [4]f32,
-    probe_spacing: [4]f32,
-    probe_cells: [4]u32,
-    probe_counts: [4]u32,
     volumes: [cloud_bench_volumes]CloudBenchVolumeUniforms,
 };
 

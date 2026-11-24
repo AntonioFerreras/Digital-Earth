@@ -115,8 +115,7 @@ const move_smoothing_s = 0.15;
 const look_smoothing_s = 0.05;
 const motion_settled = 1e-3;
 const high_sun_cos_zenith = 0.2;
-/// Bounds the camera step after a stall (window drag, breakpoint), above the frame
-/// times of a probe bake, so that the camera keeps its speed through one.
+/// Bounds the camera step after a stall (window drag, breakpoint).
 const frame_seconds_max = 0.5;
 
 pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
@@ -151,7 +150,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
     var networks: InputList = try .init(gpa, io, options.data_root, Network.directory_path, Network.file_extension, options.network);
     errdefer networks.deinit(gpa);
     var cloud_volumes: Renderer.CloudVolumes = undefined;
-    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(io, options.data_root.dir, slot);
+    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(io, slot);
     var presets: PresetList = try .init(gpa, io, options.data_root);
     errdefer presets.deinit(gpa);
     var renderer_options: Renderer.Options = .{
@@ -267,7 +266,6 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
             viewer.panel.draw(viewer.gpa, &viewer.config, &viewer.networks, &viewer.presets, &viewer.renderer, &viewer.editor.active)
         else
             .{};
-        Panel.drawBakeProgress(&viewer.renderer);
         if (editing) viewer.editClouds(input, intent.edit);
         if (intent.save_config) viewer.saveConfig(DataRoot.config_path);
         if (intent.load_config) viewer.loadConfig(DataRoot.config_path);
@@ -276,10 +274,6 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         if (actions.rescan_networks) viewer.rescanNetworks();
         viewer.applySelections();
         if (actions.restart) viewer.renderer.restart();
-        if (actions.reset_probes) switch (viewer.renderer.mode) {
-            .cloud_bench => |*mode| mode.resetProbes(),
-            else => {},
-        };
         viewer.easeSun(dt_s);
         try viewer.renderer.render(viewer.config.camera.view(viewer.sun_shown), viewer.config.tone());
         if (viewer.config.auto_exposure) viewer.config.exposure = Post.autoExposure(viewer.config.camera.cosZenith(viewer.sun_shown));
@@ -410,7 +404,7 @@ fn applySelections(viewer: *Viewer) void {
     viewer.renderer.setWater(viewer.config.water);
     viewer.renderer.setCloudScattering(viewer.config.cloud_scattering);
     viewer.renderer.cloud_bench = viewer.config.cloud_bench;
-    // The editor shows the preview while it places the clouds, so that nothing bakes.
+    // The editor shows the preview while it places the clouds, which runs no accumulation.
     if (viewer.editor.active) viewer.renderer.cloud_bench.view = .preview;
     viewer.renderer.setCloudsOnly(viewer.config.clouds_only);
     viewer.renderer.setCloudShadowMap(viewer.config.cloud_shadow_map);
@@ -437,7 +431,7 @@ fn applyNetwork(viewer: *Viewer) void {
 /// Hands the config's cloud for `slot` to the renderer when it is not the renderer's;
 /// on a failure the config names what the renderer keeps.
 fn applyCloud(viewer: *Viewer, slot: u32) void {
-    const wanted = viewer.config.cloudSource(viewer.io, viewer.data_root.dir, slot);
+    const wanted = viewer.config.cloudSource(viewer.io, slot);
     const active = viewer.renderer.shared.cloud_volumes[slot];
     if (std.meta.eql(wanted, active)) return;
     viewer.renderer.setCloudVolume(slot, wanted) catch |err| {

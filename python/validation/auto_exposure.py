@@ -14,13 +14,12 @@ output into Post.auto_exposure_table:
 """
 
 import math
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
-
-import validate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from clouds.score import read_pfm  # noqa: E402
@@ -40,10 +39,11 @@ PITCH = math.radians(20.0)
 DISTANCE_M = 60e3
 CENTRE = np.array([0.0, 6371e3 + 2400.0, 0.0])
 REC709_LUMINANCE = np.array([0.2126, 0.7152, 0.0722])
+EARTH = Path("zig-out/bin/earth")
 
 
 def sky_luminance(scratch: Path) -> list[float]:
-    jobs, views = [], []
+    configs, views = [], []
     for index, cos_zenith in enumerate(COS_ZENITHS):
         for azimuth in AZIMUTHS:
             out = np.array([math.sin(math.radians(azimuth)), 0.0, math.cos(math.radians(azimuth))])
@@ -54,18 +54,23 @@ def sky_luminance(scratch: Path) -> list[float]:
                 ".{ .camera = .{ .position = .{ %r, %r, %r }, .forward = .{ %r, %r, %r }, .up = .{ 0, 1, 0 }, "
                 ".vertical_fov_degrees = %g, .aspect_scale = 1 }, .bench_sun = .{ .cos_zenith = %r, .azimuth_degrees = 65 }, "
                 ".mode = .cloud_bench, .preset = .symmetric }\n" % (*position, *forward, FOV_DEGREES, float(cos_zenith)))
-            jobs.append((config, scratch / config.stem, "reference", SPP))
+            configs.append(config)
             views.append((index, forward))
-    validate.render(jobs, SIZE, None, scratch / "jobs.zon")
+    entries = "".join(f'    .{{ .config = "{config}", .out = "{config.with_suffix(".png")}", .out_linear = "{config.with_suffix(".pfm")}", '
+                      f".bench_view = .reference, .spp = {SPP} }},\n" for config in configs)
+    jobs = scratch / "jobs.zon"
+    jobs.write_text(f".{{\n{entries}}}\n")
+    subprocess.run([str(EARTH), "render", "--config", str(configs[0]), "--jobs", str(jobs), "--width", str(SIZE), "--height", str(SIZE)],
+                   check=True, capture_output=True)
     span = math.tan(math.radians(FOV_DEGREES) / 2) * ((np.arange(SIZE) + 0.5) / SIZE * 2 - 1)
     x, y = np.meshgrid(span, -span)
     sums = np.zeros(len(COS_ZENITHS))
-    for (index, forward), (_, out, _, _) in zip(views, jobs):
+    for (index, forward), config in zip(views, configs):
         right = np.cross(forward, [0.0, 1.0, 0.0])
         right /= np.linalg.norm(right)
         up = np.cross(right, forward)
         above = (forward[1] + x * right[1] + y * up[1]) > 0
-        sums[index] += (read_pfm(out.with_suffix(".pfm")) @ REC709_LUMINANCE)[above].mean()
+        sums[index] += (read_pfm(config.with_suffix(".pfm")) @ REC709_LUMINANCE)[above].mean()
     return list(sums / len(AZIMUTHS))
 
 

@@ -19,8 +19,7 @@
 //!   is the device. The mode owns everything it creates and frees it in `deinit`.
 //! - `record` adds exactly one sample to every pixel of `frame.accum`. It only records
 //!   dispatches into `command_list` (the renderer submits once per frame), and it never
-//!   reads GPU data back, but for the cloud bench's ProbeCache, which stores a finished
-//!   bake once. Lookup-table bakes are recorded here too, before the sample.
+//!   reads GPU data back. Lookup-table bakes are recorded here too, before the sample.
 //! - `invalidate` reports a new scene preset. A mode that bakes from `SceneUniforms`
 //!   marks its bake stale and rebakes in the next `record`; others ignore it. `init`
 //!   is followed by `invalidate` with the current preset.
@@ -131,8 +130,6 @@ pub const Shared = struct {
     /// For the `cloud_bench` mode, which makes them when it starts and on
     /// `setCloudVolume`.
     cloud_volumes: CloudVolumes,
-    /// The `cloud_bench` mode's probes. The renderer owns the path.
-    probe_field: ProbeField,
     /// Placeholders (`quality == null`) until a mode samples the maps under a preset
     /// that needs them; an upload then stays bound across mode and preset changes.
     earth_maps: GpuEarthMaps,
@@ -163,20 +160,11 @@ pub const InputFile = struct {
 };
 
 /// A `cloud_bench` volume: assets/ProceduralCloud.zig's for a seed, with its billows of
-/// `noise` or without. `dir` is the data root, where ProbeCache keeps the bakes, and
-/// `gap` ProceduralCloud.Cluster's, recipe units.
-pub const CloudSource = struct { io: std.Io, dir: std.Io.Dir, seed: u32, billowy: bool, noise: ProceduralCloud.Noise, gap: f32 };
+/// `noise` or without. `gap` is ProceduralCloud.Cluster's, recipe units.
+pub const CloudSource = struct { io: std.Io, seed: u32, billowy: bool, noise: ProceduralCloud.Noise, gap: f32 };
 
 /// The `cloud_bench` mode's volumes, each slot holding one or none.
 pub const CloudVolumes = [scene.CloudBench.volume_count]?CloudSource;
-
-/// Where the `cloud_bench` mode's probes come from: the probe cache, which resumes and
-/// keeps their bakes, or for validation (TESTING.md) a field read once from a file, or
-/// none, which the cache is never read for nor written by.
-pub const ProbeField = union(enum) {
-    cache,
-    file: ?InputFile,
-};
 
 pub const ModeKind = enum { debug, path_tracer, raymarch, neural, bruneton, cloud_bench };
 
@@ -250,8 +238,6 @@ pub const Options = struct {
     lut4d: ?InputFile = null,
     /// For the `cloud_bench` mode.
     cloud_volumes: CloudVolumes = @splat(null),
-    /// The path is copied.
-    probe_field: ProbeField = .cache,
     /// With them, scenes with the Earth maps take their surface from the tiles while
     /// `tiles` is on.
     tile_files: ?*const TilePool.Files = null,
@@ -272,18 +258,12 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
     errdefer freeInputFile(gpa, network);
     const lut4d = try copyInputFile(gpa, options.lut4d);
     errdefer freeInputFile(gpa, lut4d);
-    const probe_field: ProbeField = switch (options.probe_field) {
-        .cache => .cache,
-        .file => |file| .{ .file = try copyInputFile(gpa, file) },
-    };
-    errdefer if (probe_field == .file) freeInputFile(gpa, probe_field.file);
     var shared: Shared = .{
         .device = device,
         .luts = gpu_luts,
         .network = network,
         .lut4d = lut4d,
         .cloud_volumes = options.cloud_volumes,
-        .probe_field = probe_field,
         .earth_maps = undefined,
         .tiles = undefined,
     };
@@ -337,7 +317,6 @@ pub fn deinit(renderer: *Renderer) void {
     if (renderer.tile_streamer) |*streamer| streamer.deinit(renderer.gpa);
     renderer.shared.tiles.deinit(renderer.gpa);
     renderer.shared.earth_maps.deinit();
-    if (renderer.shared.probe_field == .file) freeInputFile(renderer.gpa, renderer.shared.probe_field.file);
     freeInputFile(renderer.gpa, renderer.shared.lut4d);
     freeInputFile(renderer.gpa, renderer.shared.network);
     renderer.shared.luts.deinit(renderer.gpa);

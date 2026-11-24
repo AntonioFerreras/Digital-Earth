@@ -90,7 +90,7 @@ bool3 crosses(float3 dir)
 }
 
 // 1 / dir, finite: shader float division by zero need not give infinity, and axis
-// rays (the light grid's up and down, a sun on the horizon) have zero components.
+// rays (a sun on the horizon) have zero components.
 public float3 safe_inverse(float3 dir)
 {
     return 1.0 / select(crosses(dir), dir, float3(1e-30));
@@ -464,17 +464,17 @@ public float optical_depth(BenchVolume volume, float3 bench_pos, float3 bench_di
 }
 
 
-// The nearest collision over the volumes, each sampled by `sample_collision` before
-// the nearest so far, which draws it in their summed extinction: x the distance,
-// negative for none; y the volume.
-public float2 sample_collision_volumes(float3 pos, float3 dir, float t_max, uint count, inout Rng rng)
+// The distance to the nearest collision over the volumes, negative for none: each
+// sampled by `sample_collision` before the nearest so far, which draws it in their
+// summed extinction.
+public float sample_collision_volumes(float3 pos, float3 dir, float t_max, uint count, inout Rng rng)
 {
-    float2 nearest = float2(-1.0, 0.0);
+    float nearest = -1.0;
     for (uint volume = 0; volume < count; volume++)
     {
-        float t = sample_collision(BenchVolume(volume), pos, dir, nearest.x < 0.0 ? t_max : nearest.x, rng);
+        float t = sample_collision(BenchVolume(volume), pos, dir, nearest < 0.0 ? t_max : nearest, rng);
         if (t >= 0.0)
-            nearest = float2(t, float(volume));
+            nearest = t;
     }
     return nearest;
 }

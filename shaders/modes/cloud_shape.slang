@@ -42,9 +42,6 @@ struct ShapeUniforms
     uint4 cells;
     // xyz: the cells per axis it reads there, twice as fine; w: their first slice.
     uint4 finer;
-    // x: what the occupancy's distance is scaled by; y: the mean density past which an
-    // occupancy texel holds cloud.
-    float4 scale;
     // The Gaussian's taps, the centre's at `line.z`.
     float4 weights[8];
 };
@@ -69,8 +66,7 @@ RWTexture3D<float> shape_noise;
 // The density as src/render/DensityAtlas.zig encodes it, from `shape.density_first` on.
 [format("r8")]
 RWTexture3D<float> shape_density;
-// A volume's values per cell, each grid from a slice of its own on: the majorants or
-// the occupancy.
+// The majorants per cell, each walk level's grid from a slice of its own on.
 [format("r16f")]
 RWTexture3D<float> shape_cells;
 // The pass's noise counted by value over its reach, HISTOGRAM_BINS, then over the
@@ -546,48 +542,4 @@ void coarser_majorants(uint3 cell: SV_DispatchThreadID)
             most = max(most, shape_cells[fine + uint3(0, 0, shape.finer.w)]);
     }
     shape_cells[cell + uint3(0, 0, shape.cells.w)] = most;
-}
-
-// src/assets/ProceduralCloud.zig's `far`.
-static const float NO_AIR = 1e20;
-
-// Which of the occupancy's texels, of two voxels an axis, hold cloud: NO_AIR there and
-// zero in air, the squared distances the transform starts from.
-[shader("compute")]
-[numthreads(4, 4, 4)]
-void occupancy_seed(uint3 texel: SV_DispatchThreadID)
-{
-    if (any(texel >= shape.cells.xyz))
-        return;
-    float sum = 0.0;
-    for (uint corner = 0; corner < 8; corner++)
-    {
-        uint3 voxel = 2 * texel + uint3(corner & 1, corner >> 1 & 1, corner >> 2 & 1);
-        if (all(voxel < shape.voxels.xyz))
-            sum += shape_from[voxel];
-    }
-    shape_to[texel] = sum / 8.0 > shape.scale.y ? NO_AIR : 0.0;
-}
-
-// A line of the squared distance transform from inside the cloud to its edge, over the
-// whole line; the last writes the distance.
-[shader("compute")]
-[numthreads(4, 4, 4)]
-void occupancy_line(uint3 texel: SV_DispatchThreadID)
-{
-    if (any(texel >= shape.cells.xyz))
-        return;
-    uint axis = shape.line.y;
-    float least = shape_from[texel];
-    if (least > 0.0)
-    {
-        int at = int(dot(texel, along(axis)));
-        int size = int(dot(shape.cells.xyz, along(axis)));
-        for (int tap = 0; tap < size; tap++)
-            least = min(least, float((tap - at) * (tap - at)) + shape_from[uint3(int3(texel) + (tap - at) * int3(along(axis)))]);
-    }
-    if (shape.line.w != 0)
-        shape_cells[texel + uint3(0, 0, shape.cells.w)] = sqrt(least) * shape.scale.x;
-    else
-        shape_to[texel] = least;
 }

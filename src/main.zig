@@ -19,7 +19,6 @@ const usage =
     \\  render          offline render
     \\  datagen         MLP training data
     \\  bake-textures   decode Earth maps into the raw cache
-    \\  bake-probes     bake the cloud bench's probe field into a file, for validation
     \\  download        fetch the streamed terrain tiles (13 GB) into <data>/tiles/
     \\
     \\options:
@@ -58,16 +57,9 @@ const usage =
     \\                                 what the cloud_bench mode shows (default: the config's)
     \\  --seed <n>                     first frame of the random-number key (default: 0);
     \\                                 renders seeded --spp apart are independent
-    \\  --probes <file.eprb>           the cloud bench's probe field, from bake-probes, instead
-    \\                                 of the probe cache, which is left alone
     \\  --jobs <file.zon>              several images on one renderer: a list of
     \\                                 .{ .config, .out, .out_linear, .bench_view, .spp }, each
     \\                                 field optional, the mode and preset the command's
-    \\
-    \\bake-probes options (the config's walks, without the probe cache; see TESTING.md):
-    \\  --probes <file.eprb>           field to go on from (default: none)
-    \\  --out <file.eprb>              the baked field (required)
-    \\  --half <file.eprb>             also the field at half the walks, for the split-half noise
     \\
     \\datagen options (the symmetric scene's radiance at uvwz points):
     \\  --sampling uniform|grid        point set (default: uniform)
@@ -87,7 +79,7 @@ const usage =
     \\
 ;
 
-const Command = enum { view, render, datagen, @"bake-textures", @"bake-probes", download };
+const Command = enum { view, render, datagen, @"bake-textures", download };
 
 const Arguments = struct {
     command: Command = .view,
@@ -97,10 +89,6 @@ const Arguments = struct {
     config_path: ?[]const u8 = null,
     weights_path: ?[]const u8 = null,
     lut_path: ?[]const u8 = null,
-    /// `--probes`, for both render and bake-probes.
-    probes_path: ?[]const u8 = null,
-    /// `--half`, for bake-probes.
-    half_path: ?[]const u8 = null,
     /// `--jobs`, for render.
     jobs_path: ?[]const u8 = null,
     texture_quality: ?assets.EarthMaps.Quality = null,
@@ -177,10 +165,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             log.err("render failed: {t}", .{err});
             return 1;
         },
-        .@"bake-probes" => bakeProbes(gpa, io, arguments) catch |err| {
-            log.err("bake-probes failed: {t}", .{err});
-            return 1;
-        },
         .@"bake-textures" => bakeTextures(gpa, io, arguments) catch |err| {
             log.err("bake-textures failed: {t}", .{err});
             return 1;
@@ -219,12 +203,8 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.weights_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--lut")) {
             arguments.lut_path = try nextValue(args, &index);
-        } else if (std.mem.eql(u8, arg, "--probes")) {
-            arguments.probes_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--jobs")) {
             arguments.jobs_path = try nextValue(args, &index);
-        } else if (std.mem.eql(u8, arg, "--half")) {
-            arguments.half_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--bench-view")) {
             arguments.render.bench_view = try parseEnum(render.scene.CloudBench.View, arg, try nextValue(args, &index));
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -431,8 +411,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
     defer device.deinit();
     var tile_files = openTileFiles(io, data_root);
     defer if (tile_files) |*files| files.close();
-    const probe_field: render.Renderer.ProbeField = if (arguments.probes_path) |path| .{ .file = .{ .io = io, .dir = .cwd(), .path = path } } else .cache;
-    var renderer = try initOfflineRenderer(gpa, io, arguments, &config, options.size, data_root, device, if (tile_files) |*files| files else null, probe_field);
+    var renderer = try initOfflineRenderer(gpa, io, arguments, &config, options.size, data_root, device, if (tile_files) |*files| files else null);
     defer renderer.deinit();
     const pixels = try gpa.alloc(u8, @as(usize, options.size[0]) * options.size[1] * 4);
     defer gpa.free(pixels);
@@ -519,65 +498,6 @@ fn streamTiles(io: Io, device: gpu.Device, renderer: *render.Renderer, frame_vie
     }
 }
 
-/// Bakes the cloud bench's probes to the config's walks, going on from the field in
-/// `--probes` or from none, into `--out`, without the probe cache, and prints the
-/// bake's time: its frames until the GPU is done, not the setup or the writes. With
-/// `--half`, the field at half the walks is written there on the way (TESTING.md).
-fn bakeProbes(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
-    const out_path = arguments.out_path orelse {
-        log.err("bake-probes needs --out", .{});
-        return error.InvalidArguments;
-    };
-    var config = try initialConfig(gpa, io, arguments);
-    defer config.deinit(gpa);
-    config.mode = .cloud_bench;
-    config.cloud_bench.view = .approximation;
-    // Without a viewer to keep responsive, longer dispatches overlap more photon rounds;
-    // the field does not depend on them.
-    config.cloud_bench.probe_rounds_per_frame = @max(config.cloud_bench.probe_rounds_per_frame, bake_rounds_per_frame);
-    const data_root: assets.DataRoot = try .open(io, arguments.data_path);
-    defer data_root.close(io);
-    const device = try initHeadlessDevice(gpa, io, arguments);
-    defer device.deinit();
-    const start_field: ?render.Renderer.InputFile = if (arguments.probes_path) |path| .{ .io = io, .dir = .cwd(), .path = path } else null;
-    var renderer = try initOfflineRenderer(gpa, io, arguments, &config, bake_size, data_root, device, null, .{ .file = start_field });
-    defer renderer.deinit();
-    const mode = &renderer.mode.cloud_bench;
-    const frame_view = config.camera.view(config.sunDirection());
-    const walks = config.cloud_bench.probe_walks;
-    // A frame that bakes nothing lays the probes out, so that the timings leave the
-    // layout's build out.
-    renderer.cloud_bench.probe_walks = 0;
-    try renderer.render(frame_view, config.tone());
-    try device.waitIdle();
-    var bake_ms: f64 = 0;
-    var half_ms: ?f64 = null;
-    const phases = [_]struct { path: ?[]const u8, walks: u32 }{
-        .{ .path = arguments.half_path, .walks = walks / 2 },
-        .{ .path = out_path, .walks = walks },
-    };
-    for (phases, 0..) |phase, index| {
-        const field_path = phase.path orelse continue;
-        renderer.cloud_bench.probe_walks = phase.walks;
-        const phase_start = Io.Timestamp.now(io, .awake);
-        try renderer.render(frame_view, config.tone());
-        while (mode.bakeProgress() != null) try renderer.render(frame_view, config.tone());
-        try device.waitIdle();
-        bake_ms += milliseconds(phase_start.durationTo(Io.Timestamp.now(io, .awake)));
-        if (index == 0) half_ms = bake_ms;
-        try mode.saveProbes(gpa, io, .cwd(), field_path);
-    }
-    std.debug.print("bake-probes: {d} walks in {d:.1} ms", .{ mode.probeWalks(), bake_ms });
-    if (half_ms) |ms| std.debug.print(", {d} at {d:.1} ms -> {s}", .{ walks / 2, ms, arguments.half_path.? });
-    std.debug.print(" -> {s}\n", .{out_path});
-}
-
-/// The bake renders an image only to drive its frames.
-const bake_size = [2]u32{ 16, 16 };
-
-/// Short enough for a dispatch not to stall a display GPU for long.
-const bake_rounds_per_frame = 32;
-
 /// The renderer of the offline commands, for `config` at `size`.
 fn initOfflineRenderer(
     gpa: std.mem.Allocator,
@@ -588,7 +508,6 @@ fn initOfflineRenderer(
     data_root: assets.DataRoot,
     device: gpu.Device,
     tile_files: ?*const render.TilePool.Files,
-    probe_field: render.Renderer.ProbeField,
 ) !render.Renderer {
     var lut_dir = try data_root.openSubdir(io, .lut, .{});
     defer lut_dir.close(io);
@@ -599,7 +518,7 @@ fn initOfflineRenderer(
     var cache_dir: ?Io.Dir = if (scene_flags.earth_maps) try openCacheDir(io, data_root) else null;
     defer if (cache_dir) |*dir| dir.close(io);
     var cloud_volumes: render.Renderer.CloudVolumes = undefined;
-    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(io, data_root.dir, slot);
+    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(io, slot);
     return render.Renderer.init(gpa, device, &luts, .{
         .size = size,
         .mode = config.mode,
@@ -616,7 +535,6 @@ fn initOfflineRenderer(
         .network = modeInput(io, data_root, arguments.weights_path, assets.Network.default_path),
         .lut4d = modeInput(io, data_root, arguments.lut_path, assets.Lut4d.default_path),
         .cloud_volumes = cloud_volumes,
-        .probe_field = probe_field,
         .tile_files = tile_files,
         .tiles = config.tiles,
     });
@@ -808,14 +726,6 @@ fn bakeTextures(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
 
 fn milliseconds(duration: Io.Duration) f64 {
     return @as(f64, @floatFromInt(duration.toNanoseconds())) / std.time.ns_per_ms;
-}
-
-test "bake-probes takes its fields' paths" {
-    const bake = try parseArguments(&.{ "bake-probes", "--probes", "a.eprb", "--out", "b.eprb", "--half", "c.eprb" });
-    try std.testing.expectEqual(Command.@"bake-probes", bake.command);
-    try std.testing.expectEqualStrings("a.eprb", bake.probes_path.?);
-    try std.testing.expectEqualStrings("b.eprb", bake.out_path.?);
-    try std.testing.expectEqualStrings("c.eprb", bake.half_path.?);
 }
 
 test "command line parsing" {

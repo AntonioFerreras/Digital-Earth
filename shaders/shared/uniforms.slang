@@ -80,67 +80,38 @@ public struct SceneUniforms {
 
 // The cloud bench's sky shines; without it only the sun lights the cloud.
 public static const uint CLOUD_BENCH_SKY = 1u << 0;
-// The probes' walks estimate the sun's transmittance by ratio tracking, not a march
-// (modes/cloud_bench_probes.slang).
-public static const uint CLOUD_BENCH_RATIO_TRACKING = 1u << 1;
-// The approximation follows one scatter of its view at full resolution and reads the
-// probes only past it (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_PROBE_GATHER = 1u << 2;
-// The approximation takes the forward peak of its view's scatter as straight on, its
-// light carried along the view at full resolution (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_FORWARD_PEAK = 1u << 3;
-// The approximation scatters the probes' light by P1 instead of a von Mises-Fisher
-// closure (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_P1_CLOSURE = 1u << 4;
-// The probes lie in src/render/ProbeLayout.zig's adaptive layout, not its dense grid;
-// read by src/render/CloudBench.zig alone.
-public static const uint CLOUD_BENCH_ADAPTIVE_PROBES = 1u << 5;
-// The probes bake from light traced forward into the cloud instead of walks from
-// them, whose sky transfer then holds only the sky's light before it scatters
-// (modes/cloud_bench_probes.slang).
-public static const uint CLOUD_BENCH_PHOTONS = 1u << 6;
-// The photons add exact path lengths per leaf instead of points along the path
-// (modes/cloud_bench_probes.slang).
-public static const uint CLOUD_BENCH_LEAF_LENGTHS = 1u << 7;
-// The probes fit the sun's log fluence through order 3 instead of 5
-// (modes/cloud_bench_probes.slang).
-public static const uint CLOUD_BENCH_SUN_ORDER3 = 1u << 8;
 // The cloud bench's sun shines; without it only the sky lights the cloud.
-public static const uint CLOUD_BENCH_SUN = 1u << 9;
-// The probes take the sky's radiance through order 2 of its harmonics instead of 3
-// (modes/cloud_bench_probes.slang).
-public static const uint CLOUD_BENCH_SKY_ORDER2 = 1u << 10;
-// The approximation reads the probes at a point offset by a tent per axis, which
-// averages to a smoother reconstruction of the lattice (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_PROBE_JITTER = 1u << 11;
-// The approximation's step phase and probe read jitters come from a blue noise tile
-// over the screen instead of the per-pixel hash (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_BLUE_NOISE = 1u << 12;
-// The probes fit the sun's fluence itself instead of its log, clamped at zero where
-// the harmonics ring below it (modes/cloud_bench_probes.slang).
-public static const uint CLOUD_BENCH_SUN_LINEAR = 1u << 13;
+public static const uint CLOUD_BENCH_SUN = 1u << 1;
+// With CLOUD_BENCH_GRAPH_CLOSURE the sphere-graph light's view takes the forward peak
+// of its scatter of the fluence as straight on (modes/cloud_bench.slang).
+public static const uint CLOUD_BENCH_FORWARD_PEAK = 1u << 2;
+// With CLOUD_BENCH_GRAPH_CLOSURE the sphere-graph light's view scatters the fluence by
+// P1 instead of a von Mises-Fisher closure (modes/cloud_bench.slang).
+public static const uint CLOUD_BENCH_P1_CLOSURE = 1u << 3;
+// The approximation's step phase comes from a blue noise tile over the screen instead
+// of the per-pixel hash (modes/cloud_bench.slang).
+public static const uint CLOUD_BENCH_BLUE_NOISE = 1u << 4;
 // The approximation takes all its light from the sphere-graph solve
 // (clouds/sphere_graph.slang); read by src/render/CloudBench.zig alone.
-public static const uint CLOUD_BENCH_SPHERE_GRAPH = 1u << 14;
+public static const uint CLOUD_BENCH_SPHERE_GRAPH = 1u << 5;
 // The sphere-graph light's fluence reaches the view through the cloud's whole
 // extinction, scattered by the droplets' phase with its flux, instead of isotropically
 // through the rescaled medium (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_GRAPH_CLOSURE = 1u << 15;
-// The approximation takes the light past the sun's and the sky's first scatter from
-// Wrenninge, Kulla and Lundqvist 2013's octaves instead of the probes
-// (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_OCTAVES = 1u << 16;
+public static const uint CLOUD_BENCH_GRAPH_CLOSURE = 1u << 6;
+// The approximation takes the light of the sun's and the sky's every scatter from
+// Wrenninge, Kulla and Lundqvist 2013's octaves (modes/cloud_bench.slang).
+public static const uint CLOUD_BENCH_OCTAVES = 1u << 7;
 // The sphere-graph light's rescaled view takes the sky its cloud scatters forward as
 // the droplets' scatters blur it (modes/cloud_bench.slang's `sky_forward`) instead of
 // as the sky's harmonics smooth it.
-public static const uint CLOUD_BENCH_GRAPH_SKY_SCATTERS = 1u << 17;
+public static const uint CLOUD_BENCH_GRAPH_SKY_SCATTERS = 1u << 8;
 // The sphere-graph light's fluence at a point blends the fields of every sphere within
 // a transport mean free path of the deepest there, instead of those that hold it
 // (clouds/sphere_light.slang's `graph_fluence`).
-public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 18;
+public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 9;
 // The sphere-graph light's march reads the sun's optical depths from its map of them
 // instead of marching the density for each (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_GRAPH_SUN_MAP = 1u << 19;
+public static const uint CLOUD_BENCH_GRAPH_SUN_MAP = 1u << 10;
 
 // The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
 // in its own frame, "cloud units", turned about the vertical and shifted into the
@@ -148,7 +119,7 @@ public static const uint CLOUD_BENCH_GRAPH_SUN_MAP = 1u << 19;
 // whose own frame it holds unturned.
 public static const uint CLOUD_BENCH_VOLUMES = 4;
 
-// A volume's grid, where its data starts in the shared textures, and its photons. A
+// A volume's grid and where its data starts in the shared textures. A
 // position q of the volume's frame lies at R (q - p) + p + shift in the bench frame,
 // R turning by `turn` about the vertical through its pivot p.
 public struct CloudBenchVolumeUniforms {
@@ -165,20 +136,16 @@ public struct CloudBenchVolumeUniforms {
     // xyz: its first texel in the density's atlas; w: the density an encoded 1 stands
     // for.
     public float4 density;
-    // xyz: its first slice in the majorants, of walk levels 0, 1 and 2; w: its first
-    // slice in the textures of the bakes' cells (clouds/bench_volume.slang).
+    // xyz: its first slice in the majorants, of walk levels 0, 1 and 2; w: unused.
     public uint4 firsts;
-    // x: the first of a round's photons that enter its box, y: their count; zw:
-    // unused.
-    public uint4 photons;
 };
 
 // The cloud bench (modes/cloud_bench.slang).
 public struct CloudBenchUniforms {
-    // x: extinction per metre at unit density; y: the adaptive layout's ratio of
-    // spacing to depth inside the cloud; z: the transmittance along the view below
-    // which the approximation's march stops; w: the optical depth towards the sun past
-    // which it takes the sun's beam as spent where the phase is isotropic's.
+    // x: extinction per metre at unit density; y: unused; z: the transmittance along
+    // the view below which the approximation's march stops; w: the optical depth
+    // towards the sun past which it takes the sun's beam as spent where the phase is
+    // isotropic's.
     public float4 medium;
     // xyz: where the bench frame's origin lies, planet-centred metres; w: metres per
     // bench unit.
@@ -195,15 +162,11 @@ public struct CloudBenchUniforms {
     // y, z: the walk levels of its march along the view and towards the sun; w: the
     // longest step along the view, in voxels.
     public float4 march;
-    // x: the view (CLOUD_BENCH_VIEW_*), y: bounces per path, z: CLOUD_BENCH_* flags,
-    // w: the probes' walks at which their bake stops.
+    // x: the view (CLOUD_BENCH_VIEW_*), y: bounces per path, z: CLOUD_BENCH_* flags;
+    // w: unused.
     public uint4 options;
-    // x: the reference's samples before this frame, y: the approximation's, z: the
-    // probes' walks; w: the photons' rounds in a dispatch of their trace.
+    // x: the reference's samples before this frame, y: the approximation's; zw: unused.
     public uint4 samples;
-    // x: the adaptive layout's probe budget; y: the bake's rounds per frame; z: the
-    // volume a dispatch of a bake over its cells works on; w: unused.
-    public uint4 probes;
     // x: the volumes, the first of `volumes`; y: the scatter a dispatch of the sky's
     // scatters' bake works on; zw: unused.
     public uint4 volume_count;
@@ -218,16 +181,6 @@ public struct CloudBenchUniforms {
     public float4 octaves;
     // xyz: one over the density's atlas's texels per axis; w: unused.
     public float4 atlas_texel;
-    // The probes' layout over every volume (src/render/ProbeLayout.zig), whose
-    // positions lie in the first volume's frame. xyz: lattice point zero, bench frame;
-    // w: unused.
-    public float4 probe_origin;
-    // xyz: the finest cells' edges; w: unused.
-    public float4 probe_spacing;
-    // xyz: the finest cells per axis; w: unused.
-    public uint4 probe_cells;
-    // x: probes, y: leaves; zw: unused.
-    public uint4 probe_counts;
     public CloudBenchVolumeUniforms volumes[CLOUD_BENCH_VOLUMES];
 };
 

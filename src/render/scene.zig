@@ -114,9 +114,9 @@ pub const CloudScattering = struct {
     profile_depth: f64 = 1.0,
 };
 
-/// The cloud bench (src/render/CloudBench.zig): one cloud volume in the atmosphere,
-/// lit by the sun and the sky above a black planet, path traced next to the ray
-/// marcher's model of it.
+/// The cloud bench (src/render/CloudBench.zig): cloud volumes in the atmosphere, lit by
+/// the sun and the sky above a black planet, path traced next to an approximation of
+/// them.
 pub const CloudBench = struct {
     view: View = .split,
     /// Per metre at unit density; the default is a real cumulus's, whose droplets
@@ -127,13 +127,13 @@ pub const CloudBench = struct {
     sky: bool = true,
     /// Scattering in the dense core goes on for thousands of bounces.
     bounce_limit: u32 = 4096,
-    /// Where the approximation takes the diffuse light, all but the sun's beam, that its
-    /// view scatters: the transfer probes, baked for the cloud. `sphere_graph`
-    /// takes all its light, the sun's beam too, from a diffusion solve over the spheres
-    /// of the clouds, swept on each frame (shaders/clouds/sphere_graph.slang).
-    /// `octaves` takes it from Wrenninge, Kulla and Lundqvist 2013's octaves ("Oz: The
-    /// Great and Volumetric"), which bake and solve nothing.
-    diffuse_light: DiffuseLight = .probes,
+    /// Where the approximation takes its light past the sun's single scattering.
+    /// `sphere_graph` takes all its light, the sun's beam too, from a diffusion solve
+    /// over the spheres of the clouds, swept on each frame
+    /// (shaders/clouds/sphere_graph.slang). `octaves` takes it from Wrenninge, Kulla
+    /// and Lundqvist 2013's octaves ("Oz: The Great and Volumetric"), which bake and
+    /// solve nothing.
+    diffuse_light: DiffuseLight = .sphere_graph,
     /// With `diffuse_light = .octaves`: at each step of the view each light is
     /// scattered `octaves` times over, the i-th with its optical depth times the
     /// attenuation to the i, its share the contribution to the i, and a
@@ -173,10 +173,15 @@ pub const CloudBench = struct {
     /// authors' way: scattered isotropically in the medium rescaled to the transport
     /// extinction, through which the view then sees a transport mean free path deep.
     /// `closure`: scattered by the droplets' phase through the cloud's whole extinction,
-    /// as the probes' light is, the solve's flux giving the light its direction by
-    /// `probe_closure`, and `first_scatter` saying whether the phase's forward peak
-    /// counts as straight on.
+    /// the solve's flux giving the light its direction by `graph_closure`, and
+    /// `graph_forward_peak` saying whether the phase's forward peak counts as straight
+    /// on.
     graph_view: GraphView = .rescaled,
+    /// How the `closure` view turns the solve's fluence and flux into the radiance it
+    /// scatters: P1, which goes negative where the light is strongly directional, or a
+    /// von Mises-Fisher lobe with the same moments.
+    graph_closure: Closure = .von_mises_fisher,
+    graph_forward_peak: bool = true,
     /// The sky the cloud scatters forward, which the `rescaled` view takes to pass
     /// straight through its medium. `scattered`: the sky about the view as the
     /// droplets' scatters blur it, as many as the cloud's depth along the view gives,
@@ -198,43 +203,9 @@ pub const CloudBench = struct {
     /// a sphere thinner than a transport mean free path hides little. `walls`, the
     /// method's authors' way: the light leaving the first sphere a ray meets.
     graph_exchange: GraphExchange = .through,
-    /// How the approximation takes the light its view's scatter receives from the
-    /// probes.
-    first_scatter: FirstScatter = .forward_peak,
-    /// How the approximation turns the probes' fluence and flux into the radiance it
-    /// scatters: P1, which goes negative where the light is strongly directional, or a
-    /// von Mises-Fisher lobe with the same moments.
-    probe_closure: Closure = .von_mises_fisher,
-    /// Reads the probes at a point jittered by a tent of half a finest spacing per
-    /// axis: a trilinear read whose mean is a smoother reconstruction, at some noise.
-    probe_jitter: bool = true,
-    /// Draws the step phase and the probe read jitters from a blue noise tile over the
-    /// screen, so that a frame's noise carries no low frequencies, instead of the hash.
+    /// Draws the step phase from a blue noise tile over the screen, so that a frame's
+    /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
-    /// How the probes' walks estimate the sun's transmittance at each collision.
-    probe_sun_estimate: SunEstimate = .march,
-    probe_bake: ProbeBake = .photons,
-    /// How the photons add their paths to the probes.
-    photon_deposit: PhotonDeposit = .points,
-    /// The spherical harmonic order of the probes' fit of the sun's log fluence, which
-    /// the baked bins carry whichever is chosen.
-    probe_sun_order: SunOrder = .@"5",
-    /// Whether the fit is of the fluence's log, which spans the shadow's orders of
-    /// magnitude, or of the fluence itself, which rings below zero there.
-    probe_sun_fit: SunFit = .log,
-    /// The spherical harmonic order of the sky's radiance the probes are lit by, of the
-    /// 3 their transfer holds.
-    probe_sky_order: SkyOrder = .@"3",
-    /// The probes' bake stops after this many walks per probe.
-    probe_walks: u32 = 2048,
-    /// Walks per probe, or rounds of photons, each frame while the probes bake.
-    probe_rounds_per_frame: u32 = 8,
-    /// Where the probes lie (src/render/ProbeLayout.zig).
-    probe_layout: ProbeLayout = .adaptive,
-    /// The adaptive layout's most probes, and the most its spacing may reach as a
-    /// multiple of the depth inside the cloud.
-    probe_budget: u32 = 1 << 18,
-    probe_depth_ratio: f64 = 2.5,
     /// The approximation's steps along the view, as a multiple of those its march would
     /// take at MARCH_STEP_VOXELS (modes/cloud_bench.slang): fewer leave the converged
     /// image as it is, the march being jittered, and add a little noise.
@@ -257,23 +228,8 @@ pub const CloudBench = struct {
     volumes: [volume_count]Placement = @splat(.{}),
 
     /// `preview` draws the volumes' density alone, white over the sky, for placing
-    /// them: neither accumulation runs and the probes do not bake.
+    /// them: neither accumulation runs.
     pub const View = enum { reference, approximation, split, @"error", coverage, preview };
-    pub const SunEstimate = enum { march, ratio_tracking };
-    /// `walks` follows the light backwards from each probe; `photons` traces it forward
-    /// from outside, each path feeding every probe it passes.
-    pub const ProbeBake = enum { walks, photons };
-    /// `points` adds a point every finest cell along the path, `leaf_lengths` the exact
-    /// length of the path in each leaf.
-    pub const PhotonDeposit = enum { points, leaf_lengths };
-    pub const SunOrder = enum { @"3", @"5" };
-    pub const SkyOrder = enum { @"2", @"3" };
-    pub const SunFit = enum { log, linear };
-    /// `probes` reads them where the view scatters; `gather` follows one scatter there
-    /// at full resolution and reads them only past it; `forward_peak` carries the
-    /// phase's forward peak along the view at full resolution and reads the probes for
-    /// the rest; `forward_peak_gather` gathers that rest.
-    pub const FirstScatter = enum { probes, gather, forward_peak, forward_peak_gather };
     pub const Closure = enum { p1, von_mises_fisher };
     pub const GraphView = enum { rescaled, closure };
     pub const GraphForwardSky = enum { scattered, smoothed };
@@ -281,7 +237,7 @@ pub const CloudBench = struct {
     pub const GraphExchange = enum { through, walls };
     pub const GraphSunDepths = enum { march, map };
     pub const GraphDensity = enum(u32) { voxels, spheres };
-    pub const DiffuseLight = enum { probes, sphere_graph, octaves };
+    pub const DiffuseLight = enum { sphere_graph, octaves };
     /// Tagged by its multiple of 128 less one.
     pub const SunTexels = enum(u32) {
         @"128",
@@ -293,7 +249,6 @@ pub const CloudBench = struct {
             return 128 * (@backingInt(tag) + 1);
         }
     };
-    pub const ProbeLayout = enum { dense, adaptive };
     /// Tagged by its walk level.
     pub const MarchCells = enum(u32) { @"1", @"2", @"4" };
 
@@ -380,17 +335,8 @@ pub const CloudBench = struct {
         const flags: uniforms.CloudBenchFlags = .{
             .sun = bench.sun,
             .sky = bench.sky,
-            .probe_gather = bench.first_scatter == .gather or bench.first_scatter == .forward_peak_gather,
-            .forward_peak = bench.first_scatter == .forward_peak or bench.first_scatter == .forward_peak_gather,
-            .p1_closure = bench.probe_closure == .p1,
-            .ratio_tracking = bench.probe_sun_estimate == .ratio_tracking,
-            .adaptive_probes = bench.probe_layout == .adaptive,
-            .photons = bench.probe_bake == .photons,
-            .leaf_lengths = bench.photon_deposit == .leaf_lengths,
-            .sun_order3 = bench.probe_sun_order == .@"3",
-            .sky_order2 = bench.probe_sky_order == .@"2",
-            .sun_linear = bench.probe_sun_fit == .linear,
-            .probe_jitter = bench.probe_jitter,
+            .forward_peak = bench.graph_forward_peak,
+            .p1_closure = bench.graph_closure == .p1,
             .blue_noise = bench.blue_noise,
             .sphere_graph = bench.diffuse_light == .sphere_graph,
             .graph_closure = bench.graph_view == .closure,
@@ -401,22 +347,17 @@ pub const CloudBench = struct {
             .graph_exchange_through = bench.graph_exchange == .through,
         };
         return .{
-            .medium = .{ @floatCast(bench.extinction), @floatCast(bench.probe_depth_ratio), @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
+            .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
             .turn = .{ 1, 0, 0, 0 },
             .centre = @splat(0),
             .march = .{ @floatCast(bench.view_steps), @floatFromInt(@backingInt(bench.view_march_cells)), @floatFromInt(@backingInt(bench.sun_march_cells)), @floatCast(bench.view_step_max_voxels) },
-            .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), bench.probe_walks },
+            .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
             .samples = @splat(0),
-            .probes = .{ bench.probe_budget, bench.probe_rounds_per_frame, 0, 0 },
             .volume_count = @splat(0),
             .graph = .{ bench.graph_sweeps, bench.graph_sun_texels.texels(), @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), @backingInt(bench.graph_density) },
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
             .atlas_texel = @splat(0),
-            .probe_origin = @splat(0),
-            .probe_spacing = @splat(0),
-            .probe_cells = @splat(0),
-            .probe_counts = @splat(0),
             .volumes = @splat(std.mem.zeroes(uniforms.CloudBenchVolumeUniforms)),
         };
     }

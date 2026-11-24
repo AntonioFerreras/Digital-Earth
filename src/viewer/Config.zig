@@ -126,10 +126,10 @@ pub fn setCloudVolume(config: *Config, gpa: std.mem.Allocator, slot: u32, stem: 
     config.cloud_volumes[slot] = copy;
 }
 
-/// The cloud `cloud_volumes` names for `slot`, or none; `dir` is the data root.
-pub fn cloudSource(config: Config, io: Io, dir: Io.Dir, slot: usize) ?Renderer.CloudSource {
+/// The cloud `cloud_volumes` names for `slot`, or none.
+pub fn cloudSource(config: Config, io: Io, slot: usize) ?Renderer.CloudSource {
     if (config.cloud_volumes[slot].len == 0) return null;
-    return .{ .io = io, .dir = dir, .seed = config.cloud_seeds[slot], .billowy = config.cloud_billows[slot], .noise = config.cloud_noise, .gap = config.cloud_gap };
+    return .{ .io = io, .seed = config.cloud_seeds[slot], .billowy = config.cloud_billows[slot], .noise = config.cloud_noise, .gap = config.cloud_gap };
 }
 
 /// Far above any real config; guards against loading an unrelated file.

@@ -141,20 +141,19 @@ A quick ray-marched preview:
 The cloud editor outlines each cloud's box over the image; Blender's keys and handles
 place them, writing the config's `cloud_bench.volumes`, which a saved preset keeps.
 While it is open the bench shows the `preview` view, the clouds' density alone in
-flat white over the sky, and neither accumulates nor bakes its probes; leaving it
-lays the probes out for where the clouds then lie.
+flat white over the sky, and accumulates nothing.
 
-Each volume picker also lists `procedural`: a cumulus of overlapping spheres under a
+Each volume picker lists `procedural`: a cumulus of overlapping spheres under a
 billowy noise, made from the seed in the field below the picker, with or without the
-noise by the checkbox under it (`src/assets/ProceduralCloud.zig`). Where every volume is one, the bench's
-`sphere_graph` diffuse light can take the approximation's place: a diffusion solve
-over the spheres' cells, measured as the clouds move and swept on each frame
+noise by the checkbox under it (`src/assets/ProceduralCloud.zig`). The bench's
+`sphere_graph` diffuse light is a diffusion solve over the spheres' cells, measured as
+the clouds move and swept on each frame
 ([docs/research/20261121-sphere-graph-light.md](docs/research/20261121-sphere-graph-light.md)).
 
-The `octaves` diffuse light is Wrenninge, Kulla and Lundqvist 2013's, for any volume:
-each light scattered 8 times over at halving attenuation, contribution and
-eccentricity, the sky's taken to arrive along one ray out from its cloud's centre.
-It bakes and solves nothing, and stands as the baseline the others are judged against.
+The `octaves` diffuse light is Wrenninge, Kulla and Lundqvist 2013's: each light
+scattered 8 times over at halving attenuation, contribution and eccentricity, the
+sky's taken to arrive along one ray out from its cloud's centre. It bakes and solves
+nothing, and stands as the baseline the sphere graph is judged against.
 
 | Input | Action |
 | --- | --- |
