@@ -1,7 +1,7 @@
 """Checks the cloud bench's sphere-graph solve against the same solve in NumPy.
 
 `earth render --out-graph` dumps what the last frame left: the spheres, their
-cells as the host measured them (src/render/SphereCells.zig), and per cell what the
+cells as measured (shaders/modes/cloud_cells.slang), and per cell what the
 frame gave its equations and its unknowns (src/render/SphereGraph.zig's `save`). This
 rebuilds the cells, their faces and their fans from the spheres alone, in float64 and
 with the host's point sets, sweeps the sun's right-hand side to convergence, and prints
@@ -27,7 +27,7 @@ import numpy as np
 
 import common
 
-# src/render/SphereCells.zig's.
+# shaders/modes/cloud_cells.slang's.
 CELL_COUNTS = (1, 7, 15, 27)
 MEASURE_POINTS = 512
 DEPOSIT_POINTS = (512, 1024, 2048, 3072)
@@ -45,7 +45,7 @@ GOLDEN_ANGLE = np.pi * (3.0 - np.sqrt(5.0))
 CELL_DEPTH = np.inf
 # clouds/sphere_light.slang's.
 SNAP_RADIUS = 0.995
-# The dump's floats per cell, each times four: SphereCells' `cell_values`, and its
+# The dump's floats per cell, each times four: SphereGraph.zig's `cell_values`, and its
 # `unknown_rows` twice, of what the frame gave the unknowns and of the unknowns.
 CELL_VALUES, UNKNOWNS = 46, 7
 
@@ -114,7 +114,7 @@ def basis(d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def walk(entry: np.ndarray, leave: np.ndarray, slope: np.ndarray, offset: np.ndarray, transport: float, through: bool) -> list[tuple[int, float, float]]:
-    """src/render/SphereCells.zig's `walk`: the stretches of a ray through the spheres it crosses, between `entry` and
+    """shaders/modes/cloud_cells.slang's walk of a fan's ray: the stretches of a ray through the spheres it crosses, between `entry` and
     `leave` along it, whose power distance at t is t * t + slope * t + offset. Per stretch, the sphere's index among
     them, where along the ray its cell is taken, and its share of the ray's light."""
     stretches = []
@@ -147,7 +147,7 @@ def walk(entry: np.ndarray, leave: np.ndarray, slope: np.ndarray, offset: np.nda
 
 
 def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool, cell_depth: float = CELL_DEPTH) -> dict:
-    """The cells of `spheres` as src/render/SphereCells.zig measures them, and the sun's deposit in each: cell
+    """The cells of `spheres` as shaders/modes/cloud_cells.slang measures them, and the sun's deposit in each: cell
     `first[i] + a` is sphere i's a-th. `through` is its `through`, the config's `graph_exchange`."""
     n = len(spheres)
     c, r = spheres[:, :3], spheres[:, 3]

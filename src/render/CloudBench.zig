@@ -11,8 +11,8 @@
 //! whenever the reference restarts. The volumes' density and majorants lie in 3D
 //! textures they share. The approximation takes its light from the sphere-graph light
 //! (shaders/clouds/sphere_graph.slang, SphereGraph.zig), a solve over the cells of the
-//! clouds' spheres, which the host measures as they move (SphereCells.zig) and each
-//! frame sweeps on from where the last left its unknowns
+//! clouds' spheres, measured as they move (shaders/modes/cloud_cells.slang) and swept
+//! each frame on from where the last left its unknowns
 //! (shaders/modes/cloud_bench_spheres.slang), read by the spheres that the cascades
 //! about the camera list per brick (clouds/Cascades.zig); or from the octaves, which
 //! bake and solve nothing.
@@ -47,8 +47,10 @@ sky_bake: BenchKernel,
 sky_view_bake: BenchKernel,
 sky_scatters_bake: BenchKernel,
 sun_bake: BenchKernel,
-/// The sphere-graph light's kernels, in the order a frame runs them, and the march
-/// that reads their solve.
+/// The sphere-graph light's kernels: those that measure its cells, in `cell_steps`'
+/// order, those of a frame's solve in the order it runs them, and the march that reads
+/// it.
+cell_kernels: [cell_steps.len]BenchKernel,
 graph_chords: BenchKernel,
 graph_deposits: BenchKernel,
 graph_sweep: BenchKernel,
@@ -120,11 +122,25 @@ const Global = enum {
     graph,
     graph_spheres,
     graph_sphere_cells,
+    graph_sphere_cells_target,
     graph_cells,
+    graph_cells_target,
     graph_ranges,
+    graph_ranges_target,
     graph_faces,
+    graph_faces_target,
     graph_exchange,
+    graph_exchange_target,
     graph_neighbours,
+    graph_neighbours_target,
+    graph_counters,
+    graph_counters_target,
+    graph_arguments,
+    graph_blocks,
+    graph_sums,
+    graph_solves,
+    graph_couplings,
+    graph_exchanged,
     graph_chords,
     graph_chords_target,
     graph_deposits,
@@ -138,6 +154,19 @@ const Global = enum {
 const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 const CascadeParams = std.EnumArray(Cascades.Global, ?gpu.Kernel.Param);
 const binding_count_max = std.enums.values(Global).len + std.enums.values(Cascades.Global).len;
+
+/// A build of the sphere-graph light's cells: shaders/modes/cloud_cells.slang's entries
+/// in the order they run, each one thread or a thread to a sphere or to a cell.
+const cell_steps = [_]struct { entry: [*:0]const u8, over: enum { once, spheres, cells }, lap: []const u8 }{
+    .{ .entry = "place_cells", .over = .once, .lap = "cells: sites" },
+    .{ .entry = "list_neighbours", .over = .spheres, .lap = "cells: neighbours" },
+    .{ .entry = "measure_volumes", .over = .cells, .lap = "cells: volumes" },
+    .{ .entry = "measure_faces", .over = .cells, .lap = "cells: faces" },
+    .{ .entry = "measure_fans", .over = .cells, .lap = "cells: fans" },
+    .{ .entry = "solve_cells", .over = .cells, .lap = "cells: inverses" },
+    .{ .entry = "fold_faces", .over = .cells, .lap = "cells: fold faces" },
+    .{ .entry = "fold_exchanges", .over = .cells, .lap = "cells: fold exchanges" },
+};
 
 /// A build of a cascade's sphere lists: shaders/modes/cloud_cascades.slang's entries in
 /// the order they run, each a thread to a brick of the cascade or to a sphere.
@@ -360,6 +389,13 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer graph_series.mode_kernel.deinit();
     const graph_march: BenchKernel = try .init(device, "modes/cloud_bench", "sphere_graph_main", &.{});
     errdefer graph_march.mode_kernel.deinit();
+    var cell_kernels: [cell_steps.len]BenchKernel = undefined;
+    var measured: usize = 0;
+    errdefer for (cell_kernels[0..measured]) |cell_kernel| cell_kernel.mode_kernel.deinit();
+    for (&cell_kernels, cell_steps) |*cell_kernel, step| {
+        cell_kernel.* = try .init(device, "modes/cloud_cells", step.entry, &.{});
+        measured += 1;
+    }
     var graph: SphereGraph = try .init(device);
     errdefer graph.deinit();
     const cascades: Cascades = try .init(device, cascade_settings);
@@ -484,6 +520,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .sky_view_bake = sky_view_bake,
         .sky_scatters_bake = sky_scatters_bake,
         .sun_bake = sun_bake,
+        .cell_kernels = cell_kernels,
         .graph_chords = graph_chords,
         .graph_deposits = graph_deposits,
         .graph_sweep = graph_sweep,
@@ -526,6 +563,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky_scatters.deinit();
     mode.sky.deinit();
     for (mode.list_kernels) |list_kernel| list_kernel.mode_kernel.deinit();
+    for (mode.cell_kernels) |cell_kernel| cell_kernel.mode_kernel.deinit();
     mode.cascades.deinit();
     mode.graph.deinit();
     inline for (.{ "graph_march", "graph_series", "graph_sweep", "graph_deposits", "graph_chords" }) |name| @field(mode, name).mode_kernel.deinit();
@@ -670,23 +708,32 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
         cluster.* = .{ .spheres = volume.spheres, .volume = volume.uniforms, .scale = volume.scale };
     }
     const bench = &frame.cloud_bench;
-    const transport = transportShare() * bench.medium[0] * bench.origin[3];
+    const transport: f32 = @floatCast(transportShare() * bench.medium[0] * bench.origin[3]);
     const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
-    try graph.place(std.heap.page_allocator, shared.cloud_volumes[mode.volumes[0].slot].?.io, mode.device, clusters[0..mode.volumes.len], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through);
+    const laps = &mode.laps;
+    if (try graph.place(mode.device, clusters[0..mode.volumes.len], transport, @bitCast(bench.graph[2]), flags.graph_exchange_through)) {
+        for (mode.cell_kernels, cell_steps) |cell_kernel, step| {
+            switch (step.over) {
+                .once => try mode.dispatch(cell_kernel, command_list, shared, frame, .{ 1, 1, 1 }),
+                .spheres => try mode.dispatch(cell_kernel, command_list, shared, frame, cell_kernel.mode_kernel.kernel.groupCount(.{ graph.shared.counts[0], 1, 1 })),
+                .cells => try mode.dispatchIndirect(cell_kernel, command_list, shared, frame, SphereGraph.cell_arguments),
+            }
+            try laps.end(command_list, step.lap);
+        }
+        graph.cellsBuilt();
+    }
     if (!graph.series_baked) {
         try mode.dispatch(mode.graph_series, command_list, shared, frame, mode.graph_series.mode_kernel.kernel.groupCount(.{ SphereGraph.series_size[0], SphereGraph.series_size[1], 1 }));
         graph.series_baked = true;
-        try mode.laps.end(command_list, "light: series");
+        try laps.end(command_list, "light: series");
     }
-    const laps = &mode.laps;
     const counts = graph.shared.counts;
     try mode.dispatch(mode.graph_chords, command_list, shared, frame, mode.graph_chords.mode_kernel.kernel.groupCount(.{ counts[0] * bench.graph[1], 1, 1 }));
     try laps.end(command_list, "light: sun chords");
-    try mode.dispatch(mode.graph_deposits, command_list, shared, frame, mode.graph_deposits.mode_kernel.kernel.groupCount(.{ counts[1], 1, 1 }));
+    try mode.dispatchIndirect(mode.graph_deposits, command_list, shared, frame, SphereGraph.cell_arguments);
     try laps.end(command_list, "light: deposits");
-    const per_unknown = mode.graph_sweep.mode_kernel.kernel.groupCount(.{ counts[1] * SphereGraph.unknowns, 1, 1 });
     for (0..if (graph.cold) @max(bench.graph[0], graph_cold_sweeps) else bench.graph[0]) |_| {
-        try mode.dispatch(mode.graph_sweep, command_list, shared, frame, per_unknown);
+        try mode.dispatchIndirect(mode.graph_sweep, command_list, shared, frame, SphereGraph.row_arguments);
         graph.latest ^= 1;
     }
     graph.cold = false;
@@ -763,9 +810,28 @@ fn dispatch(
     frame: *const Renderer.Frame,
     groups: [3]u32,
 ) gpu.Error!void {
-    const accumulations = &mode.accumulations.?;
     var buffer: [binding_count_max]gpu.CommandList.Binding = undefined;
-    var bindings: std.ArrayList(gpu.CommandList.Binding) = .initBuffer(&buffer);
+    try kernel.mode_kernel.dispatchGroups(command_list, shared, frame, mode.bind(kernel, frame, &buffer), groups);
+}
+
+/// `dispatch` over the group counts the sphere-graph light's `arguments` hold at
+/// `offset` once the list's work so far has run.
+fn dispatchIndirect(
+    mode: *const CloudBench,
+    kernel: BenchKernel,
+    command_list: gpu.CommandList,
+    shared: *const Renderer.Shared,
+    frame: *const Renderer.Frame,
+    offset: u64,
+) gpu.Error!void {
+    var buffer: [binding_count_max]gpu.CommandList.Binding = undefined;
+    try kernel.mode_kernel.dispatchIndirect(command_list, shared, frame, mode.bind(kernel, frame, &buffer), mode.graph.arguments, offset);
+}
+
+/// The bench's globals that `kernel` declares, bound, in `buffer`.
+fn bind(mode: *const CloudBench, kernel: BenchKernel, frame: *const Renderer.Frame, buffer: *[binding_count_max]gpu.CommandList.Binding) []const gpu.CommandList.Binding {
+    const accumulations = &mode.accumulations.?;
+    var bindings: std.ArrayList(gpu.CommandList.Binding) = .initBuffer(buffer);
     inline for (comptime std.enums.values(Global)) |global| {
         if (kernel.params.get(global)) |param| {
             const resource: gpu.CommandList.Binding.Resource = switch (global) {
@@ -783,17 +849,24 @@ fn dispatch(
                 .cloud_shadow_map => .{ .texture = mode.cloud_shadow_placeholder },
                 .graph => .{ .data = std.mem.asBytes(&mode.graph.shared) },
                 .graph_spheres => .{ .buffer = mode.graph.spheres },
-                .graph_sphere_cells => .{ .buffer = mode.graph.sphere_cells },
-                .graph_cells => .{ .buffer = mode.graph.cells },
-                .graph_ranges => .{ .buffer = mode.graph.ranges },
-                .graph_faces => .{ .buffer = mode.graph.faces },
-                .graph_exchange => .{ .buffer = mode.graph.exchange },
-                .graph_neighbours => .{ .buffer = mode.graph.neighbours },
+                .graph_sphere_cells, .graph_sphere_cells_target => .{ .buffer = mode.graph.sphere_cells },
+                .graph_cells, .graph_cells_target => .{ .buffer = mode.graph.cells },
+                .graph_ranges, .graph_ranges_target => .{ .buffer = mode.graph.ranges },
+                .graph_faces, .graph_faces_target => .{ .buffer = mode.graph.faces },
+                .graph_exchange, .graph_exchange_target => .{ .buffer = mode.graph.exchange },
+                .graph_neighbours, .graph_neighbours_target => .{ .buffer = mode.graph.neighbours },
+                .graph_counters, .graph_counters_target => .{ .buffer = mode.graph.counters },
+                .graph_arguments => .{ .buffer = mode.graph.arguments },
+                .graph_blocks => .{ .buffer = mode.graph.blocks },
+                .graph_sums => .{ .buffer = mode.graph.sums },
+                .graph_solves => .{ .buffer = mode.graph.solves },
+                .graph_couplings => .{ .buffer = mode.graph.couplings },
+                .graph_exchanged => .{ .buffer = mode.graph.exchanged },
                 .graph_chords, .graph_chords_target => .{ .buffer = mode.graph.chords },
                 .graph_deposits, .graph_deposits_target => .{ .buffer = mode.graph.deposits },
                 .graph_solution => .{ .buffer = mode.graph.solution[mode.graph.latest] },
                 .graph_solution_target => .{ .buffer = mode.graph.solution[mode.graph.latest ^ 1] },
-                .graph_sun_table => .{ .texture = mode.graph.sun_tables[@intFromBool(mode.graph.exchange_through)] },
+                .graph_sun_table => .{ .texture = mode.graph.sun_tables[@intFromBool(mode.graph.built.?.exchange_through)] },
                 .graph_series, .graph_series_target => .{ .texture = mode.graph.series },
             };
             bindings.appendAssumeCapacity(.{ .param = param, .resource = resource });
@@ -802,7 +875,7 @@ fn dispatch(
     inline for (comptime std.enums.values(Cascades.Global)) |global| {
         if (kernel.cascade_params.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.cascades.resource(global) });
     }
-    try kernel.mode_kernel.dispatchGroups(command_list, shared, frame, bindings.items, groups);
+    return bindings.items;
 }
 
 fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {

@@ -109,6 +109,10 @@ public static const uint CLOUD_BENCH_GRAPH_SKY_SCATTERS = 1u << 8;
 // a transport mean free path of the deepest there, instead of those that hold it
 // (clouds/sphere_light.slang's `graph_fluence`).
 public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 9;
+// Set where a ray of a cell's fan goes on through the spheres it meets, each giving
+// what the medium along the ray inside it emits; clear where it ends on the first, as
+// on a wall (modes/cloud_cells.slang).
+public static const uint CLOUD_BENCH_GRAPH_EXCHANGE_THROUGH = 1u << 10;
 
 // The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
 // in its own frame, "cloud units", turned about the vertical and shifted into the
@@ -169,8 +173,7 @@ public struct CloudBenchUniforms {
     // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; y: the
     // lines over a sphere's disc that the sun's deposit is summed along; z: the bits of
     // the float its cells are at most across, in transport mean free paths, infinity
-    // where no sphere is cut, which the host alone reads (src/render/SphereCells.zig);
-    // w: unused.
+    // where no sphere is cut (modes/cloud_cells.slang); w: unused.
     public uint4 graph;
     // The octaves (modes/cloud_bench.slang's `Octaves`). x: their count; y, z, w: the
     // attenuation, contribution and eccentricity attenuation each octave multiplies in.
@@ -182,8 +185,11 @@ public struct CloudBenchUniforms {
 
 // What the sphere-graph light's kernels share (clouds/sphere_graph.slang), each frame.
 public struct SphereGraphUniforms {
-    // x: the spheres; y: their cells.
+    // x: the spheres; y: the cells their buffers have room for.
     public uint4 counts;
+    // The room of the lists the cells' kernels fill: x the neighbours', y the faces', z
+    // the exchanges'.
+    public uint4 capacities;
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;

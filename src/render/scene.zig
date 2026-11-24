@@ -158,7 +158,7 @@ pub const CloudBench = struct {
     graph_cells_cut: bool = false,
     /// With `graph_cells_cut`, the transport mean free paths a cell is across at most:
     /// a sphere deeper than that is cut into 7, 15 or 27 cells
-    /// (src/render/SphereCells.zig).
+    /// (shaders/modes/cloud_cells.slang).
     graph_cell_depth: f64 = 4,
     /// How the sphere-graph light's fluence reaches the view. `rescaled`, the method's
     /// authors' way: scattered isotropically in the medium rescaled to the transport

@@ -1,6 +1,5 @@
 // The sphere-graph light's solve (clouds/sphere_graph.slang), the part of it that runs
-// each frame over the cells the host has measured (src/render/SphereCells.zig), in
-// this order:
+// each frame over the cells (modes/cloud_cells.slang), in this order:
 //
 //     measure_chords  per line towards the sun through a sphere, the clouds' chord past it
 //     gather_deposits each cell's deposit, summed along its sphere's lines, and the sky's light on it
@@ -10,7 +9,7 @@
 // against what diffuses through its volume, what passes the faces it shares with the
 // cells next to it, and what its exposed surface points leak, half the fluence there,
 // less twice the light arriving at them from the sky and from the cells they see. The
-// host has solved them for the cell's own unknowns, so a sweep adds up what the frame
+// cells' kernels have solved them for the cell's own unknowns, so a sweep adds up what the frame
 // and the other cells' unknowns give each of them, a thread a row: its time is the
 // longest thread's, which reads buffers one after another. The unknowns stay from
 // frame to frame, so that a frame's sweeps start where the last frame's ended.
@@ -51,12 +50,6 @@ RWStructuredBuffer<float4> graph_solution_target;
 [format("r32f")]
 RWTexture2D<float> graph_series_target;
 
-static const uint RANGE_VALUES = 5;
-static const uint RANGE_FACES = 0;
-static const uint RANGE_EXCHANGES = 2;
-static const uint RANGE_SPHERE = 4;
-static const uint FACE_SKY = 1 + GRAPH_SUN_NUMBERS * GRAPH_ROW_VALUES;
-static const uint GRAPH_FACE_VALUES = FACE_SKY + UNKNOWN_LEAVING + 1;
 static const uint SERIES_MOMENTS = 256;
 static const uint SERIES_TERMS = 80;
 
@@ -164,7 +157,7 @@ float4 sun_part(StructuredBuffer<float4> matrix, uint first, uint row, SunNumber
 void gather_deposits(uint3 thread: SV_DispatchThreadID)
 {
     uint cell = thread.x;
-    if (cell >= graph.counts.y)
+    if (cell >= graph_counters[COUNTER_CELLS])
         return;
     uint statics = GRAPH_CELL_STATICS * cell;
     float4 placed = graph_cells[statics + CELL_SITE];
@@ -245,7 +238,7 @@ void sweep(uint3 thread: SV_DispatchThreadID)
 {
     uint cell = thread.x / GRAPH_UNKNOWNS;
     uint row = thread.x % GRAPH_UNKNOWNS;
-    if (cell >= graph.counts.y)
+    if (cell >= graph_counters[COUNTER_CELLS])
         return;
     bool shared = row <= UNKNOWN_LEAVING;
     float4 solved = graph_deposits[GRAPH_UNKNOWNS * cell + row];

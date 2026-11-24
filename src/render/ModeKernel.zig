@@ -119,11 +119,37 @@ pub fn dispatchGroups(
     mode_bindings: []const gpu.CommandList.Binding,
     groups: [3]u32,
 ) gpu.Error!void {
+    var buffer: [gpu.CommandList.bindings_max]gpu.CommandList.Binding = undefined;
+    try command_list.dispatch(mode_kernel.kernel, mode_kernel.bind(shared, frame, mode_bindings, &buffer), groups);
+}
+
+/// `dispatchGroups` over the group counts `arguments` holds at `offset` once the
+/// list's work so far has run (`gpu.CommandList.dispatchIndirect`).
+pub fn dispatchIndirect(
+    mode_kernel: ModeKernel,
+    command_list: gpu.CommandList,
+    shared: *const Renderer.Shared,
+    frame: *const Renderer.Frame,
+    mode_bindings: []const gpu.CommandList.Binding,
+    arguments: gpu.Buffer,
+    offset: u64,
+) gpu.Error!void {
+    var buffer: [gpu.CommandList.bindings_max]gpu.CommandList.Binding = undefined;
+    try command_list.dispatchIndirect(mode_kernel.kernel, mode_kernel.bind(shared, frame, mode_bindings, &buffer), arguments, offset);
+}
+
+/// The shared globals' bindings and then `mode_bindings`, in `buffer`.
+fn bind(
+    mode_kernel: ModeKernel,
+    shared: *const Renderer.Shared,
+    frame: *const Renderer.Frame,
+    mode_bindings: []const gpu.CommandList.Binding,
+    buffer: *[gpu.CommandList.bindings_max]gpu.CommandList.Binding,
+) []const gpu.CommandList.Binding {
     const earth_count = if (mode_kernel.earth_params != null) earth_binding_count else 0;
     const tile_count = if (mode_kernel.tile_params != null) std.enums.values(TileParam).len else 0;
     assert(std.enums.values(SharedParam).len + earth_count + tile_count + mode_bindings.len <= gpu.CommandList.bindings_max);
-    var buffer: [gpu.CommandList.bindings_max]gpu.CommandList.Binding = undefined;
-    var bindings: std.ArrayList(gpu.CommandList.Binding) = .initBuffer(&buffer);
+    var bindings: std.ArrayList(gpu.CommandList.Binding) = .initBuffer(buffer);
     inline for (comptime std.enums.values(SharedParam)) |name| {
         const resource: gpu.CommandList.Binding.Resource = switch (name) {
             .frame => .{ .data = std.mem.asBytes(&frame.uniforms) },
@@ -167,5 +193,5 @@ pub fn dispatchGroups(
         }
     }
     bindings.appendSliceAssumeCapacity(mode_bindings);
-    try command_list.dispatch(mode_kernel.kernel, bindings.items, groups);
+    return bindings.items;
 }
