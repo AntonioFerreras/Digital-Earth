@@ -82,66 +82,9 @@ public struct SceneUniforms {
 public static const uint CLOUD_BENCH_SKY = 1u << 0;
 // The cloud bench's sun shines; without it only the sky lights the cloud.
 public static const uint CLOUD_BENCH_SUN = 1u << 1;
-// With CLOUD_BENCH_GRAPH_CLOSURE the sphere-graph light's view takes the forward peak
-// of its scatter of the fluence as straight on (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_FORWARD_PEAK = 1u << 2;
-// With CLOUD_BENCH_GRAPH_CLOSURE the sphere-graph light's view scatters the fluence by
-// P1 instead of a von Mises-Fisher closure (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_P1_CLOSURE = 1u << 3;
 // The approximation's step phase comes from a blue noise tile over the screen instead
 // of the per-pixel hash (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_BLUE_NOISE = 1u << 4;
-// The approximation takes all its light from the sphere-graph solve
-// (clouds/sphere_graph.slang); read by src/render/CloudBench.zig alone.
-public static const uint CLOUD_BENCH_SPHERE_GRAPH = 1u << 5;
-// The sphere-graph light's fluence reaches the view through the cloud's whole
-// extinction, scattered by the droplets' phase with its flux, instead of isotropically
-// through the rescaled medium (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_GRAPH_CLOSURE = 1u << 6;
-// The approximation takes the light of the sun's and the sky's every scatter from
-// Wrenninge, Kulla and Lundqvist 2013's octaves (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_OCTAVES = 1u << 7;
-// The sphere-graph light's rescaled view takes the sky its cloud scatters forward as
-// the droplets' scatters blur it (modes/cloud_bench.slang's `sky_forward`) instead of
-// as the sky's harmonics smooth it.
-public static const uint CLOUD_BENCH_GRAPH_SKY_SCATTERS = 1u << 8;
-// The sphere-graph light's fluence at a point blends the fields of every sphere within
-// a transport mean free path of the deepest there, instead of those that hold it
-// (clouds/sphere_light.slang's `graph_fluence`).
-public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 9;
-// Set where a ray of a cell's fan goes on through the spheres it meets, each giving
-// what the medium along the ray inside it emits; clear where it ends on the first, as
-// on a wall (modes/cloud_cells.slang).
-public static const uint CLOUD_BENCH_GRAPH_EXCHANGE_THROUGH = 1u << 10;
-// The approximation reads the clouds from bricks of voxels that each frame fills anew
-// from the clouds' spheres (clouds/brick_map.slang), in place of the volumes.
-public static const uint CLOUD_BENCH_BRICK_DENSITY = 1u << 11;
-
-// The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
-// in its own frame, "cloud units", turned about the vertical and shifted into the
-// bench frame, where the bench traces. The bench frame turns with the first volume,
-// whose own frame it holds unturned.
-public static const uint CLOUD_BENCH_VOLUMES = 4;
-
-// A volume's grid and where its data starts in the shared textures. A position q of
-// the volume's frame lies at R (q - p) + p + shift in the bench frame, R turning by
-// `turn` about the vertical through its pivot p.
-public struct CloudBenchVolumeUniforms {
-    // xyz: the shift; w: the most density it holds, past which its own is clipped.
-    public float4 shift;
-    // x, y: the cosine and sine of the angle R turns by, counter-clockwise seen from
-    // above; z, w: the pivot's x and z.
-    public float4 turn;
-    // xyz: the grid's minimum corner, cloud units, scaled about the pivot as placed;
-    // w: the voxel edge, scaled.
-    public float4 grid_min;
-    // xyz: voxels per axis; w: voxels per majorant cell edge.
-    public uint4 grid_size;
-    // xyz: its first texel in the density's atlas; w: unused.
-    public float4 density;
-    // xyz: its first slice in the majorants, of walk levels 0, 1 and 2; w: unused.
-    public uint4 firsts;
-};
+public static const uint CLOUD_BENCH_BLUE_NOISE = 1u << 2;
 
 // The cloud bench (modes/cloud_bench.slang).
 public struct CloudBenchUniforms {
@@ -153,50 +96,24 @@ public struct CloudBenchUniforms {
     // xyz: where the bench frame's origin lies, planet-centred metres; w: metres per
     // bench unit.
     public float4 origin;
-    // The bench frame's turn with the first volume: a position u of the planet-centred
-    // frame, moved to the origin and scaled to bench units, lies at R u + k. x, y: the
-    // cosine and sine of the angle R turns by, counter-clockwise seen from above; z, w:
-    // k's x and z.
-    public float4 turn;
-    // xyz: the centre of the volumes' boxes, planet-centred metres, where the
-    // sky and the sun are taken; w: unused.
+    // xyz: where the sky and the sun are taken for the clouds, planet-centred metres;
+    // w: unused.
     public float4 centre;
     // x: the approximation's view steps, as a multiple of those at MARCH_STEP_VOXELS;
-    // y, z: the walk levels of its march along the view and towards the sun; w: the
-    // longest step along the view, in voxels.
+    // yzw: unused.
     public float4 march;
     // x: the view (CLOUD_BENCH_VIEW_*), y: bounces per path, z: CLOUD_BENCH_* flags;
     // w: unused.
     public uint4 options;
     // x: the reference's samples before this frame, y: the approximation's; zw: unused.
     public uint4 samples;
-    // x: the volumes, the first of `volumes`; y: the scatter a dispatch of the sky's
-    // scatters' bake works on; zw: unused.
-    public uint4 volume_count;
-    // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; y: the
-    // lines over a sphere's disc that the sun's deposit is summed along; z: the bits of
-    // the float its cells are at most across, in transport mean free paths, infinity
-    // where no sphere is cut (modes/cloud_cells.slang); w: unused.
-    public uint4 graph;
     // The octaves (modes/cloud_bench.slang's `Octaves`). x: their count; y, z, w: the
     // attenuation, contribution and eccentricity attenuation each octave multiplies in.
     public float4 octaves;
-    // xyz: one over the density's atlas's texels per axis; w: unused.
-    public float4 atlas_texel;
-    // The sky of clouds the brick density takes in place of the volumes'
-    // (clouds/sphere_pool.slang). x: its clouds along a side, zero for none; y: the edge
-    // of a cloud's tile, bench units; zw: how far the wind has carried it along x and z.
+    // The sky of clouds in place of the config's (clouds/sphere_pool.slang). x: its
+    // clouds along a side, zero for none; y: the edge of a cloud's tile, bench units;
+    // zw: how far the wind has carried it along x and z.
     public float4 sky;
-    public CloudBenchVolumeUniforms volumes[CLOUD_BENCH_VOLUMES];
-};
-
-// What the sphere-graph light's kernels share (clouds/sphere_graph.slang), each frame.
-public struct SphereGraphUniforms {
-    // x: the spheres; y: the cells their buffers have room for.
-    public uint4 counts;
-    // The room of the lists the cells' kernels fill: x the neighbours', y the faces', z
-    // the exchanges'.
-    public uint4 capacities;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).

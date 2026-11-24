@@ -39,6 +39,7 @@ device, for a whole sky of animated clouds, at a playable frame rate.
 | sun's light | a march towards the sun through the bricks at every step of the view, by the bricks' mean densities once deep | done, slow near a cloud |
 | high order scattering | `octaves`, its depths marched through the bricks | done |
 | render | a pixel walks the bricks from cascade to cascade | done |
+| reference | path tracing through the same bricks, by delta and ratio tracking | done |
 
 Measurements: `docs/research/20261124_3-brick-sky.md`.
 
@@ -64,6 +65,15 @@ Measurements: `docs/research/20261124_3-brick-sky.md`.
   side.
 - **Seams between cascades** are not blended.
 - **The filter** is trilinear; the volumes' march reads tricubic.
-- **The reference** still path-traces the dense volumes, whose billows are `passes`:
-  it is not the bricks' cloud.
+- **The light is `octaves`**, which the reference shows to be too hard in the
+  creases. The sphere light comes next, built on the frame's spheres.
 - **Past the last cascade** there is no cloud.
+
+## What went
+
+The dense volume a cloud, its bake by `passes`, the growth on the host, the march
+through the volumes, and the sphere-graph light as it was wired to them (spheres
+from the host, lists in nested cascades, cells built on change) are out of the tree.
+The branch `cloud-dense` holds them as they last ran; `cloud-cascades` and
+`cloud-probes` hold what went before. `python/clouds/sphere_graph_solve.py` stays as
+the light's model in NumPy.

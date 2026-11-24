@@ -7,7 +7,6 @@ const Io = std.Io;
 const c = @import("c");
 const gpu = @import("../gpu.zig");
 const DataRoot = @import("../assets/DataRoot.zig");
-const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const Network = @import("../assets/Network.zig");
 const Image = @import("../assets/Image.zig");
 const Luts = @import("../assets/Luts.zig");
@@ -150,7 +149,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
     var networks: InputList = try .init(gpa, io, options.data_root, Network.directory_path, Network.file_extension, options.network);
     errdefer networks.deinit(gpa);
     var cloud_volumes: Renderer.CloudVolumes = undefined;
-    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(io, slot);
+    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(slot);
     var presets: PresetList = try .init(gpa, io, options.data_root);
     errdefer presets.deinit(gpa);
     var renderer_options: Renderer.Options = .{
@@ -260,7 +259,7 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         if (intent.toggle_edit) viewer.editor.active = !viewer.editor.active;
         if (viewer.config.mode == .cloud_bench) viewer.dragSun(intent.sun_drag, intent.sun_drag_held);
         const bench = &viewer.config.cloud_bench;
-        if (viewer.config.mode == .cloud_bench and bench.density == .bricks and bench.sky_side > 0) bench.sky_time_s += dt_s;
+        if (viewer.config.mode == .cloud_bench and bench.sky_side > 0) bench.sky_time_s += dt_s;
 
         // A hidden panel still needs ImGui frames, or its input capture flags go stale.
         c.en_ui_new_frame();
@@ -294,13 +293,11 @@ fn editClouds(viewer: *Viewer, input: Window.Input, keys: CloudEditor.Keys) void
     var frame: CloudEditor.Frame = .{
         .view = viewer.config.camera.view(viewer.sun_shown),
         .display = .{ display.x, display.y },
-        .grids = @splat(null),
+        .boxes = @splat(null),
     };
-    switch (viewer.renderer.mode) {
-        .cloud_bench => |*mode| for (&frame.grids, 0..) |*grid, slot| {
-            grid.* = mode.volumeGrid(@intCast(slot));
-        },
-        else => return,
+    if (viewer.renderer.mode != .cloud_bench) return;
+    for (&frame.boxes, viewer.renderer.shared.cloud_volumes) |*box, source| {
+        if (source != null) box.* = scene.CloudBench.cloud_box;
     }
     viewer.editor.update(input, keys, &viewer.config.cloud_bench.volumes, frame);
     viewer.editor.draw(&viewer.config.cloud_bench.volumes, frame, input.cursor);
@@ -430,17 +427,9 @@ fn applyNetwork(viewer: *Viewer) void {
     list.active = list.selected;
 }
 
-/// Hands the config's cloud for `slot` to the renderer when it is not the renderer's;
-/// on a failure the config names what the renderer keeps.
+/// Hands the config's cloud for `slot` to the renderer.
 fn applyCloud(viewer: *Viewer, slot: u32) void {
-    const wanted = viewer.config.cloudSource(viewer.io, slot);
-    const active = viewer.renderer.shared.cloud_volumes[slot];
-    if (std.meta.eql(wanted, active)) return;
-    viewer.renderer.setCloudVolume(slot, wanted) catch |err| {
-        log.err("switching the cloud volume {d} failed: {t}", .{ slot, err });
-        const stem = if (active != null) ProceduralCloud.stem else "";
-        viewer.config.setCloudVolume(viewer.gpa, slot, stem) catch log.err("out of memory naming the cloud volume {d}", .{slot});
-    };
+    viewer.renderer.setCloudVolume(slot, viewer.config.cloudSource(slot));
 }
 
 /// Lists the networks afresh, after the renderer's.

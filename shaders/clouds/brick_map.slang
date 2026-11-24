@@ -8,8 +8,9 @@
 
 module brick_map;
 
-import clouds.bench_volume;
+import clouds.bench_frame;
 import common.constants;
+import common.rng;
 import shared.bindings;
 import shared.uniforms;
 
@@ -302,4 +303,58 @@ public float brick_optical_depth(float3 pos, float3 dir, uint near, float extinc
             depth += extinction * walk.density(pos + (walk.start + (float(i) + offset) * dt) * dir) * dt;
     }
     return depth;
+}
+
+// The distance from `pos`, near cascade `near`, along `dir` to the ray's first
+// collision with the bricks' cloud, at `extinction` per unit density, or a negative
+// value for none: delta tracking, a brick's majorant the whole extinction.
+public float brick_collision(float3 pos, float3 dir, uint near, float extinction, inout Rng rng)
+{
+    for (BrickWalk walk = BrickWalk(pos, dir, 0.0, near); walk.active(); walk.advance())
+    {
+        if (walk.air())
+            continue;
+        float t = walk.start;
+        while (true)
+        {
+            float4 u = rng.next4();
+            t -= log(1.0 - u.x) / extinction;
+            if (t >= walk.stop)
+                break;
+            if (u.y < walk.density(pos + t * dir))
+                return t;
+        }
+    }
+    return -1.0;
+}
+
+// Below it ratio tracking plays Russian roulette, so that deep rays stop early.
+static const float ROULETTE_TRANSMITTANCE = 0.1;
+
+// An unbiased estimate of the transmittance from `pos`, near cascade `near`, along
+// `dir` through all the bricks' cloud, by ratio tracking.
+public float brick_transmittance(float3 pos, float3 dir, uint near, float extinction, inout Rng rng)
+{
+    float result = 1.0;
+    for (BrickWalk walk = BrickWalk(pos, dir, 0.0, near); walk.active(); walk.advance())
+    {
+        if (walk.air())
+            continue;
+        float t = walk.start;
+        while (true)
+        {
+            float4 u = rng.next4();
+            t -= log(1.0 - u.x) / extinction;
+            if (t >= walk.stop)
+                break;
+            result *= 1.0 - walk.density(pos + t * dir);
+            if (result < ROULETTE_TRANSMITTANCE)
+            {
+                if (u.y * ROULETTE_TRANSMITTANCE >= result)
+                    return 0.0;
+                result = ROULETTE_TRANSMITTANCE;
+            }
+        }
+    }
+    return result;
 }

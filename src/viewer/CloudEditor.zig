@@ -41,8 +41,8 @@ pub const Frame = struct {
     view: View,
     /// The image's size in window coordinates.
     display: [2]f64,
-    /// Per slot, its volume's grid, or null for none.
-    grids: [volume_count]?Bench.Grid,
+    /// Per slot, its volume's box, or null for none.
+    boxes: [volume_count]?Bench.Box,
 };
 
 const Handle = union(enum) {
@@ -81,7 +81,7 @@ const selected_colour = 0xff2f9cff;
 
 pub fn update(editor: *CloudEditor, input: Window.Input, keys: Keys, placements: *[volume_count]Placement, frame: Frame) void {
     if (editor.selected) |slot| {
-        if (frame.grids[slot] == null) {
+        if (frame.boxes[slot] == null) {
             editor.selected = null;
             editor.drag = null;
         }
@@ -101,13 +101,13 @@ pub fn update(editor: *CloudEditor, input: Window.Input, keys: Keys, placements:
     if (input.left_pressed) {
         if (editor.hovered(placements, frame, input.cursor)) |handle| {
             const slot = editor.selected.?;
-            const gizmo = Gizmo.init(placements[slot], frame.grids[slot].?, frame).?;
+            const gizmo = Gizmo.init(placements[slot], frame.boxes[slot].?, frame).?;
             editor.drag = .{ .handle = handle, .placement = placements[slot], .cursor = input.cursor, .angle = screenAngle(gizmo.centre, input.cursor) };
         } else editor.selected = pick(placements, frame, input.cursor);
     }
     if (editor.drag) |*drag| {
         const slot = editor.selected.?;
-        placements[slot] = dragged(drag, frame.grids[slot].?, frame, input.cursor);
+        placements[slot] = dragged(drag, frame.boxes[slot].?, frame, input.cursor);
         if (input.left_released) editor.drag = null;
     }
 }
@@ -115,15 +115,15 @@ pub fn update(editor: *CloudEditor, input: Window.Input, keys: Keys, placements:
 /// The boxes, the selected one's handles, and the keys, behind ImGui's windows.
 pub fn draw(editor: *const CloudEditor, placements: *const [volume_count]Placement, frame: Frame, cursor: [2]f64) void {
     const list = c.ImGui_GetBackgroundDrawList();
-    for (frame.grids, placements, 0..) |maybe_grid, placement, slot| {
-        const grid = maybe_grid orelse continue;
+    for (frame.boxes, placements, 0..) |maybe_box, placement, slot| {
+        const box = maybe_box orelse continue;
         const selected = editor.selected == @as(u32, @intCast(slot));
         var corners: [8]?[2]f64 = undefined;
-        const extent = grid.extent();
+        const extent = box.extent;
         for (&corners, 0..) |*corner, bits| {
             var q: [3]f64 = undefined;
-            for (&q, grid.min_corner, extent, 0..) |*at, min, e, axis| at.* = min + if (bits >> @intCast(axis) & 1 != 0) e else 0;
-            corner.* = project(frame, toWorld(placement.place(grid, q)));
+            for (&q, box.min_corner, extent, 0..) |*at, min, e, axis| at.* = min + if (bits >> @intCast(axis) & 1 != 0) e else 0;
+            corner.* = project(frame, toWorld(placement.place(box, q)));
         }
         for (0..8) |a| for (0..3) |axis| {
             const b = a | @as(usize, 1) << @intCast(axis);
@@ -132,7 +132,7 @@ pub fn draw(editor: *const CloudEditor, placements: *const [volume_count]Placeme
         };
     }
     if (editor.selected) |slot| {
-        if (Gizmo.init(placements[slot], frame.grids[slot].?, frame)) |gizmo| {
+        if (Gizmo.init(placements[slot], frame.boxes[slot].?, frame)) |gizmo| {
             const active: ?Handle = if (editor.drag) |drag| drag.handle else editor.hovered(placements, frame, cursor);
             gizmo.draw(list, editor.tool, active, frame);
         }
@@ -144,7 +144,7 @@ pub fn draw(editor: *const CloudEditor, placements: *const [volume_count]Placeme
 /// The handle of the selected volume's tool under `cursor`, if any.
 fn hovered(editor: *const CloudEditor, placements: *const [volume_count]Placement, frame: Frame, cursor: [2]f64) ?Handle {
     const slot = editor.selected orelse return null;
-    const gizmo = Gizmo.init(placements[slot], frame.grids[slot] orelse return null, frame) orelse return null;
+    const gizmo = Gizmo.init(placements[slot], frame.boxes[slot] orelse return null, frame) orelse return null;
     const from_centre = [2]f64{ cursor[0] - gizmo.centre[0], cursor[1] - gizmo.centre[1] };
     switch (editor.tool) {
         .move => {
@@ -175,9 +175,9 @@ fn hovered(editor: *const CloudEditor, placements: *const [volume_count]Placemen
 }
 
 /// The placement a drag sets for the cursor at `cursor`.
-fn dragged(drag: *Drag, grid: Bench.Grid, frame: Frame, cursor: [2]f64) Placement {
+fn dragged(drag: *Drag, box: Bench.Box, frame: Frame, cursor: [2]f64) Placement {
     var placement = drag.placement;
-    const gizmo = Gizmo.init(drag.placement, grid, frame) orelse return placement;
+    const gizmo = Gizmo.init(drag.placement, box, frame) orelse return placement;
     switch (drag.handle) {
         .axis => |axis| {
             const along = unit(axis);
@@ -215,9 +215,9 @@ fn pick(placements: *const [volume_count]Placement, frame: Frame, cursor: [2]f64
     const direction = cursorRay(frame, cursor);
     var nearest = math.inf(f64);
     var found: ?u32 = null;
-    for (frame.grids, placements, 0..) |maybe_grid, placement, slot| {
-        const grid = maybe_grid orelse continue;
-        const t = boxEntry(placement, grid, frame.view.position, direction) orelse continue;
+    for (frame.boxes, placements, 0..) |maybe_box, placement, slot| {
+        const box = maybe_box orelse continue;
+        const t = boxEntry(placement, box, frame.view.position, direction) orelse continue;
         if (t < nearest) {
             nearest = t;
             found = @intCast(slot);
@@ -226,26 +226,26 @@ fn pick(placements: *const [volume_count]Placement, frame: Frame, cursor: [2]f64
     return found;
 }
 
-/// Where the ray from `position` along `direction` enters the placed grid's box, in
+/// Where the ray from `position` along `direction` enters the placed box's box, in
 /// metres along it, or null if it misses.
-fn boxEntry(placement: Placement, grid: Bench.Grid, position: Vec3, direction: Vec3) ?f64 {
-    const pivot = grid.pivot();
-    const at = placement.pivotAt(grid);
+fn boxEntry(placement: Placement, box: Bench.Box, position: Vec3, direction: Vec3) ?f64 {
+    const pivot = box.pivot();
+    const at = placement.pivotAt(box);
     const metres = Bench.origin[3];
     const scale = placement.scale * metres;
     const position_array: [3]f64 = position;
     var start: [3]f64 = undefined;
     for (&start, position_array, Bench.origin[0..3], at) |*s, p, o, a| s.* = (p - o) / metres - a;
     var along: [3]f64 = direction;
-    // Into the grid's own frame, unturned and unscaled.
+    // Into the box's own frame, unturned and unscaled.
     const start_xz = Bench.turn(.{ start[0], start[2] }, -placement.yaw());
     const along_xz = Bench.turn(.{ along[0], along[2] }, -placement.yaw());
     start = .{ start_xz[0] * metres / scale, start[1] * metres / scale, start_xz[1] * metres / scale };
     along = .{ along_xz[0] / scale, along[1] / scale, along_xz[1] / scale };
     var near: f64 = 0;
     var far = math.inf(f64);
-    const extent = grid.extent();
-    for (start, along, grid.min_corner, extent, pivot) |s, a, min, e, p| {
+    const extent = box.extent;
+    for (start, along, box.min_corner, extent, pivot) |s, a, min, e, p| {
         const low = min - p;
         const high = low + e;
         if (@abs(a) < 1e-12) {
@@ -267,8 +267,8 @@ const Gizmo = struct {
     length: f64,
 
     /// Null while the pivot lies behind the camera.
-    fn init(placement: Placement, grid: Bench.Grid, frame: Frame) ?Gizmo {
-        const pivot = toWorld(placement.pivotAt(grid));
+    fn init(placement: Placement, box: Bench.Box, frame: Frame) ?Gizmo {
+        const pivot = toWorld(placement.pivotAt(box));
         const centre = project(frame, pivot) orelse return null;
         const depth = dot(pivot - frame.view.position, frame.view.forward);
         const half_height = @tan(math.degreesToRadians(frame.view.vertical_fov_degrees) / 2);
@@ -433,7 +433,7 @@ fn testFrame() Frame {
             .sun_direction = .{ 0, 1, 0 },
         },
         .display = .{ 1600, 900 },
-        .grids = .{ .{ .min_corner = .{ -100, 0, -100 }, .voxel = 1, .size = .{ 200, 100, 200 } }, null, null, null },
+        .boxes = .{ .{ .min_corner = .{ -100, 0, -100 }, .extent = .{ 200, 100, 200 } }, null, null, null },
     };
 }
 
@@ -450,13 +450,13 @@ test "a click on a box picks it, and dragging the x arrow moves it along x by th
     var placements: [volume_count]Placement = @splat(.{});
     const frame = testFrame();
     var editor: CloudEditor = .{ .active = true };
-    const pivot = toWorld(placements[0].pivotAt(frame.grids[0].?));
+    const pivot = toWorld(placements[0].pivotAt(frame.boxes[0].?));
     const centre = project(frame, pivot).?;
     // Just above the pivot, inside the box but clear of the plane's square.
     editor.update(.{ .left_pressed = true, .left_released = true, .cursor = .{ centre[0], centre[1] - 40 } }, .{}, &placements, frame);
     try testing.expectEqual(0, editor.selected.?);
 
-    const gizmo = Gizmo.init(placements[0], frame.grids[0].?, frame).?;
+    const gizmo = Gizmo.init(placements[0], frame.boxes[0].?, frame).?;
     const tip = project(frame, gizmo.pivot + unit(0) * splat(gizmo.length)).?;
     const grab = [2]f64{ (centre[0] + tip[0]) / 2, (centre[1] + tip[1]) / 2 };
     editor.update(.{ .left_pressed = true, .cursor = grab }, .{}, &placements, frame);
@@ -473,11 +473,11 @@ test "a click on a box picks it, and dragging the x arrow moves it along x by th
 
 test "a turned, scaled box is entered where its turned faces lie" {
     // 100 units by 50 about the pivot along x and z, then 200 by 100, along z and x.
-    const grid: Bench.Grid = .{ .min_corner = .{ -100, 0, -50 }, .voxel = 1, .size = .{ 200, 100, 100 } };
+    const box: Bench.Box = .{ .min_corner = .{ -100, 0, -50 }, .extent = .{ 200, 100, 100 } };
     const placement: Placement = .{ .yaw_degrees = 90, .scale = 2 };
     const metres = Bench.origin[3];
-    const at = toWorld(placement.pivotAt(grid)) + Vec3{ 0, 10 * metres, 0 };
-    try testing.expectApproxEqAbs(1000, boxEntry(placement, grid, at + Vec3{ 2000, 0, 0 }, .{ -1, 0, 0 }).?, 1e-6);
-    try testing.expectApproxEqAbs(1000, boxEntry(placement, grid, at + Vec3{ 0, 0, 3000 }, .{ 0, 0, -1 }).?, 1e-6);
-    try testing.expectEqual(null, boxEntry(placement, grid, at + Vec3{ 2000, 0, 0 }, .{ 1, 0, 0 }));
+    const at = toWorld(placement.pivotAt(box)) + Vec3{ 0, 10 * metres, 0 };
+    try testing.expectApproxEqAbs(1000, boxEntry(placement, box, at + Vec3{ 2000, 0, 0 }, .{ -1, 0, 0 }).?, 1e-6);
+    try testing.expectApproxEqAbs(1000, boxEntry(placement, box, at + Vec3{ 0, 0, 3000 }, .{ 0, 0, -1 }).?, 1e-6);
+    try testing.expectEqual(null, boxEntry(placement, box, at + Vec3{ 2000, 0, 0 }, .{ 1, 0, 0 }));
 }

@@ -182,11 +182,10 @@ pub fn follow(map: *BrickMap, camera: [3]f32) void {
 
 /// Makes the bricks of the spheres in the pool's first `pool_threads` places.
 pub fn build(map: *const BrickMap, run: CloudBench.Run, pool_threads: u32) gpu.Error!void {
-    assert(pool_threads > 0);
     for (map.kernels, steps) |kernel, step| {
         switch (step.over) {
             .table => try run.dispatch(kernel, kernel.groups(Spheres.rows(tableLength(map.shared.size[0], map.shared.size[1])))),
-            .spheres => try run.dispatch(kernel, .{ @min(pool_threads, group_row), std.math.divCeil(u32, pool_threads, group_row) catch unreachable, 1 }),
+            .spheres => if (pool_threads > 0) try run.dispatch(kernel, .{ @min(pool_threads, group_row), std.math.divCeil(u32, pool_threads, group_row) catch unreachable, 1 }),
             .once => try run.dispatch(kernel, .{ 1, 1, 1 }),
             .slots => try run.dispatchIndirect(kernel, map.arguments, 0),
         }

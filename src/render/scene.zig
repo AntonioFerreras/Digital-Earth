@@ -114,8 +114,8 @@ pub const CloudScattering = struct {
     profile_depth: f64 = 1.0,
 };
 
-/// The cloud bench (src/render/CloudBench.zig): cloud volumes in the atmosphere, lit by
-/// the sun and the sky above a black planet, path traced next to an approximation of
+/// The cloud bench (src/render/CloudBench.zig): clouds in the atmosphere, lit by the
+/// sun and the sky above a black planet, path traced next to an approximation of
 /// them.
 pub const CloudBench = struct {
     view: View = .split,
@@ -127,32 +127,20 @@ pub const CloudBench = struct {
     sky: bool = true,
     /// Scattering in the dense core goes on for thousands of bounces.
     bounce_limit: u32 = 4096,
-    /// What the approximation reads the clouds from. `voxels`: the volumes the
-    /// reference reads. `bricks`: bricks of voxels in cascades about the camera, which
-    /// every frame fills from the clouds' spheres as it grows them from their seeds,
-    /// with nothing kept from the frame before; a cloud made with billows has its
-    /// spheres' surfaces displaced by them, and the light is `octaves`'.
-    density: Density = .voxels,
-    /// With `density = .bricks`, a sky of clouds in place of the config's: a square of
-    /// `sky_side` tiles a side about the camera, `sky_tile_m` each, a cloud of its own
-    /// seed somewhere in every tile, placed anew each frame, as high and as large as
-    /// the first volume's placement says. None with a side of zero.
+    /// A sky of clouds in place of the config's: a square of `sky_side` tiles a side
+    /// about the camera, `sky_tile_m` each, a cloud of its own seed somewhere in every
+    /// tile, placed anew each frame, as high, as large and as billowy as the first of
+    /// the config's clouds. None with a side of zero.
     sky_side: u32 = 0,
     sky_tile_m: f64 = 3000,
     /// The wind along x that carries the sky's clouds, and how long it has blown.
     sky_wind_m_s: f64 = 10,
     sky_time_s: f64 = 0,
-    /// Where the approximation takes its light past the sun's single scattering.
-    /// `sphere_graph` takes all its light, the sun's beam too, from a diffusion solve
-    /// over the spheres of the clouds, swept on each frame
-    /// (shaders/clouds/sphere_graph.slang). `octaves` takes it from Wrenninge, Kulla
+    /// The approximation's light past the sun's single scattering, by Wrenninge, Kulla
     /// and Lundqvist 2013's octaves ("Oz: The Great and Volumetric"), which bake and
-    /// solve nothing.
-    diffuse_light: DiffuseLight = .sphere_graph,
-    /// With `diffuse_light = .octaves`: at each step of the view each light is
-    /// scattered `octaves` times over, the i-th with its optical depth times the
-    /// attenuation to the i, its share the contribution to the i, and a
-    /// Henyey-Greenstein lobe whose eccentricity is the phase's mean cosine times the
+    /// solve nothing: at each step of the view each light is scattered `octaves` times
+    /// over, the i-th with its optical depth times the attenuation to the i, its share
+    /// the contribution to the i, and a Henyey-Greenstein lobe whose eccentricity is the phase's mean cosine times the
     /// eccentricity attenuation to the i, so that light scattered many times arrives
     /// from about its source, spread wider and attenuated less the more it has
     /// scattered. The sky's light is taken to reach a point along one ray, outwards
@@ -162,53 +150,6 @@ pub const CloudBench = struct {
     octave_attenuation: f64 = 0.5,
     octave_contribution: f64 = 0.5,
     octave_eccentricity: f64 = 0.5,
-    /// The sphere-graph light's sweeps a frame, from where the frame before left its
-    /// unknowns (docs/research/20261121-sphere-graph-light.md).
-    graph_sweeps: u32 = 32,
-    /// The lines towards the sun over a sphere's disc that its deposit is summed along:
-    /// 64 are about as accurate as the 512 points a sphere they replace
-    /// (docs/research/20261124-sphere-light-scaling.md).
-    graph_lines: u32 = 64,
-    /// Whether its solve cuts the deep spheres into cells; off, each sphere is one cell.
-    graph_cells_cut: bool = false,
-    /// With `graph_cells_cut`, the transport mean free paths a cell is across at most:
-    /// a sphere deeper than that is cut into 7, 15 or 27 cells
-    /// (shaders/modes/cloud_cells.slang).
-    graph_cell_depth: f64 = 4,
-    /// How the sphere-graph light's fluence reaches the view. `rescaled`, the method's
-    /// authors' way: scattered isotropically in the medium rescaled to the transport
-    /// extinction, through which the view then sees a transport mean free path deep.
-    /// `closure`: scattered by the droplets' phase through the cloud's whole extinction,
-    /// the solve's flux giving the light its direction by `graph_closure`, and
-    /// `graph_forward_peak` saying whether the phase's forward peak counts as straight
-    /// on.
-    graph_view: GraphView = .rescaled,
-    /// How the `closure` view turns the solve's fluence and flux into the radiance it
-    /// scatters: P1, which goes negative where the light is strongly directional, or a
-    /// von Mises-Fisher lobe with the same moments.
-    graph_closure: Closure = .von_mises_fisher,
-    graph_forward_peak: bool = true,
-    /// The sky the cloud scatters forward, which the `rescaled` view takes to pass
-    /// straight through its medium. `scattered`: the sky about the view as the
-    /// droplets' scatters blur it, as many as the cloud's depth along the view gives,
-    /// so that a thin edge takes after what lies behind it. `smoothed`, the method's
-    /// authors' way: the sky as its harmonics smooth it, the same behind the whole
-    /// cloud.
-    graph_forward_sky: GraphForwardSky = .scattered,
-    /// Which spheres' fields make the sphere-graph light's fluence at a point.
-    /// `across`: every sphere within a transport mean free path of the deepest
-    /// there, so that where two spheres' surfaces meet one's field passes into the
-    /// other's over that length. `holding`, the method's authors' way: those that
-    /// hold it, each fading towards its own surface, and outside them all the
-    /// nearest's; there the fluence steps from one field to the other, which shows
-    /// as arcs, the more the denser the cloud.
-    graph_blend: GraphBlend = .across,
-    /// What a sphere's surface takes from the spheres it faces, along the rays of its
-    /// points' fans. `through`: a ray goes on through the spheres, each giving as
-    /// much as its transport depth along the ray emits, and the sky the rest, so that
-    /// a sphere thinner than a transport mean free path hides little. `walls`, the
-    /// method's authors' way: the light leaving the first sphere a ray meets.
-    graph_exchange: GraphExchange = .through,
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
@@ -216,47 +157,29 @@ pub const CloudBench = struct {
     /// take at MARCH_STEP_VOXELS (modes/cloud_bench.slang): fewer leave the converged
     /// image as it is, the march being jittered, and add a little noise.
     view_steps: f64 = 0.4,
-    /// The longest step of the approximation's march along the view, in voxels: the
-    /// majorant alone would let one step cross a thin cell, past the wisps in it. Past
-    /// a majorant cell's 8 the cap is off.
-    view_step_max_voxels: f64 = 64,
     /// The optical depths past which the approximation stops marching: along the view,
     /// where what lies behind is dimmed by exp(-depth), and towards the sun, where the
     /// beam is, deeper by the log of the phase over the isotropic one.
     view_depth_max: f64 = 3 * std.math.ln10,
     sun_depth_max: f64 = 6,
-    /// The majorant cells that the approximation's march walks along the view and
-    /// towards the sun, as multiples of the volume's per axis: larger cells take fewer
-    /// steps between them and skip less empty space.
-    view_march_cells: MarchCells = .@"1",
-    sun_march_cells: MarchCells = .@"4",
     /// Where each of the config's `cloud_volumes` lies, by its place in that list.
     volumes: [volume_count]Placement = @splat(.{}),
 
-    /// `preview` draws the volumes' density alone, white over the sky, for placing
+    /// `preview` draws the clouds' density alone, white over the sky, for placing
     /// them: neither accumulation runs.
     pub const View = enum { reference, approximation, split, @"error", coverage, preview };
-    pub const Closure = enum { p1, von_mises_fisher };
-    pub const GraphView = enum { rescaled, closure };
-    pub const GraphForwardSky = enum { scattered, smoothed };
-    pub const GraphBlend = enum { across, holding };
-    pub const GraphExchange = enum { through, walls };
-    pub const DiffuseLight = enum { sphere_graph, octaves };
-    pub const Density = enum { voxels, bricks };
-    /// Tagged by its walk level.
-    pub const MarchCells = enum(u32) { @"1", @"2", @"4" };
 
-    pub const volume_count = uniforms.cloud_bench_volumes;
-    /// `graph_lines` at most.
-    pub const graph_lines_max = 256;
+    /// The clouds the config names at most, and its name for a slot that holds one.
+    pub const volume_count = 4;
+    pub const cloud_name = "procedural";
     /// `sky_side` at most: the square's clouds fill the sphere pool's blocks
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const sky_side_max = 45;
     /// The panel's `sky_wind_m_s` at most, a gale's.
     pub const sky_wind_max_m_s = 30;
 
-    /// A volume's grid with its base at `base_altitude_m`, its own frame moved `x_m`
-    /// and `z_m` along the planet-centred frame's, scaled by `scale` and turned by
+    /// A cloud's box with its base at `base_altitude_m`, its own frame moved `x_m` and
+    /// `z_m` along the planet-centred frame's, scaled by `scale` and turned by
     /// `yaw_degrees` about the centre of its base. The default base is a cumulus's
     /// over the southern Great Plains on a summer afternoon, where the surface air
     /// condenses 2 km up.
@@ -268,50 +191,42 @@ pub const CloudBench = struct {
         yaw_degrees: f64 = 0,
         /// The density per metre stays, so that a larger cloud is also thicker.
         scale: f64 = 1,
-        /// The most density it holds, past which its own is clipped: deep cores many
-        /// times denser than the rest add little to the look, but the marches pace their
-        /// steps by them.
-        density_max: f64 = 1,
 
         pub fn yaw(placement: Placement) f64 {
             return std.math.degreesToRadians(placement.yaw_degrees);
         }
 
-        /// Where the pivot of `grid` lies, in the bench frame before it turns with the
-        /// first volume.
-        pub fn pivotAt(placement: Placement, grid: Grid) [3]f64 {
-            const pivot = grid.pivot();
+        /// Where the pivot of `box` lies, in the bench frame.
+        pub fn pivotAt(placement: Placement, box: Box) [3]f64 {
+            const pivot = box.pivot();
             return .{ pivot[0] + placement.x_m / metres_per_unit, placement.base_altitude_m / metres_per_unit, pivot[2] + placement.z_m / metres_per_unit };
         }
 
-        /// Where the point `q` of `grid`'s own frame lies, in the bench frame before it
-        /// turns with the first volume.
-        pub fn place(placement: Placement, grid: Grid, q: [3]f64) [3]f64 {
-            const pivot = grid.pivot();
-            const at = placement.pivotAt(grid);
+        /// Where the point `q` of `box`'s own frame lies, in the bench frame.
+        pub fn place(placement: Placement, box: Box, q: [3]f64) [3]f64 {
+            const pivot = box.pivot();
+            const at = placement.pivotAt(box);
             const xz = turn(.{ placement.scale * (q[0] - pivot[0]), placement.scale * (q[2] - pivot[2]) }, placement.yaw());
             return .{ at[0] + xz[0], at[1] + placement.scale * (q[1] - pivot[1]), at[2] + xz[1] };
         }
     };
 
-    /// A volume's grid in its own frame, cloud units.
-    pub const Grid = struct {
+    /// A box in a cloud's own frame, bench units, whose origin is its recipe's.
+    pub const Box = struct {
         min_corner: [3]f32,
-        voxel: f32,
-        size: [3]u32,
-
-        pub fn extent(grid: Grid) [3]f64 {
-            var result: [3]f64 = undefined;
-            for (&result, grid.size) |*e, voxels| e.* = @as(f64, @floatFromInt(voxels)) * grid.voxel;
-            return result;
-        }
+        extent: [3]f64,
 
         /// The centre of its base, which a placement scales and turns it about.
-        pub fn pivot(grid: Grid) [3]f64 {
-            const e = grid.extent();
-            return .{ grid.min_corner[0] + 0.5 * e[0], grid.min_corner[1], grid.min_corner[2] + 0.5 * e[2] };
+        pub fn pivot(box: Box) [3]f64 {
+            return .{ box.min_corner[0] + 0.5 * box.extent[0], box.min_corner[1], box.min_corner[2] + 0.5 * box.extent[2] };
         }
     };
+
+    /// Bench units per recipe unit of a cloud placed at scale one: a hundred metres.
+    pub const recipe_unit = 10;
+    /// The box a placement moves a cloud by: it holds the recipe's clouds of the seeds
+    /// 1, 7 and 42, billows and all.
+    pub const cloud_box: Box = .{ .min_corner = .{ -58, -11.5, -41 }, .extent = .{ 116, 75, 82 } };
 
     /// `xz` turned by `angle` radians about the vertical, counter-clockwise seen from
     /// above: +x towards -z.
@@ -321,51 +236,33 @@ pub const CloudBench = struct {
         return .{ c * xz[0] + s * xz[1], c * xz[1] - s * xz[0] };
     }
 
-    /// Metres per volume unit.
+    /// Metres per bench unit.
     const metres_per_unit = 10;
     /// PLANET_RADIUS in common/constants.slang.
     const planet_radius_m = 6371e3;
 
     /// Where the bench frame's origin lies, the planet's surface on its +Y axis, in
-    /// metres, and its metres per unit, the volumes' own.
+    /// metres, and its metres per unit.
     pub const origin = [4]f32{ 0, planet_radius_m, 0, metres_per_unit };
 
-    /// Everything but the volumes, which their clouds and placements set, and the
-    /// sample counts.
+    /// Everything but where the light is taken and the sample counts, which the mode
+    /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{
-            .sun = bench.sun,
-            .sky = bench.sky,
-            .forward_peak = bench.graph_forward_peak,
-            .p1_closure = bench.graph_closure == .p1,
-            .blue_noise = bench.blue_noise,
-            .sphere_graph = bench.diffuse_light == .sphere_graph,
-            .graph_closure = bench.graph_view == .closure,
-            .octaves = bench.diffuse_light == .octaves,
-            .graph_sky_scatters = bench.graph_forward_sky == .scattered,
-            .graph_blend_across = bench.graph_blend == .across,
-            .graph_exchange_through = bench.graph_exchange == .through,
-            .brick_density = bench.density == .bricks,
-        };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
-            .turn = .{ 1, 0, 0, 0 },
             .centre = @splat(0),
-            .march = .{ @floatCast(bench.view_steps), @floatFromInt(@backingInt(bench.view_march_cells)), @floatFromInt(@backingInt(bench.sun_march_cells)), @floatCast(bench.view_step_max_voxels) },
+            .march = .{ @floatCast(bench.view_steps), 0, 0, 0 },
             .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
             .samples = @splat(0),
-            .volume_count = @splat(0),
-            .graph = .{ bench.graph_sweeps, bench.graph_lines, @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), 0 },
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
-            .atlas_texel = @splat(0),
             .sky = .{
                 @floatFromInt(bench.sky_side),
                 @floatCast(bench.sky_tile_m / metres_per_unit),
                 @floatCast(bench.sky_wind_m_s * bench.sky_time_s / metres_per_unit),
                 0,
             },
-            .volumes = @splat(std.mem.zeroes(uniforms.CloudBenchVolumeUniforms)),
         };
     }
 };

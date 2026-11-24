@@ -12,7 +12,7 @@
 // sines: the generator is xoshiro256++ seeded by splitmix64, read as Zig's
 // std.Random reads it.
 
-import clouds.bench_volume;
+import clouds.bench_frame;
 import clouds.cloud_record;
 import clouds.sphere_billows;
 import clouds.sphere_pool;

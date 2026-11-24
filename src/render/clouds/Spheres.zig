@@ -182,6 +182,7 @@ pub fn rows(elements: u64) [3]u32 {
 /// Grows every cloud's spheres and measures their billows' bands.
 pub fn make(spheres: *const Spheres, run: CloudBench.Run) gpu.Error!void {
     const clouds = spheres.shared.counts[0];
+    if (clouds == 0) return;
     if (spheres.shared.counts[2] > 0) {
         try run.dispatch(spheres.place_clouds, spheres.place_clouds.groups(.{ clouds, 1, 1 }));
         try run.lap("spheres: place");

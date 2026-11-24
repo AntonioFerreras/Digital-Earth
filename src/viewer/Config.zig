@@ -7,7 +7,6 @@
 const std = @import("std");
 const Io = std.Io;
 const Camera = @import("Camera.zig");
-const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const EarthMaps = @import("../assets/EarthMaps.zig");
 const Renderer = @import("../render/Renderer.zig");
 const View = @import("../render/View.zig");
@@ -37,16 +36,15 @@ gamma: f64 = 1,
 /// The camera response's .rf file stem in LUT/camera_response_functions; a name, not
 /// a position, because directory order differs between platforms.
 camera_response: []const u8 = "Neutral",
-/// The cloud bench's volumes: assets/ProceduralCloud.zig's stem for a cloud made from
-/// the slot's seed, or empty for none; `cloud_bench.volumes` places them.
-cloud_volumes: CloudVolumes = .{ ProceduralCloud.stem, "", "", "" },
-/// Per slot, the seed of its cloud where `cloud_volumes` names
-/// assets/ProceduralCloud.zig's.
+/// The cloud bench's clouds: `scene.CloudBench.cloud_name` for a cloud grown from the
+/// slot's seed, or empty for none; `cloud_bench.volumes` places them.
+cloud_volumes: CloudVolumes = .{ scene.CloudBench.cloud_name, "", "", "" },
+/// Per slot, the seed of its cloud where `cloud_volumes` names one.
 cloud_seeds: [scene.CloudBench.volume_count]u32 = @splat(42),
 /// Per slot, whether that cloud's surface has its billowy noise.
 cloud_billows: [scene.CloudBench.volume_count]bool = @splat(true),
 /// The air between the two parts every such cloud is parted into about its middle,
-/// where they come nearest (ProceduralCloud.Cluster); in the recipe's units, a hundred
+/// where they come nearest (shaders/modes/cloud_spheres.slang); in the recipe's units, a hundred
 /// metres each at the bench's scale. Zero leaves the cloud whole.
 cloud_gap: f32 = 0,
 /// Off removes the cloud shell from presets that have one.
@@ -125,9 +123,9 @@ pub fn setCloudVolume(config: *Config, gpa: std.mem.Allocator, slot: u32, stem: 
 }
 
 /// The cloud `cloud_volumes` names for `slot`, or none.
-pub fn cloudSource(config: Config, io: Io, slot: usize) ?Renderer.CloudSource {
+pub fn cloudSource(config: Config, slot: usize) ?Renderer.CloudSource {
     if (config.cloud_volumes[slot].len == 0) return null;
-    return .{ .io = io, .seed = config.cloud_seeds[slot], .billowy = config.cloud_billows[slot], .gap = config.cloud_gap };
+    return .{ .seed = config.cloud_seeds[slot], .billowy = config.cloud_billows[slot], .gap = config.cloud_gap };
 }
 
 /// Far above any real config; guards against loading an unrelated file.
@@ -194,7 +192,7 @@ pub fn save(config: Config, gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: [
 /// NaN fails them.
 fn validate(config: *Config, path: []const u8) error{InvalidConfig}!void {
     for (&config.cloud_volumes) |*stem| {
-        if (stem.len == 0 or std.mem.eql(u8, stem.*, ProceduralCloud.stem)) continue;
+        if (stem.len == 0 or std.mem.eql(u8, stem.*, scene.CloudBench.cloud_name)) continue;
         log.err("{s}: no cloud volume {s}", .{ path, stem.* });
         stem.* = "";
     }

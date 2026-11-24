@@ -6,7 +6,6 @@ const assert = std.debug.assert;
 const c = @import("c");
 const DataRoot = @import("../assets/DataRoot.zig");
 const EarthMaps = @import("../assets/EarthMaps.zig");
-const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const Renderer = @import("../render/Renderer.zig");
 const View = @import("../render/View.zig");
 const scene = @import("../render/scene.zig");
@@ -50,13 +49,8 @@ pub const ranges = struct {
     pub const cloud_profile_strength: Range = .{ .min = 0, .max = 1 };
     pub const cloud_profile_depth: Range = .{ .min = 0.1, .max = 100 };
     pub const bench_bounce_limit: Range = .{ .min = 1, .max = 16384 };
-    /// From the march's shortest step to past a majorant cell, where the cap is off.
-    pub const bench_view_step_max_voxels: Range = .{ .min = 0.5, .max = 64 };
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
-    pub const bench_graph_sweeps: Range = .{ .min = 1, .max = 128 };
-    pub const bench_graph_lines: Range = .{ .min = 8, .max = scene.CloudBench.graph_lines_max };
-    pub const bench_graph_cell_depth: Range = .{ .min = 1, .max = 16 };
     /// One octave is each light's single scattering alone; OCTAVES_MAX in
     /// shaders/modes/cloud_bench.slang.
     pub const bench_octaves: Range = .{ .min = 1, .max = 16 };
@@ -276,8 +270,8 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         var label: [32]u8 = undefined;
         const picker = std.mem.printSentinel(&label, "volume {d}", .{slot}, 0) catch unreachable;
         var picked: c_int = @intFromBool(config.cloud_volumes[slot].len > 0);
-        if (c.ImGui_Combo(picker.ptr, &picked, "none\x00" ++ ProceduralCloud.stem ++ "\x00")) {
-            config.setCloudVolume(gpa, @intCast(slot), if (picked != 0) ProceduralCloud.stem else "") catch std.log.scoped(.viewer).err("out of memory naming the cloud volume {d}", .{slot});
+        if (c.ImGui_Combo(picker.ptr, &picked, "none\x00" ++ scene.CloudBench.cloud_name ++ "\x00")) {
+            config.setCloudVolume(gpa, @intCast(slot), if (picked != 0) scene.CloudBench.cloud_name else "") catch std.log.scoped(.viewer).err("out of memory naming the cloud volume {d}", .{slot});
         }
         if (config.cloud_volumes[slot].len == 0) continue;
         // Taken on Enter, so that typing a seed makes its cloud alone.
@@ -317,36 +311,15 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const bounce_limit_min: u32 = @intFromFloat(ranges.bench_bounce_limit.min);
     const bounce_limit_max: u32 = @intFromFloat(ranges.bench_bounce_limit.max);
     _ = c.ImGui_SliderScalarEx("bounces", c.ImGuiDataType_U32, &bench.bounce_limit, &bounce_limit_min, &bounce_limit_max, "%u", c.ImGuiSliderFlags_AlwaysClamp | c.ImGuiSliderFlags_Logarithmic);
-    logSlider("view step max voxels", &bench.view_step_max_voxels, ranges.bench_view_step_max_voxels);
     slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
-    enumCombo(scene.CloudBench.Density, "density", &bench.density);
-    if (bench.density == .bricks) {
-        const side_min: u32 = 0;
-        const side_max: u32 = scene.CloudBench.sky_side_max;
-        _ = c.ImGui_SliderScalarEx("sky clouds a side", c.ImGuiDataType_U32, &bench.sky_side, &side_min, &side_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-        const wind_min: f64 = 0;
-        const wind_max: f64 = scene.CloudBench.sky_wind_max_m_s;
-        _ = c.ImGui_SliderScalarEx("sky wind m/s", c.ImGuiDataType_Double, &bench.sky_wind_m_s, &wind_min, &wind_max, "%.1f", c.ImGuiSliderFlags_AlwaysClamp);
-    }
-    enumCombo(scene.CloudBench.DiffuseLight, "diffuse light", &bench.diffuse_light);
-    if (bench.diffuse_light == .sphere_graph) {
-        const sweeps_min: u32 = @intFromFloat(ranges.bench_graph_sweeps.min);
-        const sweeps_max: u32 = @intFromFloat(ranges.bench_graph_sweeps.max);
-        _ = c.ImGui_SliderScalarEx("sphere graph sweeps", c.ImGuiDataType_U32, &bench.graph_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-        const lines_min: u32 = @intFromFloat(ranges.bench_graph_lines.min);
-        const lines_max: u32 = @intFromFloat(ranges.bench_graph_lines.max);
-        _ = c.ImGui_SliderScalarEx("sphere graph sun lines", c.ImGuiDataType_U32, &bench.graph_lines, &lines_min, &lines_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-        _ = c.ImGui_Checkbox("sphere graph cut cells", &bench.graph_cells_cut);
-        if (bench.graph_cells_cut) slider("sphere graph cell depth", &bench.graph_cell_depth, ranges.bench_graph_cell_depth);
-        enumCombo(scene.CloudBench.GraphExchange, "sphere graph exchange", &bench.graph_exchange);
-        enumCombo(scene.CloudBench.GraphView, "sphere graph view", &bench.graph_view);
-        if (bench.graph_view == .closure) {
-            enumCombo(scene.CloudBench.Closure, "sphere graph closure", &bench.graph_closure);
-            _ = c.ImGui_Checkbox("sphere graph forward peak", &bench.graph_forward_peak);
-        }
-    }
-    if (bench.diffuse_light == .octaves) {
+    const side_min: u32 = 0;
+    const side_max: u32 = scene.CloudBench.sky_side_max;
+    _ = c.ImGui_SliderScalarEx("sky clouds a side", c.ImGuiDataType_U32, &bench.sky_side, &side_min, &side_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    const wind_min: f64 = 0;
+    const wind_max: f64 = scene.CloudBench.sky_wind_max_m_s;
+    _ = c.ImGui_SliderScalarEx("sky wind m/s", c.ImGuiDataType_Double, &bench.sky_wind_m_s, &wind_min, &wind_max, "%.1f", c.ImGuiSliderFlags_AlwaysClamp);
+    {
         const octaves_min: u32 = @intFromFloat(ranges.bench_octaves.min);
         const octaves_max: u32 = @intFromFloat(ranges.bench_octaves.max);
         _ = c.ImGui_SliderScalarEx("octaves", c.ImGuiDataType_U32, &bench.octaves, &octaves_min, &octaves_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
@@ -421,12 +394,8 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .cloud_profile_strength = defaults.cloud_scattering.profile_strength,
         .cloud_profile_depth = defaults.cloud_scattering.profile_depth,
         .bench_bounce_limit = @as(f64, @floatFromInt(defaults.cloud_bench.bounce_limit)),
-        .bench_view_step_max_voxels = defaults.cloud_bench.view_step_max_voxels,
         .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
         .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
-        .bench_graph_sweeps = @as(f64, @floatFromInt(defaults.cloud_bench.graph_sweeps)),
-        .bench_graph_lines = @as(f64, @floatFromInt(defaults.cloud_bench.graph_lines)),
-        .bench_graph_cell_depth = defaults.cloud_bench.graph_cell_depth,
         .bench_octaves = @as(f64, @floatFromInt(defaults.cloud_bench.octaves)),
         .bench_octave_attenuation = defaults.cloud_bench.octave_attenuation,
         .bench_octave_contribution = defaults.cloud_bench.octave_contribution,

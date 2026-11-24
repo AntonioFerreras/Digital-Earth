@@ -8,7 +8,7 @@
 // groups, one to a slot, a thread to each of its samples, which reads the density
 // there off the spheres of the slot's clouds (clouds/sphere_billows.slang).
 
-import clouds.bench_volume;
+import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.cloud_record;
 import clouds.sphere_billows;

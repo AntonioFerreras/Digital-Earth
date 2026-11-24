@@ -126,8 +126,7 @@ pub const Shared = struct {
     network: ?InputFile,
     /// For the `bruneton` mode, which reads it when it starts. The renderer owns the path.
     lut4d: ?InputFile,
-    /// For the `cloud_bench` mode, which makes them when it starts and on
-    /// `setCloudVolume`.
+    /// For the `cloud_bench` mode, which grows them anew each frame.
     cloud_volumes: CloudVolumes,
     /// Placeholders (`quality == null`) until a mode samples the maps under a preset
     /// that needs them; an upload then stays bound across mode and preset changes.
@@ -142,7 +141,7 @@ pub const Frame = struct {
     /// `frame[3]` the seed.
     uniforms: uniforms.FrameUniforms,
     scene: uniforms.SceneUniforms,
-    /// Read by the `cloud_bench` mode only, as is where its volumes lie, by the place
+    /// Read by the `cloud_bench` mode only, as is where its clouds lie, by the place
     /// of each in `Shared.cloud_volumes`.
     cloud_bench: uniforms.CloudBenchUniforms,
     cloud_volumes: [scene.CloudBench.volume_count]scene.CloudBench.Placement = @splat(.{}),
@@ -158,11 +157,12 @@ pub const InputFile = struct {
     path: []const u8,
 };
 
-/// A `cloud_bench` volume: assets/ProceduralCloud.zig's for a seed, with its billows or
-/// without. `gap` is ProceduralCloud.Cluster's, recipe units.
-pub const CloudSource = struct { io: std.Io, seed: u32, billowy: bool, gap: f32 };
+/// A `cloud_bench` cloud: the recipe's for a seed (shaders/modes/cloud_spheres.slang),
+/// with its billows or without. `gap` is the air its two parts keep between them,
+/// recipe units, or zero for a cloud left whole.
+pub const CloudSource = struct { seed: u32, billowy: bool, gap: f32 };
 
-/// The `cloud_bench` mode's volumes, each slot holding one or none.
+/// The `cloud_bench` mode's clouds, each slot holding one or none.
 pub const CloudVolumes = [scene.CloudBench.volume_count]?CloudSource;
 
 pub const ModeKind = enum { debug, path_tracer, raymarch, neural, bruneton, cloud_bench };
@@ -402,17 +402,9 @@ fn replaceMode(renderer: *Renderer, mode: Mode) gpu.Error!void {
     renderer.restart();
 }
 
-/// Makes `source`, or none, the `cloud_bench` mode's volume in `slot`, making it now
-/// if that mode is active; on failure the previous volume stays.
-pub fn setCloudVolume(renderer: *Renderer, slot: u32, source: ?CloudSource) !void {
-    const previous = renderer.shared.cloud_volumes[slot];
+/// Makes `source`, or none, the `cloud_bench` mode's cloud in `slot`.
+pub fn setCloudVolume(renderer: *Renderer, slot: u32, source: ?CloudSource) void {
     renderer.shared.cloud_volumes[slot] = source;
-    if (renderer.mode != .cloud_bench) return;
-    const mode = Mode.init(.cloud_bench, renderer.gpa, &renderer.shared, renderer.preset) catch |err| {
-        renderer.shared.cloud_volumes[slot] = previous;
-        return err;
-    };
-    try renderer.replaceMode(mode);
 }
 
 /// Makes `file` the `neural` mode's network, reading it now if that mode is active; on

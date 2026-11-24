@@ -47,8 +47,6 @@ const usage =
     \\  --spp <n>                      samples per pixel (default: 64)
     \\  --out <file.png>               output image (default: render.png)
     \\  --out-linear <file.pfm>        also the mean linear Rec.709 samples, before display
-    \\  --out-graph <file.f32>         also the cloud bench's sphere-graph solve as the last
-    \\                                 frame left it, for validation (TESTING.md)
     \\  --single-scattering            light scatters once only (one bounce; raymarch drops
     \\                                 its multiple-scattering table), for accuracy studies
     \\  --no-clouds                    leave the cloud shell out of presets that have one
@@ -107,7 +105,6 @@ const RenderArguments = struct {
     size: [2]u32 = .{ 1920, 1080 },
     sample_count: u32 = 64,
     out_linear_path: ?[]const u8 = null,
-    out_graph_path: ?[]const u8 = null,
     single_scattering: bool = false,
     no_clouds: bool = false,
     clouds_only: bool = false,
@@ -223,8 +220,6 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.out_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--out-linear")) {
             arguments.render.out_linear_path = try nextValue(args, &index);
-        } else if (std.mem.eql(u8, arg, "--out-graph")) {
-            arguments.render.out_graph_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--single-scattering")) {
             arguments.render.single_scattering = true;
         } else if (std.mem.eql(u8, arg, "--no-clouds")) {
@@ -449,14 +444,11 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         if (job.out_linear) |path| try writeLinear(gpa, io, &renderer, path);
         switch (renderer.mode) {
             .cloud_bench => |*mode| {
-                if (options.out_graph_path) |path| try mode.saveGraph(gpa, io, .cwd(), path);
                 try mode.laps.finish();
                 var text: [render.GpuLaps.Report.text_len]u8 = undefined;
                 std.debug.print("gpu ms a part, over the frames it ran in of {d} timed: {s}\n", .{ mode.laps.total.frames, mode.laps.total.write(&text) });
-                if (job_config.cloud_bench.density == .bricks) {
-                    const slots = try mode.brickSlots();
-                    std.debug.print("bricks of voxels: {d} of the pool's {d}\n", .{ slots[0], slots[1] });
-                }
+                const slots = try mode.brickSlots();
+                std.debug.print("bricks of voxels: {d} of the pool's {d}\n", .{ slots[0], slots[1] });
             },
             else => {},
         }
@@ -527,7 +519,7 @@ fn initOfflineRenderer(
     var cache_dir: ?Io.Dir = if (scene_flags.earth_maps) try openCacheDir(io, data_root) else null;
     defer if (cache_dir) |*dir| dir.close(io);
     var cloud_volumes: render.Renderer.CloudVolumes = undefined;
-    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(io, slot);
+    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(slot);
     return render.Renderer.init(gpa, device, &luts, .{
         .size = size,
         .mode = config.mode,

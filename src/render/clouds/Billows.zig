@@ -9,7 +9,6 @@ const std = @import("std");
 const gpu = @import("../../gpu.zig");
 const uniforms = @import("../uniforms.zig");
 const BillowTables = @import("../../assets/BillowTables.zig");
-const ProceduralCloud = @import("../../assets/ProceduralCloud.zig");
 
 /// What the shaders' `billow_scales` holds.
 shared: uniforms.BillowUniforms,
@@ -18,15 +17,21 @@ features: gpu.Texture,
 
 pub const scale_count = uniforms.billow_scales;
 
+/// The coarsest scale's displacement at most, inward or outward, and its billows'
+/// size, in recipe units, at the amplitude that reads as billowy; each further scale
+/// has `amplitude_falloff` of the amplitude and `size_falloff` of the size of the one
+/// before, and its seed `seed_step` past it.
+const amplitude = 0.3;
+const element_size = 1.3;
+const amplitude_falloff = 0.35;
+const size_falloff = 0.5;
+const seed_step = 31;
+
 /// What each scale's amplitude is of the recipe's. A point reads the distance to the
 /// surface the scales before left as longer than it is, so a scale reaches less far
 /// than a pass over voxels does: with these each adds the surface area the pass adds
 /// (docs/research/20261121-sphere-graph-light.md).
 const reach_gains = [scale_count]f32{ 1, 1.17, 1.55 };
-
-comptime {
-    std.debug.assert(scale_count == ProceduralCloud.pass_count);
-}
 
 /// The globals of shaders/clouds/sphere_billows.slang, named as declared there.
 pub const Global = enum { billow_scales, billow_gradient, billow_features };
@@ -52,13 +57,13 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device) (gpu.Error || std.mem.Al
         .seed_steps = @splat(0),
         .scales = undefined,
     };
-    var amplitude: f32 = ProceduralCloud.amplitude;
-    var size: f32 = ProceduralCloud.element_size;
-    for (&shared.scales, shared.seed_steps[0..scale_count], reach_gains, 0..) |*scale, *seed_step, gain, index| {
-        scale.* = .{ gain * amplitude, size, 0, 0 };
-        seed_step.* = @intCast(index * ProceduralCloud.scale_seed_step);
-        amplitude *= ProceduralCloud.amplitude_falloff;
-        size *= ProceduralCloud.size_falloff;
+    var reach: f32 = amplitude;
+    var size: f32 = element_size;
+    for (&shared.scales, shared.seed_steps[0..scale_count], reach_gains, 0..) |*scale, *step, gain, index| {
+        scale.* = .{ gain * reach, size, 0, 0 };
+        step.* = @intCast(index * seed_step);
+        reach *= amplitude_falloff;
+        size *= size_falloff;
     }
     return .{ .shared = shared, .gradient = gradient, .features = features };
 }
