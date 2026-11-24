@@ -63,13 +63,6 @@ public float3 bench_sun_direction()
     return bench_direction(frame.sun_direction.xyz);
 }
 
-// Two directions square to the sun's and to each other.
-public void sun_frame(float3 sun, out float3 across, out float3 across2)
-{
-    across = normalize(cross(sun, abs(sun.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
-    across2 = cross(sun, across);
-}
-
 // The finest voxel edge over the volumes.
 public float finest_voxel(uint count)
 {

@@ -52,9 +52,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     octaves: bool = false,
     graph_sky_scatters: bool = false,
     graph_blend_across: bool = false,
-    graph_sun_map: bool = false,
     graph_exchange_through: bool = false,
-    _: u20 = 0,
+    _: u21 = 0,
 };
 
 /// CLOUD_BENCH_VOLUMES.
@@ -88,7 +87,6 @@ pub const SphereGraphUniforms = extern struct {
     counts: [4]u32,
     grid_origin: [4]f32,
     grid_cells: [4]u32,
-    bounds: [4]f32,
 };
 
 /// Field names are those of `assets.EarthMaps.Role`.

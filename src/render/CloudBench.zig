@@ -54,7 +54,6 @@ graph_rates: BenchKernel,
 graph_deposits: BenchKernel,
 graph_sweep: BenchKernel,
 graph_lists: BenchKernel,
-graph_sun_depths: BenchKernel,
 graph_series: BenchKernel,
 graph_march: BenchKernel,
 graph: SphereGraph,
@@ -140,8 +139,6 @@ const Global = enum {
     graph_solution_target,
     graph_lists,
     graph_lists_target,
-    graph_sun_depths,
-    graph_sun_depths_target,
     graph_sun_table,
     graph_series,
     graph_series_target,
@@ -199,7 +196,6 @@ const Key = struct {
         flags.octaves = false;
         flags.graph_sky_scatters = false;
         flags.graph_blend_across = false;
-        flags.graph_sun_map = false;
         flags.graph_exchange_through = false;
         key.bench.options[2] = @bitCast(flags);
         key.bench.graph = @splat(0);
@@ -441,8 +437,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer graph_sweep.mode_kernel.deinit();
     const graph_lists: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "list_spheres", &.{});
     errdefer graph_lists.mode_kernel.deinit();
-    const graph_sun_depths: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "bake_sun_depths", &.{});
-    errdefer graph_sun_depths.mode_kernel.deinit();
     const graph_series: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "bake_series", &.{});
     errdefer graph_series.mode_kernel.deinit();
     const graph_march: BenchKernel = try .init(device, "modes/cloud_bench", "sphere_graph_main", &.{});
@@ -451,7 +445,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     defer billow_tables.deinit(gpa);
     var erosion_tables: ErosionTables = try .init(gpa);
     defer erosion_tables.deinit(gpa);
-    var graph: SphereGraph = try .init(gpa, device, (scene.CloudBench{}).graph_sun_texels.texels(), &billow_tables, &erosion_tables);
+    var graph: SphereGraph = try .init(gpa, device, &billow_tables, &erosion_tables);
     errdefer graph.deinit();
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
@@ -581,7 +575,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .graph_deposits = graph_deposits,
         .graph_sweep = graph_sweep,
         .graph_lists = graph_lists,
-        .graph_sun_depths = graph_sun_depths,
         .graph_series = graph_series,
         .graph_march = graph_march,
         .graph = graph,
@@ -618,7 +611,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky_scatters.deinit();
     mode.sky.deinit();
     mode.graph.deinit();
-    inline for (.{ "graph_march", "graph_series", "graph_sun_depths", "graph_lists", "graph_sweep", "graph_deposits", "graph_rates" }) |name| @field(mode, name).mode_kernel.deinit();
+    inline for (.{ "graph_march", "graph_series", "graph_lists", "graph_sweep", "graph_deposits", "graph_rates" }) |name| @field(mode, name).mode_kernel.deinit();
     mode.sun_bake.mode_kernel.deinit();
     mode.sky_scatters_bake.mode_kernel.deinit();
     mode.sky_view_bake.mode_kernel.deinit();
@@ -760,7 +753,7 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     const bench = &frame.cloud_bench;
     const transport = transportShare() * bench.medium[0] * bench.origin[3];
     const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
-    try graph.place(std.heap.page_allocator, mode.io.?, mode.device, clusters[0..mode.volumes.len], bench.graph[1], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through, bench.graph[3] != 0);
+    try graph.place(std.heap.page_allocator, mode.io.?, mode.device, clusters[0..mode.volumes.len], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through, bench.graph[3] != 0);
     if (!graph.series_baked) {
         try mode.dispatch(mode.graph_series, command_list, shared, frame, mode.graph_series.mode_kernel.kernel.groupCount(.{ SphereGraph.series_size[0], SphereGraph.series_size[1], 1 }));
         graph.series_baked = true;
@@ -775,21 +768,6 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     }
     graph.cold = false;
     try mode.dispatch(mode.graph_lists, command_list, shared, frame, mode.graph_lists.mode_kernel.kernel.groupCount(graph.shared.grid_cells[0..3].*));
-    if (flags.graph_sun_map) {
-        const key: SphereGraph.SunDepthsKey = .{
-            .sun_direction = frame.uniforms.sun_direction,
-            .turn = bench.turn,
-            .origin = bench.origin,
-            .extinction = bench.medium[0],
-            .volume_count = bench.volume_count[0],
-            .volumes = bench.volumes,
-            .shared = graph.shared,
-        };
-        if (graph.sun_depths_key == null or !std.meta.eql(graph.sun_depths_key.?, key)) {
-            try mode.dispatch(mode.graph_sun_depths, command_list, shared, frame, mode.graph_sun_depths.mode_kernel.kernel.groupCount(.{ counts[2], counts[2], 1 }));
-            graph.sun_depths_key = key;
-        }
-    }
 }
 
 /// Writes the sphere-graph light's solve as the last frame left it, for validation.
@@ -866,7 +844,6 @@ fn dispatch(
                 .graph_solution => .{ .buffer = mode.graph.solution[mode.graph.latest] },
                 .graph_solution_target => .{ .buffer = mode.graph.solution[mode.graph.latest ^ 1] },
                 .graph_lists, .graph_lists_target => .{ .buffer = mode.graph.lists },
-                .graph_sun_depths, .graph_sun_depths_target => .{ .texture = mode.graph.sun_depths },
                 .graph_sun_table => .{ .texture = mode.graph.sun_tables[@intFromBool(mode.graph.exchange_through)] },
                 .graph_series, .graph_series_target => .{ .texture = mode.graph.series },
             };

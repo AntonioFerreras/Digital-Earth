@@ -534,8 +534,6 @@ struct GraphMarch : IViewMarch
 {
     Light light;
     float3 dir;
-    float3 across;
-    float3 across2;
     // Of the cosine between the sun's light and the view's: `forward_single` and
     // `forward_angle`.
     float single_phase;
@@ -577,27 +575,22 @@ struct GraphMarch : IViewMarch
         float4 fluence = graph_fluence(position, transport, gradient);
         if (any(light.sun > 0.0))
         {
+            // The optical depths towards the sun and on past the step, to the volumes'
+            // ends both ways: the table reads either depth however deep.
             float2 depths;
-            if ((bench.options.z & CLOUD_BENCH_GRAPH_SUN_MAP) != 0)
-                depths = sun_depths(sun_depths_coordinate(position, light.sun_direction, across, across2));
+            float2 offsets = rng.next4().xy;
+            uint level = uint(bench.march.z);
+            uint count = bench.volume_count.x;
+            if (graph.grid_cells.w != 0)
+            {
+                float extinction = BenchVolume(0).extinction;
+                depths.x = clouds_optical_depth(position, light.sun_direction, extinction, finest_voxel(count), FLOAT_MAX, offsets.x, count);
+                depths.y = clouds_optical_depth(position, -light.sun_direction, extinction, finest_voxel(count), FLOAT_MAX, offsets.y, count);
+            }
             else
             {
-                // To the volumes' ends both ways: the table reads either depth however
-                // deep.
-                float2 offsets = rng.next4().xy;
-                uint level = uint(bench.march.z);
-                uint count = bench.volume_count.x;
-                if (graph.grid_cells.w != 0)
-                {
-                    float extinction = BenchVolume(0).extinction;
-                    depths.x = clouds_optical_depth(position, light.sun_direction, extinction, finest_voxel(count), FLOAT_MAX, offsets.x, count);
-                    depths.y = clouds_optical_depth(position, -light.sun_direction, extinction, finest_voxel(count), FLOAT_MAX, offsets.y, count);
-                }
-                else
-                {
-                    depths.x = optical_depth_volumes(position, light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.x);
-                    depths.y = optical_depth_volumes(position, -light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.y);
-                }
+                depths.x = optical_depth_volumes(position, light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.x);
+                depths.y = optical_depth_volumes(position, -light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.y);
             }
             float sun_slope = -dot(float3(gradient[0].x, gradient[1].x, gradient[2].x), light.sun_direction);
             fluence.x += sun_correction(share * depths.x, share * depths.y, fluence.x, sun_slope / transport);
@@ -641,7 +634,6 @@ void sphere_graph_main(uint3 thread: SV_DispatchThreadID)
     GraphMarch march;
     march.light = Light();
     march.dir = ray.dir;
-    sun_frame(march.light.sun_direction, march.across, march.across2);
     float cos_theta = dot(ray.dir, march.light.sun_direction);
     march.single_phase = forward_single(cos_theta);
     march.series_angle = forward_angle(cos_theta);

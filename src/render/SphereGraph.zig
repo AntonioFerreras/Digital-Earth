@@ -61,9 +61,6 @@ transport: f64,
 depth_cap: f64,
 exchange_through: bool,
 lists: gpu.Buffer,
-sun_depths: gpu.Texture,
-/// What `sun_depths` holds the bake of, where it holds one.
-sun_depths_key: ?SunDepthsKey,
 /// The sun's correction for the `walls` exchange, then for `through`.
 sun_tables: [2]gpu.Texture,
 series: gpu.Texture,
@@ -112,19 +109,6 @@ comptime {
     for (tables) |table| assert(table.len == table_nodes * table_nodes * table_nodes * table_nodes * @sizeOf(f16));
 }
 
-/// What the map of the sun's depths is baked from, beyond the volumes' data and the
-/// clouds' spheres: the sun, the bench's frame, the extinction, where the volumes lie,
-/// and the map's own extent.
-pub const SunDepthsKey = struct {
-    sun_direction: [4]f32,
-    turn: [4]f32,
-    origin: [4]f32,
-    extinction: f32,
-    volume_count: u32,
-    volumes: [uniforms.cloud_bench_volumes]uniforms.CloudBenchVolumeUniforms,
-    shared: uniforms.SphereGraphUniforms,
-};
-
 /// A procedural cloud's spheres in its own frame, and where its volume lies; where
 /// the cloud is a function of them alone, its `billows` and per sphere the coarsest's
 /// `bands`, or with `erosion`, ProceduralCloud's, no billows and ErosionTables' reach
@@ -138,7 +122,7 @@ pub const Cluster = struct {
     scale: f32,
 };
 
-pub fn init(gpa: std.mem.Allocator, device: gpu.Device, sun_texels: u32, billow_tables: *const BillowTables, erosion_tables: *const ErosionTables) (gpu.Error || std.mem.Allocator.Error)!SphereGraph {
+pub fn init(gpa: std.mem.Allocator, device: gpu.Device, billow_tables: *const BillowTables, erosion_tables: *const ErosionTables) (gpu.Error || std.mem.Allocator.Error)!SphereGraph {
     const uploaded: gpu.Buffer.Usage = .{ .shader_resource = true, .copy_destination = true };
     const written: gpu.Buffer.Usage = .{ .shader_resource = true, .unordered_access = true };
     // Read back by `save`; the unknowns are also cleared from the host.
@@ -196,8 +180,6 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, sun_texels: u32, billow_
     errdefer solution_b.deinit();
     const lists = try initBuffer(device, grid_cells_max * grid_cells_max * grid_cells_max * list_length, u32, written, "sphere graph lists");
     errdefer lists.deinit();
-    const sun_depths = try initSunDepths(device, sun_texels);
-    errdefer sun_depths.deinit();
     var sun_tables: [2]gpu.Texture = undefined;
     var uploaded_tables: usize = 0;
     errdefer for (sun_tables[0..uploaded_tables]) |table| table.deinit();
@@ -241,20 +223,17 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, sun_texels: u32, billow_
         .depth_cap = 0,
         .exchange_through = false,
         .lists = lists,
-        .sun_depths = sun_depths,
-        .sun_depths_key = null,
         .sun_tables = sun_tables,
         .series = series,
         .series_baked = false,
         .placed = undefined,
-        .shared = .{ .counts = .{ 0, 0, sun_texels, 0 }, .grid_origin = @splat(0), .grid_cells = @splat(1), .bounds = @splat(0) },
+        .shared = .{ .counts = @splat(0), .grid_origin = @splat(0), .grid_cells = @splat(1) },
     };
 }
 
 pub fn deinit(graph: *SphereGraph) void {
     graph.series.deinit();
     for (graph.sun_tables) |table| table.deinit();
-    graph.sun_depths.deinit();
     graph.lists.deinit();
     for (graph.solution) |solution| solution.deinit();
     graph.deposits.deinit();
@@ -280,18 +259,6 @@ fn initBuffer(device: gpu.Device, count: u64, comptime Element: type, usage: gpu
     return .init(device, .{ .size = count * @sizeOf(Element), .element_size = @sizeOf(Element), .usage = usage, .memory = .device, .label = label }, null);
 }
 
-fn initSunDepths(device: gpu.Device, texels: u32) gpu.Error!gpu.Texture {
-    return .init(device, .{
-        .kind = .@"3d",
-        .format = .r16_float,
-        .width = texels,
-        .height = texels,
-        .depth_or_layers = texels,
-        .usage = .{ .shader_resource = true, .unordered_access = true },
-        .label = "sphere graph sun depths",
-    });
-}
-
 /// Where the point `q` of a volume's own frame lies in the bench frame, the volume
 /// scaled by `scale` about its pivot and turned and shifted as `volume` says
 /// (shaders/shared/uniforms.slang's CloudBenchVolumeUniforms).
@@ -311,8 +278,7 @@ fn benchPosition(volume: *const uniforms.CloudBenchVolumeUniforms, scale: f32, q
 /// Places `clusters`' spheres in the bench frame and, where they have moved or the
 /// cloud's transport extinction per bench unit or the cells' cap or `exchange_through` has changed, builds
 /// their cells anew, uploads both and clears the unknowns; and sizes the grid of
-/// sphere lists and the map of the sun's depths, of `sun_texels` per axis, over the
-/// volumes' boxes. Spheres past `sphere_count_max` are left out. With `sphere_density`
+/// sphere lists over the volumes' boxes. Spheres past `sphere_count_max` are left out. With `sphere_density`
 /// the view's march reads the clouds from their spheres and billows, where every
 /// cloud is a function of them alone.
 pub fn place(
@@ -321,7 +287,6 @@ pub fn place(
     io: std.Io,
     device: gpu.Device,
     clusters: []const Cluster,
-    sun_texels: u32,
     transport: f64,
     depth_cap: f64,
     exchange_through: bool,
@@ -359,12 +324,11 @@ pub fn place(
     laps.end("cloud lists");
     const moved = count != graph.shared.counts[0] or !std.mem.eql(u8, std.mem.sliceAsBytes(placed[0..count]), std.mem.sliceAsBytes(graph.placed[0..count]));
     const rebuilt = moved or transport != graph.transport or depth_cap != graph.depth_cap or exchange_through != graph.exchange_through;
-    const resized = sun_texels != graph.shared.counts[2];
     var cell_count = graph.shared.counts[1];
     var point_count = graph.shared.counts[3];
-    // Frames in flight may still read what either replaces.
-    if (rebuilt or resized) try device.waitIdle();
     if (rebuilt) {
+        // Frames in flight may still read what the upload replaces.
+        try device.waitIdle();
         var cap = depth_cap;
         var cells = try SphereCells.build(gpa, io, placed[0..count], transport, cap, exchange_through);
         while (cells.faces.len > SphereCells.cell_count_max * faces_per_cell or cells.exchange.len > SphereCells.cell_count_max * exchanges_per_cell) {
@@ -403,18 +367,8 @@ pub fn place(
         var text: [Laps.text_len]u8 = undefined;
         log.info("{d} cells of {d} spheres, {d} faces, {d} exchanges, {d} deposit points: {s}", .{ cells.cells.len, count, cells.faces.len, cells.exchange.len, cells.points.len, laps.write(&text) });
     }
-    if (resized) {
-        const sun_depths = try initSunDepths(device, sun_texels);
-        graph.sun_depths.deinit();
-        graph.sun_depths = sun_depths;
-        graph.sun_depths_key = null;
-    }
     var extent_max: f32 = 0;
-    var diagonal_squared: f32 = 0;
-    for (low, high) |l, h| {
-        extent_max = @max(extent_max, h - l);
-        diagonal_squared += (h - l) * (h - l);
-    }
+    for (low, high) |l, h| extent_max = @max(extent_max, h - l);
     // Cells half as wide as the smallest sphere, at which the default cloud's longest
     // list takes 14 of the lists' 16 places.
     const edge = @max(0.5 * radius_min, extent_max / grid_cells_max);
@@ -422,10 +376,9 @@ pub fn place(
     for (cells[0..3], low, high) |*n, l, h| n.* = std.math.clamp(@as(u32, @intFromFloat(@ceil((h - l) / edge))), 1, grid_cells_max);
     cells[3] = @intFromBool(sphere_density and analytic);
     graph.shared = .{
-        .counts = .{ count, cell_count, sun_texels, point_count },
+        .counts = .{ count, cell_count, 0, point_count },
         .grid_origin = .{ low[0], low[1], low[2], edge },
         .grid_cells = cells,
-        .bounds = .{ 0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1]), 0.5 * (low[2] + high[2]), 0.5 * @sqrt(diagonal_squared) },
     };
 }
 
@@ -573,7 +526,6 @@ fn placeClouds(graph: *SphereGraph, gpa: std.mem.Allocator, device: gpu.Device, 
     if (lists_bytes.len > 0) try graph.cloud_lists.upload(device, 0, lists_bytes);
     graph.cloud_records = records;
     graph.cloud_placed = placed;
-    graph.sun_depths_key = null;
     return analytic;
 }
 

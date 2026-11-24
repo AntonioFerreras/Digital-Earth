@@ -324,8 +324,6 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         _ = c.ImGui_Checkbox("sphere graph cut cells", &bench.graph_cells_cut);
         if (bench.graph_cells_cut) slider("sphere graph cell depth", &bench.graph_cell_depth, ranges.bench_graph_cell_depth);
         enumCombo(scene.CloudBench.GraphDensity, "sphere graph density", &bench.graph_density);
-        enumCombo(scene.CloudBench.GraphSunDepths, "sphere graph sun depths", &bench.graph_sun_depths);
-        if (bench.graph_sun_depths == .map) enumCombo(scene.CloudBench.SunTexels, "sphere graph sun texels", &bench.graph_sun_texels);
         enumCombo(scene.CloudBench.GraphExchange, "sphere graph exchange", &bench.graph_exchange);
         enumCombo(scene.CloudBench.GraphView, "sphere graph view", &bench.graph_view);
         if (bench.graph_view == .closure) {

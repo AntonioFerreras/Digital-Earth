@@ -1,7 +1,6 @@
 // What the view's march reads of the sphere-graph light (clouds/sphere_graph.slang):
-// the solve's fluence at a point, by the grid of sphere lists; the sun's optical depths
-// there, by the map of them; the sun's correction, by its table; and the forward
-// series.
+// the solve's fluence at a point, by the grid of sphere lists; the sun's correction,
+// by its table; and the forward series.
 //
 // Importing this module declares their globals next to the solve's state's.
 
@@ -17,10 +16,6 @@ import shared.uniforms;
 // Per cell of the grid, GRAPH_LIST_LENGTH spheres, nearest first, NO_SPHERE after the
 // last: every sphere that holds a point of the cell, and the nearest to any.
 public StructuredBuffer<uint> graph_lists;
-// The optical depth from outside the clouds along the sun's light to each texel's
-// centre, over the cube about the ball `graph.bounds`: x and y across the light by
-// `sun_frame`, z along it.
-public Texture3D<float> graph_sun_depths;
 // The sun's correction over its four inputs, each on TABLE_NODES nodes: the transport
 // depths towards the sun along x and past the point along y, the solve's value along
 // z within a slab, and its slope from slab to slab.
@@ -154,23 +149,6 @@ public float4 graph_fluence(float3 pos, float transport, out float4 gradient[3])
     for (uint axis = 0; axis < 3; axis++)
         gradient[axis] /= weights;
     return fluence / weights;
-}
-
-// Where `graph_sun_depths` holds `pos`: the texture coordinate.
-public float3 sun_depths_coordinate(float3 pos, float3 sun, float3 across, float3 across2)
-{
-    float3 r = (pos - graph.bounds.xyz) / (2.0 * graph.bounds.w);
-    return float3(dot(r, across), dot(r, across2), -dot(r, sun)) + 0.5;
-}
-
-// The optical depths from `pos` towards the sun, x, and on past it along the sun's
-// light, y.
-public float2 sun_depths(float3 coordinate)
-{
-    float towards = graph_sun_depths.SampleLevel(linear_clamp, coordinate, 0.0);
-    float last = 1.0 - 0.5 / float(graph.counts.z);
-    float through = graph_sun_depths.SampleLevel(linear_clamp, float3(coordinate.xy, last), 0.0);
-    return float2(towards, max(through - towards, 0.0));
 }
 
 // What the diffusion misses of the sun's fluence, per unit irradiance, from the table

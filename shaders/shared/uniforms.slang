@@ -109,9 +109,6 @@ public static const uint CLOUD_BENCH_GRAPH_SKY_SCATTERS = 1u << 8;
 // a transport mean free path of the deepest there, instead of those that hold it
 // (clouds/sphere_light.slang's `graph_fluence`).
 public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 9;
-// The sphere-graph light's march reads the sun's optical depths from its map of them
-// instead of marching the density for each (modes/cloud_bench.slang).
-public static const uint CLOUD_BENCH_GRAPH_SUN_MAP = 1u << 10;
 
 // The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
 // in its own frame, "cloud units", turned about the vertical and shifted into the
@@ -170,11 +167,11 @@ public struct CloudBenchUniforms {
     // x: the volumes, the first of `volumes`; y: the scatter a dispatch of the sky's
     // scatters' bake works on; zw: unused.
     public uint4 volume_count;
-    // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; y: the
-    // texels per axis of its map of the sun's depths; z: the bits of the float its
-    // cells are at most across, in transport mean free paths, infinity where no sphere
-    // is cut, which the host alone reads (src/render/SphereCells.zig); w: whether the
-    // host is to have the view's march read the clouds from their spheres.
+    // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; y:
+    // unused; z: the bits of the float its cells are at most across, in transport mean
+    // free paths, infinity where no sphere is cut, which the host alone reads
+    // (src/render/SphereCells.zig); w: whether the host is to have the view's march read
+    // the clouds from their spheres.
     public uint4 graph;
     // The octaves (modes/cloud_bench.slang's `Octaves`). x: their count; y, z, w: the
     // attenuation, contribution and eccentricity attenuation each octave multiplies in.
@@ -186,8 +183,8 @@ public struct CloudBenchUniforms {
 
 // What the sphere-graph light's kernels share (clouds/sphere_graph.slang), each frame.
 public struct SphereGraphUniforms {
-    // x: the solved spheres; y: their cells; z: the texels per axis of the map of the
-    // sun's depths; w: the points the sun's deposit is measured at.
+    // x: the solved spheres; y: their cells; z: unused; w: the points the sun's deposit
+    // is measured at.
     public uint4 counts;
     // xyz: the minimum corner of the grid of sphere lists, bench frame; w: its cells'
     // edge.
@@ -195,9 +192,6 @@ public struct SphereGraphUniforms {
     // xyz: its cells per axis; w: whether the view's march reads the clouds' density
     // from their spheres and billows (clouds/sphere_density.slang), not the volumes.
     public uint4 grid_cells;
-    // xyz: the centre of the ball about the volumes' boxes, bench frame, which the map
-    // of the sun's depths spans; w: its radius.
-    public float4 bounds;
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;

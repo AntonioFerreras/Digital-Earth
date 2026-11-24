@@ -162,13 +162,6 @@ pub const CloudBench = struct {
     /// `cloud_noise` that is a function of them, `remeasured` or `eroded`; else the
     /// voxels stand in.
     graph_density: GraphDensity = .voxels,
-    /// Where its view's march takes the sun's optical depths at a step, towards the sun
-    /// and on past the step. `march`: from two marches through the density, by
-    /// `sun_march_cells`. `map`: from a map of them baked each frame, two fetches.
-    graph_sun_depths: GraphSunDepths = .march,
-    /// With `map`, the map's texels per axis, over the ball about the clouds: the sun's
-    /// shadows are as sharp as its texels.
-    graph_sun_texels: SunTexels = .@"256",
     /// How the sphere-graph light's fluence reaches the view. `rescaled`, the method's
     /// authors' way: scattered isotropically in the medium rescaled to the transport
     /// extinction, through which the view then sees a transport mean free path deep.
@@ -235,20 +228,8 @@ pub const CloudBench = struct {
     pub const GraphForwardSky = enum { scattered, smoothed };
     pub const GraphBlend = enum { across, holding };
     pub const GraphExchange = enum { through, walls };
-    pub const GraphSunDepths = enum { march, map };
     pub const GraphDensity = enum(u32) { voxels, spheres };
     pub const DiffuseLight = enum { sphere_graph, octaves };
-    /// Tagged by its multiple of 128 less one.
-    pub const SunTexels = enum(u32) {
-        @"128",
-        @"256",
-        @"384",
-        @"512",
-
-        pub fn texels(tag: SunTexels) u32 {
-            return 128 * (@backingInt(tag) + 1);
-        }
-    };
     /// Tagged by its walk level.
     pub const MarchCells = enum(u32) { @"1", @"2", @"4" };
 
@@ -343,7 +324,6 @@ pub const CloudBench = struct {
             .octaves = bench.diffuse_light == .octaves,
             .graph_sky_scatters = bench.graph_forward_sky == .scattered,
             .graph_blend_across = bench.graph_blend == .across,
-            .graph_sun_map = bench.graph_sun_depths == .map,
             .graph_exchange_through = bench.graph_exchange == .through,
         };
         return .{
@@ -355,7 +335,7 @@ pub const CloudBench = struct {
             .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
             .samples = @splat(0),
             .volume_count = @splat(0),
-            .graph = .{ bench.graph_sweeps, bench.graph_sun_texels.texels(), @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), @backingInt(bench.graph_density) },
+            .graph = .{ bench.graph_sweeps, 0, @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), @backingInt(bench.graph_density) },
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
             .atlas_texel = @splat(0),
             .volumes = @splat(std.mem.zeroes(uniforms.CloudBenchVolumeUniforms)),

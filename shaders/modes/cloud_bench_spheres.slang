@@ -6,7 +6,6 @@
 //     gather_deposits each cell's deposit, summed over its points, and the sky's light on it
 //     sweep           one block-Jacobi sweep over the cells, as many times as the frame sweeps
 //     list_spheres    the grid of sphere lists the view's march reads the solve by
-//     bake_sun_depths the sun's optical depth through the density
 //
 // A cell's equations, one per monomial of its field, balance the light deposited in it
 // against what diffuses through its volume, what passes the faces it shares with the
@@ -50,8 +49,6 @@ StructuredBuffer<float4> graph_exchange;
 RWStructuredBuffer<float4> graph_deposits_target;
 RWStructuredBuffer<float4> graph_solution_target;
 RWStructuredBuffer<uint> graph_lists_target;
-[format("r16f")]
-RWTexture3D<float> graph_sun_depths_target;
 [format("r32f")]
 RWTexture2D<float> graph_series_target;
 
@@ -257,78 +254,6 @@ void list_spheres(uint3 thread: SV_DispatchThreadID)
     uint first = GRAPH_LIST_LENGTH * (thread.x + cells.x * (thread.y + cells.y * thread.z));
     for (uint slot = 0; slot < GRAPH_LIST_LENGTH; slot++)
         graph_lists_target[first + slot] = slot < length ? members[slot] : NO_SPHERE;
-}
-
-// A column of the map, from the sun's side on: each texel's depth is the one before's
-// plus the density between their centres, in steps of a finest voxel at most. The
-// density is the volumes', or the clouds' from their spheres where the view's march
-// reads them so.
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void bake_sun_depths(uint3 thread: SV_DispatchThreadID)
-{
-    uint texels = graph.counts.z;
-    if (any(thread.xy >= texels))
-        return;
-    uint count = bench.volume_count.x;
-    float3 sun = bench_sun_direction();
-    float3 across;
-    float3 across2;
-    sun_frame(sun, across, across2);
-    float side = 2.0 * graph.bounds.w;
-    float2 offset = (float2(thread.xy) + 0.5) / float(texels) - 0.5;
-    float3 start = graph.bounds.xyz + side * (offset.x * across + offset.y * across2 + 0.5 * sun);
-    float slice = side / float(texels);
-    uint steps = uint(ceil(slice / finest_voxel(count)));
-    float dt = slice / float(steps);
-    // Where the column crosses each volume's box.
-    float2 spans[CLOUD_BENCH_VOLUMES];
-    for (uint index = 0; index < count; index++)
-    {
-        BenchVolume volume = BenchVolume(index);
-        spans[index] = volume.box_range(volume.local(start), volume.local_direction(-sun));
-    }
-    float depth = 0.0;
-    graph_sun_depths_target[uint3(thread.xy, 0)] = 0.0;
-    if (graph.grid_cells.w != 0)
-    {
-        // Where the density is the same for a way, that way at once, and every texel
-        // it passes takes its depth from along it.
-        float extinction = BenchVolume(0).extinction;
-        float t = 0.5 * slice;
-        uint z = 1;
-        while (z < texels)
-        {
-            float2 read = clouds_reading(start - (t + 0.5 * dt) * sun, count);
-            float covered = max(dt, 0.5 * dt + read.y);
-            for (float taken = (float(z) + 0.5) * slice; z < texels && taken <= t + covered; taken += slice)
-            {
-                graph_sun_depths_target[uint3(thread.xy, z)] = depth + extinction * read.x * (taken - t);
-                z++;
-            }
-            depth += extinction * read.x * covered;
-            t += covered;
-        }
-        return;
-    }
-    for (uint z = 1; z < texels; z++)
-    {
-        for (uint step = 0; step < steps; step++)
-        {
-            float t = (float(z) - 0.5) * slice + (float(step) + 0.5) * dt;
-            for (uint index = 0; index < count; index++)
-            {
-                if (t < spans[index].x || t >= spans[index].y)
-                    continue;
-                BenchVolume volume = BenchVolume(index);
-                float3 q = volume.local(start - t * sun);
-                // As the view's march skips cells that hold none.
-                if (volume.contains(q) && volume.majorant(uint3((q - volume.grid_min) / volume.cell_length), 0) > 0.0)
-                    depth += volume.extinction_at(q) * dt;
-            }
-        }
-        graph_sun_depths_target[uint3(thread.xy, z)] = depth;
-    }
 }
 
 // Texel `thread` of `graph_series`: the forward series from its second term on, the
