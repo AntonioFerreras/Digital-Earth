@@ -144,12 +144,6 @@ public float cloud_phase_broad_mean_cosine(bool reduce_peak)
     return draine_mean_cosine(fit.g_draine, fit.alpha_draine);
 }
 
-public float3 sample_cloud_phase_broad(float3 u, float3 view, bool reduce_peak)
-{
-    CloudPhaseFit fit = cloud_phase_fit(reduce_peak);
-    return sample_draine_phase(u.yz, view, fit.g_draine, fit.alpha_draine);
-}
-
 public float cloud_phase(float cos_theta, bool reduce_peak)
 {
     return cloud_phase_fit(reduce_peak).evaluate(cos_theta);

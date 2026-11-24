@@ -116,9 +116,9 @@ public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 9;
 // whose own frame it holds unturned.
 public static const uint CLOUD_BENCH_VOLUMES = 4;
 
-// A volume's grid and where its data starts in the shared textures. A
-// position q of the volume's frame lies at R (q - p) + p + shift in the bench frame,
-// R turning by `turn` about the vertical through its pivot p.
+// A volume's grid and where its data starts in the shared textures. A position q of
+// the volume's frame lies at R (q - p) + p + shift in the bench frame, R turning by
+// `turn` about the vertical through its pivot p.
 public struct CloudBenchVolumeUniforms {
     // xyz: the shift; w: the most density it holds, past which its own is clipped.
     public float4 shift;

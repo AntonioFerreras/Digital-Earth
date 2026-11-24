@@ -5,7 +5,6 @@ module spherical_harmonics;
 
 public static const uint SH2_COUNT = 9;
 public static const uint SH3_COUNT = 16;
-public static const uint SH5_COUNT = 36;
 
 // sqrt((2 l + 1) / 4 pi (l - m)! / (l + m)!), and sqrt 2 more for m > 0, at index
 // l (l + 1) / 2 + m.
