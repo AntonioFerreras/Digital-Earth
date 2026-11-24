@@ -1,24 +1,25 @@
-// Grows the clouds' spheres (src/render/clouds/Spheres.zig), a thread to a cloud, from
-// its seed alone: two rows of large spheres, lobes on them, a tower with its own
+// Makes the clouds' spheres each frame (src/render/clouds/Spheres.zig,
+// clouds/sphere_pool.slang): `grow` grows them, and `measure_sun` then fills each
+// sphere's table of the cloud between it and the sun.
+//
+// `grow` runs a thread to a cloud, from its seed alone: two rows of large spheres, lobes on them, a tower with its own
 // lobes, then small and tiny spheres over the surface, each attached to the surface of
 // one grown before it, its parent, and kept where enough of it sticks out of the
 // cluster. A seed's cloud is the same on every device up to the last bits of its
 // sines: the generator is xoshiro256++ seeded by splitmix64, read as Zig's
 // std.Random reads it.
 
+import clouds.bench_volume;
 import clouds.cloud_record;
+import clouds.sphere_pool;
 import common.constants;
+import common.geometry;
 
-struct GrowUniforms
-{
-    // x: the clouds.
-    uint4 counts;
-};
-
-ConstantBuffer<GrowUniforms> growth;
 StructuredBuffer<CloudRecord> cloud_records;
 RWStructuredBuffer<float4> cloud_spheres_target;
 RWStructuredBuffer<uint> cloud_parents_target;
+RWStructuredBuffer<uint> cloud_sizes_target;
+RWStructuredBuffer<float> sun_tables_target;
 
 // How far out of its parent a new sphere's centre lies, in the parent's radii.
 static const float ATTACHMENT = 0.95;
@@ -122,11 +123,15 @@ struct Cluster
 {
     uint first;
     uint count;
+    // The spheres it grows at most.
+    uint limit;
     Random random;
 
     [mutating]
     void add(float4 sphere, uint parent)
     {
+        if (count == limit)
+            return;
         cloud_spheres_target[first + count] = sphere;
         cloud_parents_target[first + count] = parent;
         count++;
@@ -159,7 +164,7 @@ struct Cluster
     void grow(uint wanted, float2 radii, float cos_min, float exposed_min, uint2 parents)
     {
         uint left = wanted;
-        for (uint tries = 0; left > 0 && tries < TRIES_MAX && count < CLOUD_SPHERES_MAX; tries++)
+        for (uint tries = 0; left > 0 && tries < TRIES_MAX && count < limit; tries++)
         {
             uint parent = parents.y > 0 ? parents.x + random.below(parents.y) : random.below(count);
             float4 on = cloud_spheres_target[first + parent];
@@ -292,10 +297,10 @@ struct Cluster
 [numthreads(1, 1, 1)]
 void grow(uint3 thread: SV_DispatchThreadID)
 {
-    if (thread.x >= growth.counts.x)
+    if (thread.x >= pool.counts.x)
         return;
     CloudRecord record = cloud_records[thread.x];
-    Cluster cluster = { CLOUD_SPHERES_MAX * thread.x, 0, Random(uint64_t(record.seed.x)) };
+    Cluster cluster = { CLOUD_SPHERES_MAX * thread.x, 0, min(record.seed.y, CLOUD_SPHERES_MAX), Random(uint64_t(record.seed.x)) };
     for (uint row = 0; row < 2; row++)
     {
         float z = row == 0 ? -0.9 : 0.9;
@@ -327,4 +332,55 @@ void grow(uint3 thread: SV_DispatchThreadID)
         if (k >= cluster.count)
             cloud_parents_target[cluster.first + k] = NO_PARENT;
     }
+    cloud_sizes_target[thread.x] = cluster.count;
+}
+
+// A thread to a line of a sphere's table: the length of the cloud's spheres' union
+// along the line from where it leaves the sphere, the stretches it spends in each
+// merged from the nearest on. Other clouds do not shade it yet.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void measure_sun(uint3 thread: SV_DispatchThreadID)
+{
+    uint side = pool.counts.y;
+    uint lines = side * side;
+    uint entry = thread_index(thread);
+    uint index = entry / lines;
+    if (!sphere_grown(index))
+        return;
+    uint line = entry % lines;
+    float4 sphere = cloud_spheres[index];
+    SunFrame frame = SunFrame(bench_sun_direction());
+    float2 across = ((float2(line % side, line / side) + 0.5) / float(side) * 2.0 - 1.0) * sphere.w;
+    float half = sqrt(max(sphere.w * sphere.w - dot(across, across), 0.0));
+    float3 from = sphere.xyz + across.x * frame.right + across.y * frame.up + half * frame.sun;
+    uint cloud = index / CLOUD_SPHERES_MAX;
+    uint first = cloud * CLOUD_SPHERES_MAX;
+    uint size = cloud_sizes[cloud];
+    float reach = 0.0;
+    float chord = 0.0;
+    for (uint merged = 0; merged < size; merged++)
+    {
+        float start = FLOAT_MAX;
+        float stop = 0.0;
+        for (uint k = 0; k < size; k++)
+        {
+            float4 other = cloud_spheres[first + k];
+            float2 hit = ray_sphere(from - other.xyz, frame.sun, other.w);
+            // A miss lies behind as well.
+            if (hit.y <= reach)
+                continue;
+            float begin = max(hit.x, reach);
+            if (begin < start || (begin == start && hit.y > stop))
+            {
+                start = begin;
+                stop = hit.y;
+            }
+        }
+        if (start == FLOAT_MAX)
+            break;
+        chord += stop - start;
+        reach = stop;
+    }
+    sun_tables_target[entry] = chord;
 }

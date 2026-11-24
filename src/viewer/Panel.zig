@@ -320,6 +320,7 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     logSlider("view step max voxels", &bench.view_step_max_voxels, ranges.bench_view_step_max_voxels);
     slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
+    enumCombo(scene.CloudBench.Density, "density", &bench.density);
     enumCombo(scene.CloudBench.DiffuseLight, "diffuse light", &bench.diffuse_light);
     if (bench.diffuse_light == .sphere_graph) {
         const sweeps_min: u32 = @intFromFloat(ranges.bench_graph_sweeps.min);

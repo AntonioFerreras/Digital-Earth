@@ -15,7 +15,10 @@
 //! each frame on from where the last left its unknowns
 //! (shaders/modes/cloud_bench_spheres.slang), read by the spheres that the cascades
 //! about the camera list per brick (clouds/Cascades.zig); or from the octaves, which
-//! bake and solve nothing.
+//! bake and solve nothing. With `scene.CloudBench.density = .spheres` the approximation
+//! reads no volume: each frame grows the clouds' spheres from their records
+//! (clouds/Spheres.zig), lists them in the cells of the view (clouds/ViewCells.zig)
+//! and marches their union.
 
 const std = @import("std");
 const gpu = @import("../gpu.zig");
@@ -28,6 +31,8 @@ const MultipleScatteringLut = @import("MultipleScatteringLut.zig");
 const SphereGraph = @import("clouds/SphereGraph.zig");
 const Cascades = @import("clouds/Cascades.zig");
 const CloudShape = @import("clouds/CloudShape.zig");
+const Spheres = @import("clouds/Spheres.zig");
+const ViewCells = @import("clouds/ViewCells.zig");
 const BlueNoise = @import("BlueNoise.zig");
 const GpuLaps = @import("GpuLaps.zig");
 const Renderer = @import("Renderer.zig");
@@ -52,6 +57,11 @@ graph: SphereGraph,
 graph_march: Kernel,
 /// The cascades the march finds a point's spheres by.
 cascades: Cascades,
+/// The clouds as each frame makes them, the view's cells that list them, and the march
+/// that reads them there.
+spheres: Spheres,
+view_cells: ViewCells,
+sphere_march: Kernel,
 sky: gpu.Texture,
 /// The sky as the droplets' scatters blur it, a slice per count, as of
 /// `sky_scatters_key`: baked only while the sphere-graph light's view reads it.
@@ -90,6 +100,7 @@ approximation_key: ?struct {
     flags: ?u32,
     graph: ?[4]u32,
     octaves: ?[4]f32,
+    sphere_density: bool,
 },
 
 /// The bench's globals that a kernel may declare, named as in the shaders.
@@ -112,21 +123,46 @@ const Global = enum {
     cloud_shadow_map,
 };
 const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
-const binding_count_max = std.enums.values(Global).len + std.enums.values(SphereGraph.Global).len + std.enums.values(Cascades.Global).len;
+const binding_count_max = std.enums.values(Global).len + std.enums.values(SphereGraph.Global).len + std.enums.values(Cascades.Global).len +
+    std.enums.values(Spheres.Global).len + std.enums.values(ViewCells.Global).len;
 
 /// The cascades of sphere lists: bricks of 32 m, 128 an axis, so that the first reaches
 /// 2 km from the camera and the seventh 131 km.
 const cascade_settings: Cascades.Settings = .{ .bricks = 128, .count = 7, .edge = 3.2, .list_capacity = 1 << 21 };
 
-/// Where a kernel declares the bench's globals, the sphere-graph light's and the
-/// cascades'.
+/// A sphere's sun table has this many lines a side: 64 lines a sphere are what the
+/// sun's deposit was measured to need (docs/research/20261124-sphere-light-scaling.md).
+const sun_side = 8;
+
+/// The view's cells: tiles of 16 pixels, their slices from half the smallest sphere's
+/// radius, 6.5 m, out to where a cloud top 10 km up sinks below the horizon of a
+/// camera as high, 700 km, each slice a fifth deeper than the one before.
+const view_cell_settings: ViewCells.Settings = .{
+    .tile = 16,
+    .slices = 64,
+    .near = 0.65,
+    .far = 70e3,
+    .frame_max = .{ 3840, 2160 },
+    .list_capacity = 1 << 22,
+};
+
+/// Where a kernel declares the bench's globals, the sphere-graph light's, the
+/// cascades', the sphere pool's and the view cells'.
 const Globals = struct {
     bench: Params,
     graph: SphereGraph.Params,
     cascades: Cascades.Params,
+    spheres: Spheres.Params,
+    view_cells: ViewCells.Params,
 
     fn find(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Globals {
-        return .{ .bench = try findParams(kernel), .graph = try SphereGraph.findParams(kernel), .cascades = try Cascades.findParams(kernel) };
+        return .{
+            .bench = try findParams(kernel),
+            .graph = try SphereGraph.findParams(kernel),
+            .cascades = try Cascades.findParams(kernel),
+            .spheres = try Spheres.findParams(kernel),
+            .view_cells = try ViewCells.findParams(kernel),
+        };
     }
 };
 
@@ -216,6 +252,7 @@ const Key = struct {
         flags.graph_sky_scatters = false;
         flags.graph_blend_across = false;
         flags.graph_exchange_through = false;
+        flags.sphere_density = false;
         key.bench.options[2] = @bitCast(flags);
         key.bench.graph = @splat(0);
         key.bench.octaves = @splat(0);
@@ -275,6 +312,27 @@ const Volume = struct {
                 .firsts = @splat(0),
             },
             .spheres = cluster.spheres,
+        };
+    }
+
+    /// The cloud as the sphere pool grows it, where the volume is placed: a sphere q of
+    /// the recipe lies at the pivot's place plus the placement's scale and turn of
+    /// q's offset from the pivot.
+    fn record(volume: *const Volume, source: Renderer.CloudSource) Spheres.Record {
+        const placed = volume.uniforms;
+        const pivot = [3]f32{ placed.turn[2], placed.grid_min[1], placed.turn[3] };
+        const s = volume.scale;
+        const c = placed.turn[0];
+        const n = placed.turn[1];
+        return .{
+            .place = .{
+                pivot[0] + placed.shift[0] - s * (c * pivot[0] + n * pivot[2]),
+                pivot[1] + placed.shift[1] - s * pivot[1],
+                pivot[2] + placed.shift[2] - s * (c * pivot[2] - n * pivot[0]),
+                s * ProceduralCloud.unit,
+            },
+            .turn = .{ c, n, source.gap, 0 },
+            .seed = .{ source.seed, Spheres.cloud_spheres_max, 0, 0 },
         };
     }
 
@@ -366,6 +424,12 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer graph.deinit();
     var cascades: Cascades = try .init(device, cascade_settings);
     errdefer cascades.deinit();
+    const sphere_march: Kernel = try .init(device, "modes/cloud_bench", "spheres_main", &.{});
+    errdefer sphere_march.deinit();
+    const spheres: Spheres = try .init(device, sun_side);
+    errdefer spheres.deinit();
+    const view_cells: ViewCells = try .init(device, view_cell_settings);
+    errdefer view_cells.deinit();
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
 
@@ -481,6 +545,9 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .graph_march = graph_march,
         .graph = graph,
         .cascades = cascades,
+        .spheres = spheres,
+        .view_cells = view_cells,
+        .sphere_march = sphere_march,
         .sky = sky,
         .sky_scatters = sky_scatters_texture,
         .sky_scatters_key = null,
@@ -514,6 +581,9 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sun.deinit();
     mode.sky_scatters.deinit();
     mode.sky.deinit();
+    mode.view_cells.deinit();
+    mode.spheres.deinit();
+    mode.sphere_march.deinit();
     mode.cascades.deinit();
     mode.graph.deinit();
     mode.graph_march.deinit();
@@ -588,7 +658,18 @@ pub fn record(
     const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     const bounce_limit = frame.cloud_bench.options[1];
     const diffuse_on = bounce_limit > 1 and view != .reference;
-    const graph_on = diffuse_on and flags.sphere_graph and mode.volumes.len > 0;
+    const spheres_on = flags.sphere_density and view != .reference and mode.volumes.len > 0;
+    // The sphere-graph light does not read the frame's spheres yet.
+    const graph_on = diffuse_on and flags.sphere_graph and mode.volumes.len > 0 and !spheres_on;
+    if (spheres_on) {
+        var records: [volume_count]Spheres.Record = undefined;
+        for (mode.volumes, records[0..mode.volumes.len]) |*volume, *cloud| cloud.* = volume.record(shared.cloud_volumes[volume.slot].?);
+        try mode.spheres.place(shared.device, records[0..mode.volumes.len]);
+        mode.view_cells.fit(size);
+        const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
+        try mode.spheres.make(run);
+        try mode.view_cells.list(run, mode.spheres.poolThreads());
+    }
     if (graph_on) {
         var clusters: [volume_count]SphereGraph.Cluster = undefined;
         var reach: f32 = 0;
@@ -615,7 +696,8 @@ pub fn record(
         .scene = frame.scene,
         .flags = if (diffuse_on) frame.cloud_bench.options[2] else null,
         .graph = if (graph_on) frame.cloud_bench.graph else null,
-        .octaves = if (diffuse_on and flags.octaves) frame.cloud_bench.octaves else null,
+        .octaves = if (diffuse_on and (flags.octaves or spheres_on)) frame.cloud_bench.octaves else null,
+        .sphere_density = spheres_on,
     };
     if (mode.approximation_key == null or !std.meta.eql(mode.approximation_key.?, approximation_key)) {
         accumulations.approximation_samples = 0;
@@ -630,7 +712,8 @@ pub fn record(
     }
     if (view != .reference) {
         bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
-        try mode.dispatch(if (graph_on) mode.graph_march else mode.approximation, command_list, shared, &bench_frame, pixel_groups);
+        const march = if (spheres_on) mode.sphere_march else if (graph_on) mode.graph_march else mode.approximation;
+        try mode.dispatch(march, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, "march");
         accumulations.approximation_samples += 1;
     }
@@ -718,6 +801,12 @@ fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, b
     }
     inline for (comptime std.enums.values(Cascades.Global)) |global| {
         if (kernel.globals.cascades.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.cascades.resource(global) });
+    }
+    inline for (comptime std.enums.values(Spheres.Global)) |global| {
+        if (kernel.globals.spheres.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.spheres.resource(global) });
+    }
+    inline for (comptime std.enums.values(ViewCells.Global)) |global| {
+        if (kernel.globals.view_cells.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.view_cells.resource(global) });
     }
     return bindings.items;
 }

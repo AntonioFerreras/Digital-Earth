@@ -10,7 +10,10 @@ import atmosphere.phase;
 import clouds.bench_volume;
 import clouds.sphere_graph;
 import clouds.sphere_light;
+import clouds.sphere_pool;
+import clouds.view_cells;
 import common.constants;
+import common.geometry;
 import common.rng;
 import common.sampling;
 import common.spherical_harmonics;
@@ -489,6 +492,155 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     march.radiance = 0.0;
     march.transmittance = 1.0;
     march_view(march, pos, dir, phase, count, ray.s.rng);
+    float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
+    float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
+    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
+}
+
+// The march along the view through the clouds as their spheres (`spheres_main`): what
+// it has gathered so far, and what each step adds.
+struct SphereMarch
+{
+    Light light;
+    bool sun_shines;
+    float single_phase;
+    Octaves octaves;
+    float3 radiance;
+    float transmittance;
+
+    bool active()
+    {
+        return transmittance > bench.medium.z;
+    }
+
+    float depth()
+    {
+        return -log(transmittance);
+    }
+
+    // A step of length `dt` and extinction `extinction` > 0, at optical depths
+    // `sun_depth` from the sun and `sky_depth` from the cloud's surface.
+    [mutating]
+    void step(float extinction, float dt, float sun_depth, float sky_depth)
+    {
+        float step_depth = extinction * dt;
+        float weight = extinction * transmittance * step_integral(step_depth) * dt;
+        if (octaves.count > 0)
+        {
+            if (sun_shines)
+                radiance += weight * light.sun * octaves.sun_light(sun_depth);
+            if (light.sky)
+                radiance += weight * octaves.sky_light(sky_depth);
+        }
+        else if (sun_shines)
+            radiance += weight * light.sun * single_phase * exp(-sun_depth);
+        transmittance *= exp(-step_depth);
+    }
+};
+
+// The spheres of a cell that one ray's march holds at a time; the rest of a longer
+// list go unseen.
+static const uint HITS_MAX = 16;
+// The union's surface fades over the edge of a voxel of the volumes, which the
+// reference reads, so that the two show one cloud.
+static const float SURFACE_BLUR = 0.2;
+// A step's optical depth where the view has attenuated by none, as the volumes'
+// march paces its own.
+static const float STEP_DEPTH = 0.25;
+
+// The clouds as the union of their spheres (clouds/sphere_pool.slang), with no
+// volume: the ray walks its tile's cells (clouds/view_cells.slang) from the nearest
+// out, and within each marches the stretch its spheres cover. A step's density is the
+// union's, its optical depth from the sun the tables' of the spheres that hold it,
+// weighted by how deep each holds it.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void spheres_main(uint3 thread: SV_DispatchThreadID)
+{
+    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    if (!ray.s.valid)
+        return;
+    float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    SphereMarch march;
+    march.light = Light();
+    march.sun_shines = any(march.light.sun > 0.0);
+    march.single_phase = cloud_phase(dot(ray.dir, march.light.sun_direction), false);
+    march.octaves = Octaves(ray.dir, march.light, march.single_phase, bench.options.y > 1);
+    march.radiance = 0.0;
+    march.transmittance = 1.0;
+    SunFrame sun_frame = SunFrame(march.light.sun_direction);
+    float extinction = bench.medium.x * bench.origin.w;
+    float spread = ray.s.pixel_spread();
+    uint2 tile = ray.s.pixel / cells.size.w;
+    for (uint slice = 0; slice < cells.size.z && march.active(); slice++)
+    {
+        CellList list = CellList(cell_index(tile, slice));
+        if (list.count == 0)
+            continue;
+        float2 span = slice_span(slice);
+        // No finer than a pixel shows there.
+        float blur = max(SURFACE_BLUR, span.x * spread);
+        uint indices[HITS_MAX];
+        float4 spheres[HITS_MAX];
+        uint count = 0;
+        float start = span.y;
+        float stop = span.x;
+        for (uint k = 0; k < list.count && count < HITS_MAX; k++)
+        {
+            uint index = view_lists[list.first + k];
+            float4 sphere = cloud_spheres[index];
+            float2 hit = ray_sphere(ray.pos - sphere.xyz, ray.dir, sphere.w + 0.5 * blur);
+            if (hit.y <= span.x || hit.x >= span.y)
+                continue;
+            start = min(start, max(hit.x, span.x));
+            stop = max(stop, min(hit.y, span.y));
+            indices[count] = index;
+            spheres[count] = sphere;
+            count++;
+        }
+        float t = start;
+        while (t < stop && march.active())
+        {
+            float dt = min(max(STEP_DEPTH * (1.0 + march.depth()) / extinction, t * spread), stop - t);
+            float3 pos = ray.pos + (t + phase * dt) * ray.dir;
+            // How deep the union holds the point, and by which sphere.
+            float deepest = -FLOAT_MAX;
+            uint holder = 0;
+            float chord = 0.0;
+            float weight = 0.0;
+            for (uint h = 0; h < count; h++)
+            {
+                float held = spheres[h].w - distance(pos, spheres[h].xyz);
+                if (held > deepest)
+                {
+                    deepest = held;
+                    holder = h;
+                }
+                if (held > 0.0 && march.sun_shines)
+                {
+                    chord += held * sun_chord(indices[h], spheres[h], pos, sun_frame);
+                    weight += held;
+                }
+            }
+            float next = t + dt;
+            if (deepest > -0.5 * blur)
+            {
+                if (weight == 0.0 && march.sun_shines)
+                {
+                    chord = sun_chord(indices[holder], spheres[holder], pos, sun_frame);
+                    weight = 1.0;
+                }
+                float density = saturate(0.5 + deepest / blur);
+                march.step(extinction * density, dt, weight > 0.0 ? extinction * chord / weight : 0.0, extinction * max(deepest, 0.0));
+            }
+            else
+                // Nothing lies nearer than the nearest of the ray's spheres.
+                next = max(next, t - deepest - 0.5 * blur);
+            if (!(next > t))
+                break;
+            t = next;
+        }
+    }
     float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);

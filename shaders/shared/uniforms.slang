@@ -113,6 +113,9 @@ public static const uint CLOUD_BENCH_GRAPH_BLEND_ACROSS = 1u << 9;
 // what the medium along the ray inside it emits; clear where it ends on the first, as
 // on a wall (modes/cloud_cells.slang).
 public static const uint CLOUD_BENCH_GRAPH_EXCHANGE_THROUGH = 1u << 10;
+// The approximation reads the clouds from their spheres, grown, listed and lit anew
+// each frame, in place of the volumes.
+public static const uint CLOUD_BENCH_SPHERE_DENSITY = 1u << 11;
 
 // The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
 // in its own frame, "cloud units", turned about the vertical and shifted into the
@@ -190,6 +193,24 @@ public struct SphereGraphUniforms {
     // The room of the lists the cells' kernels fill: x the neighbours', y the faces', z
     // the exchanges'.
     public uint4 capacities;
+};
+
+// The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).
+public struct SpherePoolUniforms {
+    // x: the clouds; y: the sun's lines along a side of a sphere's table; zw: unused.
+    public uint4 counts;
+};
+
+// The cells of the view that list the spheres a ray may meet (clouds/view_cells.slang).
+public struct ViewCellsUniforms {
+    // x, y: the tiles across and up the frame; z: the slices along a ray; w: the pixels
+    // along a tile's side.
+    public uint4 size;
+    // x: where the first slice ends along a ray, bench units; y: the log of how many
+    // times farther each later slice ends than it starts; zw: unused.
+    public float4 slices;
+    // x: the spheres the lists have room for; yzw: unused.
+    public uint4 room;
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;

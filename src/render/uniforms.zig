@@ -53,7 +53,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     graph_sky_scatters: bool = false,
     graph_blend_across: bool = false,
     graph_exchange_through: bool = false,
-    _: u21 = 0,
+    sphere_density: bool = false,
+    _: u20 = 0,
 };
 
 /// CLOUD_BENCH_VOLUMES.
@@ -81,6 +82,16 @@ pub const CloudBenchUniforms = extern struct {
     octaves: [4]f32,
     atlas_texel: [4]f32,
     volumes: [cloud_bench_volumes]CloudBenchVolumeUniforms,
+};
+
+pub const SpherePoolUniforms = extern struct {
+    counts: [4]u32,
+};
+
+pub const ViewCellsUniforms = extern struct {
+    size: [4]u32,
+    slices: [4]f32,
+    room: [4]u32,
 };
 
 pub const SphereGraphUniforms = extern struct {

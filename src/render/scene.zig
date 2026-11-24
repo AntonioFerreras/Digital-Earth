@@ -127,6 +127,12 @@ pub const CloudBench = struct {
     sky: bool = true,
     /// Scattering in the dense core goes on for thousands of bounces.
     bounce_limit: u32 = 4096,
+    /// What the approximation reads the clouds from. `voxels`: the volumes the
+    /// reference reads. `spheres`: the union of the clouds' spheres, which every frame
+    /// grows from the clouds' seeds, lists in the cells of the view and marches, with
+    /// no volume and nothing kept from the frame before; it has no billows yet and
+    /// takes the `octaves` light.
+    density: Density = .voxels,
     /// Where the approximation takes its light past the sun's single scattering.
     /// `sphere_graph` takes all its light, the sun's beam too, from a diffusion solve
     /// over the spheres of the clouds, swept on each frame
@@ -227,6 +233,7 @@ pub const CloudBench = struct {
     pub const GraphBlend = enum { across, holding };
     pub const GraphExchange = enum { through, walls };
     pub const DiffuseLight = enum { sphere_graph, octaves };
+    pub const Density = enum { voxels, spheres };
     /// Tagged by its walk level.
     pub const MarchCells = enum(u32) { @"1", @"2", @"4" };
 
@@ -324,6 +331,7 @@ pub const CloudBench = struct {
             .graph_sky_scatters = bench.graph_forward_sky == .scattered,
             .graph_blend_across = bench.graph_blend == .across,
             .graph_exchange_through = bench.graph_exchange == .through,
+            .sphere_density = bench.density == .spheres,
         };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },

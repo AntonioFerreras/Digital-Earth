@@ -17,6 +17,15 @@ public struct CloudRecord
     // x, y: the cosine and the sine of its turn about the vertical; z: the air its two
     // parts keep between them, in recipe units, or zero for a cloud left whole.
     public float4 turn;
-    // x: its seed.
+    // x: its seed; y: the spheres it grows at most, the recipe's first, largest ones.
     public uint4 seed;
 };
+
+// Kernels a thread to more elements than one row of a dispatch holds lay them out in
+// rows of this many.
+public static const uint THREAD_ROW = 1u << 16;
+
+public uint thread_index(uint3 thread)
+{
+    return thread.y * THREAD_ROW + thread.x;
+}
