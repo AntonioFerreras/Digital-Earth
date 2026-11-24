@@ -52,6 +52,7 @@ typedef struct en_kernel en_kernel;
 typedef struct en_cmd en_cmd;
 typedef struct en_surface en_surface;
 typedef struct en_fence en_fence;
+typedef struct en_timer en_timer;
 
 /* ---------------------------------------------------------------- device */
 
@@ -80,6 +81,8 @@ typedef struct en_device_info {
     uint32_t max_texture_array_layers;
     /* Nonzero when rgba32f textures support linear filtering. */
     uint32_t rgba32f_filterable;
+    /* Ticks of an en_timer's stamps per second; 0 where the device has no timers. */
+    uint64_t timestamp_frequency;
 } en_device_info;
 
 EN_API en_status en_device_create(const en_device_desc *desc, en_device **out);
@@ -102,6 +105,7 @@ enum {
     EN_BUFFER_UNORDERED_ACCESS = 1u << 2,
     EN_BUFFER_COPY_SOURCE = 1u << 3,
     EN_BUFFER_COPY_DESTINATION = 1u << 4,
+    EN_BUFFER_INDIRECT_ARGUMENTS = 1u << 5,
 };
 
 typedef struct en_buffer_desc {
@@ -257,6 +261,16 @@ EN_API en_status en_fence_value(en_fence *fence, uint64_t *out);
 /* Blocking: waits until the fence reaches `value`. */
 EN_API en_status en_fence_wait(en_device *device, en_fence *fence, uint64_t value);
 
+/* ---------------------------------------------------------------- timers */
+
+/* `count` stamps of the GPU's clock, each written by en_cmd_timestamp as its list runs. */
+EN_API en_status en_timer_create(en_device *device, uint32_t count, en_timer **out);
+EN_API void en_timer_destroy(en_timer *timer);
+/* Never blocks: `*ready` is nonzero once the work that last stamped each of the `count`
+ * stamps from `first` has completed, and `ticks` then holds them. */
+EN_API en_status en_timer_read(en_timer *timer, uint32_t first, uint32_t count,
+                               uint64_t *ticks, uint32_t *ready);
+
 /* ---------------------------------------------------------------- commands */
 
 typedef enum en_binding_kind {
@@ -289,6 +303,14 @@ EN_API en_status en_cmd_begin(en_device *device, en_cmd **out);
 EN_API en_status en_cmd_dispatch(en_cmd *cmd, en_kernel *kernel, const en_binding *bindings,
                                  uint32_t binding_count, uint32_t groups_x, uint32_t groups_y,
                                  uint32_t groups_z);
+/* As en_cmd_dispatch, with the group counts read on the GPU: three uint32 of `arguments`
+ * from `offset`, as the list's work so far has left them. `arguments` needs
+ * EN_BUFFER_INDIRECT_ARGUMENTS. */
+EN_API en_status en_cmd_dispatch_indirect(en_cmd *cmd, en_kernel *kernel,
+                                          const en_binding *bindings, uint32_t binding_count,
+                                          en_buffer *arguments, uint64_t offset);
+/* Stamps the GPU's clock into `timer`'s stamp `index` once the list's commands so far ran. */
+EN_API en_status en_cmd_timestamp(en_cmd *cmd, en_timer *timer, uint32_t index);
 /* Copies `size` bytes between buffers, ordered with the list's other commands. */
 EN_API en_status en_cmd_copy_buffer(en_cmd *cmd, en_buffer *dst, uint64_t dst_offset,
                                     en_buffer *src, uint64_t src_offset, uint64_t size);

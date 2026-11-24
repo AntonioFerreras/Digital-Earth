@@ -16,6 +16,7 @@ pub const NeuralMode = @import("render/NeuralMode.zig");
 pub const GpuNetwork = @import("render/GpuNetwork.zig");
 pub const BrunetonMode = @import("render/BrunetonMode.zig");
 pub const CloudBench = @import("render/CloudBench.zig");
+pub const GpuLaps = @import("render/GpuLaps.zig");
 pub const Datagen = @import("render/Datagen.zig");
 pub const GpuEarthMaps = @import("render/GpuEarthMaps.zig");
 pub const TileResidency = @import("render/TileResidency.zig");

@@ -27,6 +27,7 @@ const MultipleScatteringLut = @import("MultipleScatteringLut.zig");
 const SphereGraph = @import("SphereGraph.zig");
 const CloudShape = @import("CloudShape.zig");
 const BlueNoise = @import("BlueNoise.zig");
+const GpuLaps = @import("GpuLaps.zig");
 const Renderer = @import("Renderer.zig");
 
 const CloudBench = @This();
@@ -77,6 +78,8 @@ accumulations: ?Accumulations,
 /// What the light was baked for.
 light_key: ?LightKey,
 device: gpu.Device,
+/// Each part of a frame's work on the GPU, timed.
+laps: GpuLaps,
 reference_key: ?Key,
 /// The approximation also restarts with the scene's model constants, with which light
 /// it takes, and with that light's settings.
@@ -394,6 +397,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .label = "cloud bench shadow placeholder",
     });
     errdefer cloud_shadow_placeholder.deinit();
+    const laps: GpuLaps = try .init(device);
+    errdefer laps.deinit();
 
     const volumes = try gpa.alloc(Volume, named);
     errdefer gpa.free(volumes);
@@ -471,6 +476,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .accumulations = null,
         .light_key = null,
         .device = device,
+        .laps = laps,
         .reference_key = null,
         .approximation_key = null,
     };
@@ -482,6 +488,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.majorants.deinit();
     mode.density.deinit();
     if (mode.accumulations) |accumulations| accumulations.deinit();
+    mode.laps.deinit();
     mode.cloud_shadow_placeholder.deinit();
     mode.blue_noise.deinit();
     mode.atmosphere.deinit();
@@ -526,6 +533,8 @@ pub fn record(
         mode.accumulations = try initAccumulations(shared.device, size);
     }
     const accumulations = &mode.accumulations.?;
+    const laps = &mode.laps;
+    try laps.begin(command_list);
 
     if (mode.atmosphere_stale) {
         try mode.atmosphere.bake(command_list, shared, &frame.scene);
@@ -539,6 +548,7 @@ pub fn record(
         try mode.dispatch(mode.sky_bake, command_list, shared, &bench_frame, sky_groups);
         try mode.dispatch(mode.sun_bake, command_list, shared, &bench_frame, .{ 1, 1, 1 });
         mode.light_key = light_key;
+        try laps.end(command_list, "sky light");
     }
     const key: Key = .init(&bench_frame);
     if (mode.reference_key == null or !std.meta.eql(mode.reference_key.?, key)) {
@@ -546,11 +556,13 @@ pub fn record(
         try mode.dispatch(mode.sky_view_bake, command_list, shared, &bench_frame, view_groups);
         accumulations.reference_samples = 0;
         mode.reference_key = key;
+        try laps.end(command_list, "sky view");
     }
     const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
     const pixel_groups = mode.kernel.kernel.groupCount(.{ size[0], size[1], 1 });
     if (view == .preview) {
         try mode.dispatch(mode.preview, command_list, shared, &bench_frame, pixel_groups);
+        try laps.end(command_list, "preview");
         return;
     }
     const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
@@ -566,6 +578,7 @@ pub fn record(
             try mode.dispatch(mode.sky_scatters_bake, command_list, shared, &scatter_frame, sky_groups);
         }
         mode.sky_scatters_key = light_key;
+        try laps.end(command_list, "sky scatters");
     }
 
     const approximation_key: @typeInfo(@TypeOf(mode.approximation_key)).optional.child = .{
@@ -583,15 +596,18 @@ pub fn record(
     if (view != .approximation and view != .coverage) {
         bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
         try mode.dispatch(mode.reference, command_list, shared, &bench_frame, pixel_groups);
+        try laps.end(command_list, "reference");
         accumulations.reference_samples += 1;
     }
     if (view != .reference) {
         bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
         try mode.dispatch(if (graph_on) mode.graph_march else mode.approximation, command_list, shared, &bench_frame, pixel_groups);
+        try laps.end(command_list, "march");
         accumulations.approximation_samples += 1;
     }
     bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
     try mode.dispatch(.{ .mode_kernel = mode.kernel, .params = mode.resolve_params }, command_list, shared, &bench_frame, pixel_groups);
+    try laps.end(command_list, "resolve");
 }
 
 /// The sweeps a frame takes whose unknowns start from nothing, as when the cells have
@@ -628,17 +644,23 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     if (!graph.series_baked) {
         try mode.dispatch(mode.graph_series, command_list, shared, frame, mode.graph_series.mode_kernel.kernel.groupCount(.{ SphereGraph.series_size[0], SphereGraph.series_size[1], 1 }));
         graph.series_baked = true;
+        try mode.laps.end(command_list, "light: series");
     }
+    const laps = &mode.laps;
     const counts = graph.shared.counts;
     try mode.dispatch(mode.graph_rates, command_list, shared, frame, mode.graph_rates.mode_kernel.kernel.groupCount(.{ counts[3], 1, 1 }));
+    try laps.end(command_list, "light: sun rates");
     try mode.dispatch(mode.graph_deposits, command_list, shared, frame, mode.graph_deposits.mode_kernel.kernel.groupCount(.{ counts[1], 1, 1 }));
+    try laps.end(command_list, "light: deposits");
     const per_unknown = mode.graph_sweep.mode_kernel.kernel.groupCount(.{ counts[1] * SphereGraph.unknowns, 1, 1 });
     for (0..if (graph.cold) @max(bench.graph[0], graph_cold_sweeps) else bench.graph[0]) |_| {
         try mode.dispatch(mode.graph_sweep, command_list, shared, frame, per_unknown);
         graph.latest ^= 1;
     }
     graph.cold = false;
+    try laps.end(command_list, "light: sweeps");
     try mode.dispatch(mode.graph_lists, command_list, shared, frame, mode.graph_lists.mode_kernel.kernel.groupCount(graph.shared.grid_cells[0..3].*));
+    try laps.end(command_list, "light: sphere lists");
 }
 
 /// Writes the sphere-graph light's solve as the last frame left it, for validation.

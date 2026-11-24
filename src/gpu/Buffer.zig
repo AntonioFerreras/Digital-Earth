@@ -16,7 +16,9 @@ pub const Usage = packed struct(u32) {
     unordered_access: bool = false,
     copy_source: bool = false,
     copy_destination: bool = false,
-    _: u27 = 0,
+    /// Holds the group counts of `CommandList.dispatchIndirect`.
+    indirect_arguments: bool = false,
+    _: u26 = 0,
 };
 
 pub const Memory = enum(c.en_memory) { device, upload, readback };

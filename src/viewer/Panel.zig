@@ -296,6 +296,10 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         .cloud_bench => |*mode| {
             const counts = mode.sampleCounts();
             c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "reference {d} spp, approximation {d} spp", .{ counts[0], counts[1] }, 0) catch unreachable).ptr);
+            const report = &mode.laps.latest;
+            for (report.names[0..report.count], report.milliseconds[0..report.count]) |name, elapsed| {
+                c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "{d:7.3} ms  {s}", .{ elapsed, name }, 0) catch unreachable).ptr);
+            }
         },
         else => {},
     }

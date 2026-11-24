@@ -83,6 +83,34 @@ pub fn dispatch(
     ), "en_cmd_dispatch");
 }
 
+/// `dispatch` with the group counts read on the GPU: three u32 of `arguments` from
+/// `offset`, as the list's work so far has left them.
+pub fn dispatchIndirect(
+    command_list: CommandList,
+    kernel: gpu.Kernel,
+    bindings: []const Binding,
+    arguments: gpu.Buffer,
+    offset: u64,
+) gpu.Error!void {
+    assert(bindings.len <= bindings_max);
+    var native: [bindings_max]c.en_binding = undefined;
+    for (native[0..bindings.len], bindings) |*target, binding| target.* = binding.toNative();
+    try gpu.check(c.en_cmd_dispatch_indirect(
+        command_list.handle,
+        kernel.handle,
+        &native,
+        @intCast(bindings.len),
+        arguments.handle,
+        offset,
+    ), "en_cmd_dispatch_indirect");
+}
+
+/// Stamps the GPU's clock into `timer`'s stamp `index` once the list's commands so far
+/// have run.
+pub fn timestamp(command_list: CommandList, timer: gpu.Timer, index: u32) gpu.Error!void {
+    try gpu.check(c.en_cmd_timestamp(command_list.handle, timer.handle, index), "en_cmd_timestamp");
+}
+
 /// EN_COPY_ROW_PITCH_ALIGNMENT and EN_COPY_OFFSET_ALIGNMENT: what `copyBufferToTexture`
 /// requires of its source's row pitch and offset.
 pub const copy_row_pitch_alignment = c.EN_COPY_ROW_PITCH_ALIGNMENT;

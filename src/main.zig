@@ -447,10 +447,15 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         try renderer.image.read(device, 0, pixels);
         try assets.Image.writePng(io, .cwd(), job.out, options.size[0], options.size[1], 4, pixels);
         if (job.out_linear) |path| try writeLinear(gpa, io, &renderer, path);
-        if (options.out_graph_path) |path| switch (renderer.mode) {
-            .cloud_bench => |*mode| try mode.saveGraph(gpa, io, .cwd(), path),
+        switch (renderer.mode) {
+            .cloud_bench => |*mode| {
+                if (options.out_graph_path) |path| try mode.saveGraph(gpa, io, .cwd(), path);
+                try mode.laps.finish();
+                var text: [render.GpuLaps.Report.text_len]u8 = undefined;
+                std.debug.print("gpu ms a part, over the frames it ran in of {d} timed: {s}\n", .{ mode.laps.total.frames, mode.laps.total.write(&text) });
+            },
             else => {},
-        };
+        }
         std.debug.print("auto exposure {d:.4} -> {s}\n", .{ render.Post.autoExposure(job_config.camera.cosZenith(job_config.sunDirection())), job.out });
         std.debug.print("{t} {t} {d}x{d}, {d} spp: {d:.1} ms ({d:.3} ms/spp) -> {s}\n", .{
             job_config.mode, job_config.preset, options.size[0],                              options.size[1],

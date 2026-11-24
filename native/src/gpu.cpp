@@ -62,6 +62,7 @@ rhi::BufferUsage buffer_usage(uint32_t bits) {
     if (bits & EN_BUFFER_UNORDERED_ACCESS) usage |= rhi::BufferUsage::UnorderedAccess;
     if (bits & EN_BUFFER_COPY_SOURCE) usage |= rhi::BufferUsage::CopySource;
     if (bits & EN_BUFFER_COPY_DESTINATION) usage |= rhi::BufferUsage::CopyDestination;
+    if (bits & EN_BUFFER_INDIRECT_ARGUMENTS) usage |= rhi::BufferUsage::IndirectArgument;
     return usage;
 }
 
@@ -123,6 +124,10 @@ struct en_cmd {
 
 struct en_fence {
     ComPtr<rhi::IFence> fence;
+};
+
+struct en_timer {
+    ComPtr<rhi::IQueryPool> pool;
 };
 
 namespace en {
@@ -407,6 +412,24 @@ void bind(rhi::IShaderObject &root, const en_binding &binding) {
     en::check(root.setBinding(param.offset, resource), "setBinding");
 }
 
+// A compute pass of `cmd` with `kernel` bound to `bindings`, in which `issue` dispatches.
+// slang-rhi tracks resource states per encoder and emits a barrier for every UAV -> UAV use, so
+// each dispatch observes the writes of the previous ones without an explicit barrier here.
+template <class Issue>
+void dispatch(en_cmd *cmd, en_kernel *kernel, const en_binding *bindings, uint32_t binding_count,
+              Issue &&issue) {
+    auto &c = en::deref(cmd, "cmd");
+    auto &k = en::deref(kernel, "kernel");
+    if (binding_count && !bindings)
+        en::raise(EN_ERR_INVALID_ARGUMENT, "bindings is NULL");
+    rhi::IComputePassEncoder *pass = c.encoder->beginComputePass();
+    const en::PassScope scope{pass};
+    rhi::IShaderObject *root = pass->bindPipeline(k.pipeline);
+    for (const en_binding &binding : std::span(bindings, binding_count))
+        bind(*root, binding);
+    issue(*pass);
+}
+
 } // namespace
 
 extern "C" {
@@ -473,6 +496,8 @@ en_status en_device_create(const en_device_desc *desc, en_device **out) {
         en::check(device->device->getFormatSupport(rhi::Format::RGBA32Float, &support),
                   "getFormatSupport");
         out_info.rgba32f_filterable = is_set(support, rhi::FormatSupport::ShaderSample);
+        if (device->device->hasFeature(rhi::Feature::TimestampQuery))
+            out_info.timestamp_frequency = info.timestampFrequency;
         *out = device.release();
     });
 }
@@ -835,6 +860,39 @@ en_status en_fence_wait(en_device *device, en_fence *fence, uint64_t value) {
     });
 }
 
+en_status en_timer_create(en_device *device, uint32_t count, en_timer **out) {
+    return en::guard([&] {
+        auto &dev = en::deref(device, "device");
+        en::deref(out, "out") = nullptr;
+        if (count == 0)
+            en::raise(EN_ERR_INVALID_ARGUMENT, "timer has no stamps");
+        if (!dev.device->hasFeature(rhi::Feature::TimestampQuery))
+            en::raise(EN_ERR_UNSUPPORTED, "the device has no timestamp queries");
+        auto timer = std::make_unique<en_timer>();
+        rhi::QueryPoolDesc desc;
+        desc.type = rhi::QueryType::Timestamp;
+        desc.count = count;
+        en::check(dev.device->createQueryPool(desc, timer->pool.writeRef()), "createQueryPool");
+        *out = timer.release();
+    });
+}
+
+void en_timer_destroy(en_timer *timer) { delete timer; }
+
+en_status en_timer_read(en_timer *timer, uint32_t first, uint32_t count, uint64_t *ticks,
+                        uint32_t *ready) {
+    return en::guard([&] {
+        rhi::IQueryPool &pool = *en::deref(timer, "timer").pool;
+        en::deref(ticks, "ticks");
+        auto &out_ready = en::deref(ready, "ready");
+        rhi::QueryResultState state = rhi::QueryResultState::Reset;
+        en::check(pool.getResultState(first, count, &state), "getResultState");
+        out_ready = state == rhi::QueryResultState::Resolved;
+        if (out_ready)
+            en::check(pool.getResult(first, count, ticks), "getResult");
+    });
+}
+
 en_status en_cmd_begin(en_device *device, en_cmd **out) {
     return en::guard([&] {
         auto &dev = en::deref(device, "device");
@@ -845,22 +903,39 @@ en_status en_cmd_begin(en_device *device, en_cmd **out) {
     });
 }
 
-// slang-rhi tracks resource states per encoder and emits a barrier for every UAV -> UAV use, so
-// each dispatch observes the writes of the previous ones without an explicit barrier here.
 en_status en_cmd_dispatch(en_cmd *cmd, en_kernel *kernel, const en_binding *bindings,
                           uint32_t binding_count, uint32_t groups_x, uint32_t groups_y,
                           uint32_t groups_z) {
     return en::guard([&] {
+        dispatch(cmd, kernel, bindings, binding_count, [&](rhi::IComputePassEncoder &pass) {
+            pass.dispatchCompute(groups_x, groups_y, groups_z);
+        });
+    });
+}
+
+en_status en_cmd_dispatch_indirect(en_cmd *cmd, en_kernel *kernel, const en_binding *bindings,
+                                   uint32_t binding_count, en_buffer *arguments,
+                                   uint64_t offset) {
+    return en::guard([&] {
+        rhi::IBuffer &counts = *en::deref(arguments, "arguments").buffer;
+        require_usage(is_set(counts.getDesc().usage, rhi::BufferUsage::IndirectArgument),
+                      "EN_BUFFER_INDIRECT_ARGUMENTS");
+        const uint64_t size = 3 * sizeof(uint32_t);
+        if (offset > counts.getDesc().size || size > counts.getDesc().size - offset)
+            en::raise(EN_ERR_INVALID_ARGUMENT, "group counts outside the buffer");
+        dispatch(cmd, kernel, bindings, binding_count, [&](rhi::IComputePassEncoder &pass) {
+            pass.dispatchComputeIndirect({&counts, offset});
+        });
+    });
+}
+
+en_status en_cmd_timestamp(en_cmd *cmd, en_timer *timer, uint32_t index) {
+    return en::guard([&] {
         auto &c = en::deref(cmd, "cmd");
-        auto &k = en::deref(kernel, "kernel");
-        if (binding_count && !bindings)
-            en::raise(EN_ERR_INVALID_ARGUMENT, "bindings is NULL");
-        rhi::IComputePassEncoder *pass = c.encoder->beginComputePass();
-        const en::PassScope scope{pass};
-        rhi::IShaderObject *root = pass->bindPipeline(k.pipeline);
-        for (const en_binding &binding : std::span(bindings, binding_count))
-            bind(*root, binding);
-        pass->dispatchCompute(groups_x, groups_y, groups_z);
+        rhi::IQueryPool &pool = *en::deref(timer, "timer").pool;
+        if (index >= pool.getDesc().count)
+            en::raise(EN_ERR_INVALID_ARGUMENT, "stamp outside the timer");
+        c.encoder->writeTimestamp(&pool, index);
     });
 }
 
