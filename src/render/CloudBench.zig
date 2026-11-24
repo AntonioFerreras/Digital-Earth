@@ -105,6 +105,7 @@ approximation_key: ?struct {
     octaves: ?[4]f32,
     /// The sky's clouds, or null where the approximation reads the volumes.
     sky: ?[4]f32,
+    billow_shade: bool,
 },
 
 /// The bench's globals that a kernel may declare, named as in the shaders.
@@ -263,6 +264,7 @@ const Key = struct {
         flags.graph_blend_across = false;
         flags.graph_exchange_through = false;
         flags.sphere_density = false;
+        flags.billow_shade = false;
         key.bench.options[2] = @bitCast(flags);
         key.bench.graph = @splat(0);
         key.bench.octaves = @splat(0);
@@ -723,6 +725,7 @@ pub fn record(
         .graph = if (graph_on) frame.cloud_bench.graph else null,
         .octaves = if (diffuse_on and (flags.octaves or spheres_on)) frame.cloud_bench.octaves else null,
         .sky = if (spheres_on) frame.cloud_bench.sky else null,
+        .billow_shade = spheres_on and flags.billow_shade,
     };
     if (mode.approximation_key == null or !std.meta.eql(mode.approximation_key.?, approximation_key)) {
         accumulations.approximation_samples = 0;

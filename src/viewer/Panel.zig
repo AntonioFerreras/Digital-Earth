@@ -322,6 +322,7 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
     enumCombo(scene.CloudBench.Density, "density", &bench.density);
     if (bench.density == .spheres) {
+        _ = c.ImGui_Checkbox("billows shade", &bench.billow_shade);
         const side_min: u32 = 0;
         const side_max: u32 = scene.CloudBench.sky_side_max;
         _ = c.ImGui_SliderScalarEx("sky clouds a side", c.ImGuiDataType_U32, &bench.sky_side, &side_min, &side_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);

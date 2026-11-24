@@ -100,9 +100,30 @@ Not looked into: fine slivers that remain in some creases at close range; the vi
 cells cost 4.9 ms where a cloud fills the frame, a thread to a near sphere counting
 itself into thousands of cells.
 
+## The billows' shade
+
+The sun's depth at a step comes from the smooth spheres' tables, so a cloud's billows
+showed in its outline alone, and worse: a step in a billow that bulges past its
+sphere, or in a dent below it, read the smooth sphere's depth, which lit the cloud in
+blotches. With `billow_shade` the sun's light leaves a step through a sphere as large
+as the billow there makes its sphere, by the distance to the displaced surface the
+step has read for its density: no further reading of the noise. A step no smooth
+sphere holds takes the cloud ahead of it from the table of the sphere whose disc its
+line crosses nearest the middle.
+
+- **Against the volumes' march, the sun alone:** the lit and the shaded sides and the
+  puffs' relief agree by eye from three sun directions; without it the sphere march
+  is blotched.
+- **Cost:** 0.1 to 0.4 ms of the march in the four views above.
+- **Tried first and dropped:** reading the billows where the sun's line leaves the
+  smooth sphere, and lifting the sphere by that. The tables are of lines through the
+  smooth sphere's disc, and a billow 30 m high on a sphere of 13 m lies mostly
+  outside it.
+- **What it does not do:** one billow shades nothing but itself, and with the sky's
+  light on the image is still flat, the sky's term being a stand-in.
+
 ## Not there yet
 
-- The billows shade nothing: the sun's depth is the smooth spheres'.
 - The sphere-graph light: the light is the sun's depth from the tables and `octaves`.
 - A cloud's shadow on another.
 - Clouds past the square: 45 tiles a side reach 68 km. Farther needs clouds grown

@@ -53,15 +53,26 @@ public struct SunFrame
     }
 };
 
-// The length of cloud between `pos` and the sun, by the sphere at `index`, which holds
-// `pos` or nearly: the rest of the sphere along the line, exactly, and past it what
-// the sphere's table holds for the lines about `pos`.
-public float sun_chord(uint index, float4 sphere, float3 pos, SunFrame frame)
+// How far along the line from `pos` towards the sun the sphere reaches, were its
+// surface `lift` farther out than it is: negative where the line has left it before
+// `pos`, by how far.
+public float sun_inside(float4 sphere, float3 pos, SunFrame frame, float lift)
 {
     float3 rel = pos - sphere.xyz;
     float2 across = frame.across(rel);
-    float half = sqrt(max(sphere.w * sphere.w - dot(across, across), 0.0));
-    float inside = max(half - dot(rel, frame.sun), 0.0);
+    float radius = max(sphere.w + lift, 0.0);
+    return sqrt(max(radius * radius - dot(across, across), 0.0)) - dot(rel, frame.sun);
+}
+
+// The length of cloud between `pos` and the sun, by the sphere at `index`, which holds
+// `pos` or nearly: in x the rest of the sphere along the line, exactly, negative
+// where `pos` lies past the sphere, and in y, past where the line leaves the sphere,
+// what the sphere's table holds for the lines about `pos`.
+public float2 sun_chord(uint index, float4 sphere, float3 pos, SunFrame frame)
+{
+    float3 rel = pos - sphere.xyz;
+    float2 across = frame.across(rel);
+    float inside = sun_inside(sphere, pos, frame, 0.0);
     uint side = pool.counts.y;
     float2 texel = clamp((0.5 * across / sphere.w + 0.5) * float(side) - 0.5, 0.0, float(side - 1));
     uint2 low = min(uint2(texel), side - 2);
@@ -69,5 +80,5 @@ public float sun_chord(uint index, float4 sphere, float3 pos, SunFrame frame)
     uint first = index * side * side + low.y * side + low.x;
     float near = lerp(sun_tables[first], sun_tables[first + 1], blend.x);
     float far = lerp(sun_tables[first + side], sun_tables[first + side + 1], blend.x);
-    return inside + lerp(near, far, blend.y);
+    return float2(inside, lerp(near, far, blend.y));
 }

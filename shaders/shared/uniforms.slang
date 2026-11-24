@@ -116,6 +116,9 @@ public static const uint CLOUD_BENCH_GRAPH_EXCHANGE_THROUGH = 1u << 10;
 // The approximation reads the clouds from their spheres, grown, listed and lit anew
 // each frame, in place of the volumes.
 public static const uint CLOUD_BENCH_SPHERE_DENSITY = 1u << 11;
+// With the sphere density, the billows shade: the sun's light leaves a step through a
+// sphere as large as the billow there makes it.
+public static const uint CLOUD_BENCH_BILLOW_SHADE = 1u << 12;
 
 // The cloud bench's volumes at most (src/render/CloudBench.zig), each a density grid
 // in its own frame, "cloud units", turned about the vertical and shifted into the

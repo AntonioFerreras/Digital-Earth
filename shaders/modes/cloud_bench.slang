@@ -577,6 +577,7 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
     march.radiance = 0.0;
     march.transmittance = 1.0;
     SunFrame sun_frame = SunFrame(march.light.sun_direction);
+    bool billow_shade = (bench.options.z & CLOUD_BENCH_BILLOW_SHADE) != 0;
     float extinction = bench.medium.x * bench.origin.w;
     float spread = ray.s.pixel_spread();
     uint2 tile = ray.s.pixel / cells.size.w;
@@ -665,6 +666,8 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
                 uint holder = 0;
                 float chord = 0.0;
                 float weight = 0.0;
+                // The sphere whose displaced surface was read nearest the point.
+                uint owner = HITS_MAX;
                 float nearest = FLOAT_MAX;
                 float clear = FLOAT_MAX;
                 // How deep inside the displaced union the point is, at least.
@@ -680,7 +683,8 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
                     }
                     if (held > 0.0 && march.sun_shines)
                     {
-                        chord += held * sun_chord(indices[h], spheres[h], pos, sun_frame);
+                        float2 parts = sun_chord(indices[h], spheres[h], pos, sun_frame);
+                        chord += held * (max(parts.x, 0.0) + parts.y);
                         weight += held;
                     }
                     float gap = -held;
@@ -722,7 +726,11 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
                         inside = max(inside, -read.x / DISTANCE_SLACK - read.y);
                         gap = read.x;
                     }
-                    nearest = min(nearest, gap);
+                    if (gap < nearest)
+                    {
+                        nearest = gap;
+                        owner = h;
+                    }
                     // Inside one sphere's surface is inside the union.
                     settled = nearest < -0.5 * blur;
                 }
@@ -731,12 +739,64 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
                 solid_until = max(solid_until, at + inside - 0.5 * blur);
                 if (density > 0.0)
                 {
-                    if (weight == 0.0 && march.sun_shines)
+                    float sun_length = 0.0;
+                    if (march.sun_shines)
                     {
-                        chord = sun_chord(indices[holder], spheres[holder], pos, sun_frame);
-                        weight = 1.0;
+                        // The sphere whose billow the point lies in or under, how far
+                        // the sun's light has left to go in the smooth sphere, and
+                        // through how much cloud past it.
+                        uint local = owner < HITS_MAX ? owner : holder;
+                        float inside = 0.0;
+                        float ahead = 0.0;
+                        if (weight > 0.0)
+                        {
+                            float2 parts = sun_chord(indices[local], spheres[local], pos, sun_frame);
+                            inside = max(parts.x, 0.0);
+                            ahead = parts.y;
+                            sun_length = chord / weight;
+                        }
+                        else
+                        {
+                            // No smooth sphere holds the point, so no table is of its
+                            // line. The sphere whose disc, as the sun sees it, the line
+                            // crosses nearest the middle tells what cloud lies ahead, at
+                            // least: all of it where the point lies before the sphere,
+                            // and past the sphere what the table holds less what lies
+                            // between the sphere and the point.
+                            uint central = HITS_MAX;
+                            float offset = 1.0;
+                            for (uint h = 0; h < count; h++)
+                            {
+                                float2 across = sun_frame.across(pos - spheres[h].xyz);
+                                float off = dot(across, across) / (spheres[h].w * spheres[h].w);
+                                if (off < offset)
+                                {
+                                    offset = off;
+                                    central = h;
+                                }
+                            }
+                            if (central < HITS_MAX)
+                            {
+                                float2 parts = sun_chord(indices[central], spheres[central], pos, sun_frame);
+                                float across_chord = 2.0 * spheres[central].w * sqrt(1.0 - offset);
+                                ahead = parts.x > across_chord ? across_chord + parts.y : max(parts.x + parts.y, 0.0);
+                            }
+                            sun_length = ahead;
+                        }
+                        // With the billows' shade, the sun's light leaves a sphere as
+                        // large as the billow at the point makes that one, by the
+                        // distance to the displaced surface the step has read: longer
+                        // or shorter than through the smooth sphere, less what other
+                        // spheres cover past it anyway.
+                        bool read = owner < HITS_MAX || weight == 0.0;
+                        if (billow_shade && read && bands[local].y > bands[local].x)
+                        {
+                            float lift = distance(pos, spheres[local].xyz) - nearest - spheres[local].w;
+                            float longer = max(sun_inside(spheres[local], pos, sun_frame, lift), 0.0) - inside;
+                            sun_length = max(sun_length + (longer > 0.0 ? max(longer - ahead, 0.0) : min(longer + ahead, 0.0)), 0.0);
+                        }
                     }
-                    march.step(extinction * density, dt, weight > 0.0 ? extinction * chord / weight : 0.0, extinction * max(-nearest, 0.0));
+                    march.step(extinction * density, dt, extinction * sun_length, extinction * max(-nearest, 0.0));
                 }
                 else if (!banded)
                     // No billow reaches nearer than the nearest of the ray's spheres'

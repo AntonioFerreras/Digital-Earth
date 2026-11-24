@@ -134,6 +134,12 @@ pub const CloudBench = struct {
     /// its spheres' surfaces displaced by them as the march reads it, and the light is
     /// `octaves`'.
     density: Density = .voxels,
+    /// With `density = .spheres`, whether a cloud's billows shade it. The sun's depth
+    /// at a step is the smooth spheres': with this the sun's light leaves the step
+    /// through a sphere as large as the billow there makes it, by the distance to the
+    /// displaced surface the step has read anyway. One billow does not shade the
+    /// next.
+    billow_shade: bool = true,
     /// With `density = .spheres`, a sky of clouds in place of the config's: a square of
     /// `sky_side` tiles a side about the camera, `sky_tile_m` each, a cloud of its own
     /// seed somewhere in every tile, placed anew each frame, as high and as large as
@@ -347,6 +353,7 @@ pub const CloudBench = struct {
             .graph_blend_across = bench.graph_blend == .across,
             .graph_exchange_through = bench.graph_exchange == .through,
             .sphere_density = bench.density == .spheres,
+            .billow_shade = bench.billow_shade,
         };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },

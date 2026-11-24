@@ -54,7 +54,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     graph_blend_across: bool = false,
     graph_exchange_through: bool = false,
     sphere_density: bool = false,
-    _: u20 = 0,
+    billow_shade: bool = false,
+    _: u19 = 0,
 };
 
 /// CLOUD_BENCH_VOLUMES.
