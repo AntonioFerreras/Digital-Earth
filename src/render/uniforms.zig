@@ -91,6 +91,15 @@ pub const SpherePoolUniforms = extern struct {
     drift: [4]f32,
 };
 
+/// BILLOW_SCALES.
+pub const billow_scales = 3;
+
+pub const BillowUniforms = extern struct {
+    stretch: [4]f32,
+    seed_steps: [4]u32,
+    scales: [billow_scales][4]f32,
+};
+
 pub const ViewCellsUniforms = extern struct {
     size: [4]u32,
     slices: [4]f32,

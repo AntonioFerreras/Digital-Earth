@@ -18,9 +18,11 @@ records: gpu.Buffer,
 spheres: gpu.Buffer,
 parents: gpu.Buffer,
 sizes: gpu.Buffer,
+bands: gpu.Buffer,
 sun_tables: gpu.Buffer,
 place_clouds: CloudBench.Kernel,
 grow: CloudBench.Kernel,
+measure_bands: CloudBench.Kernel,
 measure_sun: CloudBench.Kernel,
 /// The records the GPU holds, `shared.counts[0]` of them.
 placed: [clouds_max]Record,
@@ -50,6 +52,8 @@ pub const Global = enum {
     cloud_parents_target,
     cloud_sizes,
     cloud_sizes_target,
+    sphere_bands,
+    sphere_bands_target,
     sun_tables,
     sun_tables_target,
 };
@@ -81,12 +85,16 @@ pub fn init(device: gpu.Device, sun_side: u32) gpu.Kernel.LayoutError!Spheres {
     errdefer parents.deinit();
     const sizes = try initBuffer(device, clouds_max, u32, "cloud sizes");
     errdefer sizes.deinit();
+    const bands = try initBuffer(device, sphere_count, [2]f32, "cloud sphere bands");
+    errdefer bands.deinit();
     const sun_tables = try initBuffer(device, sphere_count * sun_side * sun_side, f32, "cloud sun tables");
     errdefer sun_tables.deinit();
     const place_clouds: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "place_clouds", &.{});
     errdefer place_clouds.deinit();
     const grow: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "grow", &.{});
     errdefer grow.deinit();
+    const measure_bands: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "measure_bands", &.{});
+    errdefer measure_bands.deinit();
     const measure_sun: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "measure_sun", &.{});
     return .{
         .shared = .{ .counts = .{ 0, sun_side, 0, 0 }, .sky = @splat(0), .drift = @splat(0) },
@@ -94,9 +102,11 @@ pub fn init(device: gpu.Device, sun_side: u32) gpu.Kernel.LayoutError!Spheres {
         .spheres = spheres,
         .parents = parents,
         .sizes = sizes,
+        .bands = bands,
         .sun_tables = sun_tables,
         .place_clouds = place_clouds,
         .grow = grow,
+        .measure_bands = measure_bands,
         .measure_sun = measure_sun,
         .placed = undefined,
     };
@@ -114,9 +124,11 @@ fn initBuffer(device: gpu.Device, count: u64, comptime Element: type, label: [*:
 
 pub fn deinit(spheres: Spheres) void {
     spheres.measure_sun.deinit();
+    spheres.measure_bands.deinit();
     spheres.grow.deinit();
     spheres.place_clouds.deinit();
     spheres.sun_tables.deinit();
+    spheres.bands.deinit();
     spheres.sizes.deinit();
     spheres.parents.deinit();
     spheres.spheres.deinit();
@@ -134,6 +146,8 @@ pub const Sky = struct {
     scale: f32,
     /// How far the wind has carried the sky along x and z.
     drift: [2]f32,
+    /// The scales of billows on every cloud.
+    billows: u32,
 };
 
 /// The clouds are `sky`'s from the next `make` on.
@@ -141,6 +155,7 @@ pub fn placeSky(spheres: *Spheres, sky: Sky) void {
     assert(sky.side > 0 and sky.side * sky.side <= clouds_max);
     spheres.shared.counts[0] = sky.side * sky.side;
     spheres.shared.counts[2] = sky.side;
+    spheres.shared.counts[3] = sky.billows;
     spheres.shared.sky = .{ sky.tile, sky.height, sky.scale, 0 };
     spheres.shared.drift = .{ sky.drift[0], sky.drift[1], 0, 0 };
 }
@@ -171,7 +186,8 @@ pub fn rows(elements: u64) [3]u32 {
     return .{ @intCast(@min(elements, thread_row)), @intCast(@max(std.math.divCeil(u64, elements, thread_row) catch unreachable, 1)), 1 };
 }
 
-/// Grows every cloud's spheres and fills their sun tables.
+/// Grows every cloud's spheres, measures their billows' bands and fills their sun
+/// tables.
 pub fn make(spheres: *const Spheres, run: CloudBench.Run) gpu.Error!void {
     const clouds = spheres.shared.counts[0];
     if (spheres.shared.counts[2] > 0) {
@@ -181,6 +197,8 @@ pub fn make(spheres: *const Spheres, run: CloudBench.Run) gpu.Error!void {
     // A group of threads to a cloud.
     try run.dispatch(spheres.grow, .{ clouds, 1, 1 });
     try run.lap("spheres: grow");
+    try run.dispatch(spheres.measure_bands, spheres.measure_bands.groups(rows(spheres.poolThreads())));
+    try run.lap("spheres: bands");
     const side = spheres.shared.counts[1];
     try run.dispatch(spheres.measure_sun, spheres.measure_sun.groups(rows(@as(u64, spheres.poolThreads()) * side * side)));
     try run.lap("spheres: sun tables");
@@ -194,6 +212,7 @@ pub fn resource(spheres: *const Spheres, global: Global) gpu.CommandList.Binding
         .cloud_spheres, .cloud_spheres_target => .{ .buffer = spheres.spheres },
         .cloud_parents_target => .{ .buffer = spheres.parents },
         .cloud_sizes, .cloud_sizes_target => .{ .buffer = spheres.sizes },
+        .sphere_bands, .sphere_bands_target => .{ .buffer = spheres.bands },
         .sun_tables, .sun_tables_target => .{ .buffer = spheres.sun_tables },
     };
 }

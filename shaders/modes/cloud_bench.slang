@@ -9,6 +9,8 @@ import atmosphere.media;
 import atmosphere.phase;
 import clouds.bench_volume;
 import clouds.sphere_graph;
+import clouds.cloud_record;
+import clouds.sphere_billows;
 import clouds.sphere_light;
 import clouds.sphere_pool;
 import clouds.view_cells;
@@ -539,23 +541,26 @@ struct SphereMarch
 };
 
 // The spheres one ray's march holds at a time. Where a ray meets more within a slice
-// the march takes the slice in stretches, each half the one before, until a stretch
-// holds no more than these or has been halved HALVINGS_MAX times, past which the
-// stretch's later spheres go unseen.
-static const uint HITS_MAX = 16;
+// the march takes the slice in shorter stretches, halving their length until a stretch
+// holds no more than these, HALVINGS_MAX times a slice at most: past that a stretch
+// keeps the spheres the ray spends longest in, and the rest go unseen. Halving costs
+// a pass over the cell's list each time, far more than holding more spheres does.
+static const uint HITS_MAX = 64;
 static const uint HALVINGS_MAX = 6;
 // The union's surface fades over the edge of a voxel of the volumes, which the
 // reference reads, so that the two show one cloud.
 static const float SURFACE_BLUR = 0.2;
 // A step's optical depth where the view has attenuated by none, as the volumes'
-// march paces its own.
+// march paces its own, before `bench.march.x` lengthens it.
 static const float STEP_DEPTH = 0.25;
 
 // The clouds as the union of their spheres (clouds/sphere_pool.slang), with no
 // volume: the ray walks its tile's cells (clouds/view_cells.slang) from the nearest
-// out, and within each marches the stretch its spheres cover. A step's density is the
-// union's, its optical depth from the sun the tables' of the spheres that hold it,
-// weighted by how deep each holds it.
+// out, and within each marches the stretch its spheres cover, billows and all. A
+// step's density is the union's of the spheres as their clouds' billows displace them
+// (clouds/sphere_billows.slang), read only where no sphere settles the step without
+// them; its optical depth from the sun is the tables' of the smooth spheres that hold
+// it, weighted by how deep each holds it.
 [shader("compute")]
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void spheres_main(uint3 thread: SV_DispatchThreadID)
@@ -575,6 +580,12 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
     float extinction = bench.medium.x * bench.origin.w;
     float spread = ray.s.pixel_spread();
     uint2 tile = ray.s.pixel / cells.size.w;
+    // The ray is inside the clouds up to here at least, by the last point read.
+    float solid_until = 0.0;
+    // How long the ray spends, within a stretch, in each of the spheres it holds.
+    float stays[HITS_MAX];
+    for (uint h = 0; h < HITS_MAX; h++)
+        stays[h] = 0.0;
     for (uint slice = 0; slice < cells.size.z && march.active(); slice++)
     {
         CellList list = CellList(cell_index(tile, slice));
@@ -585,16 +596,21 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
         float blur = max(SURFACE_BLUR, span.x * spread);
         uint indices[HITS_MAX];
         float4 spheres[HITS_MAX];
+        // Where each one's surface may lie once displaced (clouds/sphere_pool.slang).
+        float2 bands[HITS_MAX];
         float from = span.x;
+        // The longest stretch the slice is still taken in, and how often it was halved.
+        float width = FLOAT_MAX;
+        uint halvings = 0;
         while (from < span.y && march.active())
         {
             // The stretch from `from` that the march takes next, and within it where the
             // ray's spheres begin and end.
-            float to = span.y;
+            float to = min(from + width, span.y);
             uint count;
             float start;
             float stop;
-            for (uint halving = 0;; halving++)
+            while (true)
             {
                 count = 0;
                 start = to;
@@ -604,34 +620,56 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
                 {
                     uint index = view_lists[list.first + k];
                     float4 sphere = cloud_spheres[index];
-                    float2 hit = ray_sphere(ray.pos - sphere.xyz, ray.dir, sphere.w + 0.5 * blur);
+                    float2 band = sphere_bands[index];
+                    float2 hit = ray_sphere(ray.pos - sphere.xyz, ray.dir, max(sphere.w + band.y + 0.5 * blur, 0.0));
                     if (hit.y <= from || hit.x >= to)
                         continue;
-                    start = min(start, max(hit.x, from));
-                    stop = max(stop, min(hit.y, to));
+                    float2 within = float2(max(hit.x, from), min(hit.y, to));
+                    start = min(start, within.x);
+                    stop = max(stop, within.y);
+                    uint place = count;
                     if (count == HITS_MAX)
                     {
                         full = true;
-                        continue;
+                        // In place of the one the ray spends least time in, if less.
+                        place = 0;
+                        for (uint h = 1; h < HITS_MAX; h++)
+                            place = stays[h] < stays[place] ? h : place;
+                        if (stays[place] >= within.y - within.x)
+                            continue;
                     }
-                    indices[count] = index;
-                    spheres[count] = sphere;
-                    count++;
+                    else
+                        count++;
+                    indices[place] = index;
+                    spheres[place] = sphere;
+                    bands[place] = band;
+                    stays[place] = within.y - within.x;
                 }
-                if (!full || halving == HALVINGS_MAX)
+                if (!full || halvings == HALVINGS_MAX)
                     break;
+                halvings++;
                 to = 0.5 * (start + stop);
+                width = to - from;
             }
             float t = start;
             while (t < stop && march.active())
             {
-                float dt = min(max(STEP_DEPTH * (1.0 + march.depth()) / extinction, t * spread), stop - t);
-                float3 pos = ray.pos + (t + phase * dt) * ray.dir;
-                // How deep the union holds the point, and by which sphere.
+                float dt = min(max(STEP_DEPTH * (1.0 + march.depth()) / (bench.march.x * extinction), t * spread), stop - t);
+                float at = t + phase * dt;
+                float3 pos = ray.pos + at * ray.dir;
+                // How deep the smooth union holds the point, and by which sphere; how
+                // near the displaced union's surface is, negative inside it, as far as
+                // the spheres settle that with no billow read; and how far the point is
+                // from where any sphere's billows may reach.
                 float deepest = -FLOAT_MAX;
                 uint holder = 0;
                 float chord = 0.0;
                 float weight = 0.0;
+                float nearest = FLOAT_MAX;
+                float clear = FLOAT_MAX;
+                // How deep inside the displaced union the point is, at least.
+                float inside = 0.0;
+                bool settled = false;
                 for (uint h = 0; h < count; h++)
                 {
                     float held = spheres[h].w - distance(pos, spheres[h].xyz);
@@ -645,21 +683,67 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
                         chord += held * sun_chord(indices[h], spheres[h], pos, sun_frame);
                         weight += held;
                     }
+                    float gap = -held;
+                    if (gap < bands[h].x - 0.5 * blur)
+                    {
+                        settled = true;
+                        nearest = min(nearest, gap - bands[h].x);
+                        inside = max(inside, bands[h].x - gap);
+                    }
+                    else if (gap > bands[h].y + 0.5 * blur)
+                        clear = min(clear, gap - bands[h].y - 0.5 * blur);
+                }
+                if (at < solid_until)
+                {
+                    settled = true;
+                    nearest = min(nearest, at - solid_until - 0.5 * blur);
+                }
+                // Whether the point lies where some sphere's billows may reach.
+                bool banded = false;
+                // The sphere that holds the point deepest is read first: where its
+                // displaced surface holds the point, no other is read.
+                for (uint n = 0; n < count && !settled; n++)
+                {
+                    uint h = n == 0 ? holder : n <= holder ? n - 1 : n;
+                    float gap = distance(pos, spheres[h].xyz) - spheres[h].w;
+                    // Past its band, or farther than a surface already read even were
+                    // it displaced the most.
+                    if (gap < bands[h].x - 0.5 * blur || gap - bands[h].y > min(nearest, 0.5 * blur))
+                        continue;
+                    banded = true;
+                    if (bands[h].y > bands[h].x)
+                    {
+                        CloudRecord cloud = cloud_records[indices[h] / CLOUD_SPHERES_MAX];
+                        float fade = blur / cloud.place.w;
+                        float4 sphere = float4(cloud.to_recipe(spheres[h].xyz), spheres[h].w / cloud.place.w);
+                        float rest = billow_reach(1, cloud.seed.z);
+                        float2 held_to = bands[h] / cloud.place.w + float2(rest, -rest);
+                        float2 read = cloud.place.w * displaced_distance(cloud.to_recipe(pos), sphere, cloud.seed.x, billows_shown(cloud.seed.z, fade), fade, held_to);
+                        inside = max(inside, -read.x / DISTANCE_SLACK - read.y);
+                        gap = read.x;
+                    }
+                    nearest = min(nearest, gap);
+                    // Inside one sphere's surface is inside the union.
+                    settled = nearest < -0.5 * blur;
                 }
                 float next = t + dt;
-                if (deepest > -0.5 * blur)
+                float density = saturate(0.5 - nearest / blur);
+                solid_until = max(solid_until, at + inside - 0.5 * blur);
+                if (density > 0.0)
                 {
                     if (weight == 0.0 && march.sun_shines)
                     {
                         chord = sun_chord(indices[holder], spheres[holder], pos, sun_frame);
                         weight = 1.0;
                     }
-                    float density = saturate(0.5 + deepest / blur);
-                    march.step(extinction * density, dt, weight > 0.0 ? extinction * chord / weight : 0.0, extinction * max(deepest, 0.0));
+                    march.step(extinction * density, dt, weight > 0.0 ? extinction * chord / weight : 0.0, extinction * max(-nearest, 0.0));
                 }
-                else
-                    // Nothing lies nearer than the nearest of the ray's spheres.
-                    next = max(next, t - deepest - 0.5 * blur);
+                else if (!banded)
+                    // No billow reaches nearer than the nearest of the ray's spheres'
+                    // bands. Within a band the step stays as it is: what a point reads
+                    // as its distance to a displaced surface may be longer than the
+                    // distance, and a step that long passes thin billows by.
+                    next = max(next, t + clear);
                 if (!(next > t))
                     break;
                 t = next;

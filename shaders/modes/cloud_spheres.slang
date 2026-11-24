@@ -1,7 +1,8 @@
 // Makes the clouds' spheres each frame (src/render/clouds/Spheres.zig,
 // clouds/sphere_pool.slang): `place_clouds` writes the records of a sky of clouds,
-// where the host has not placed them, `grow` grows every cloud's spheres, and
-// `measure_sun` then fills each sphere's table of the cloud between it and the sun.
+// where the host has not placed them, `grow` grows every cloud's spheres,
+// `measure_bands` finds how far each sphere's billows move its surface, and
+// `measure_sun` fills each sphere's table of the cloud between it and the sun.
 //
 // `grow` runs a group of threads to a cloud, from its seed alone: two rows of large
 // spheres, lobes on them, a tower with its own lobes, then small and tiny spheres over
@@ -14,14 +15,15 @@
 
 import clouds.bench_volume;
 import clouds.cloud_record;
+import clouds.sphere_billows;
 import clouds.sphere_pool;
 import common.constants;
 import common.geometry;
 import common.rng;
 import shared.bindings;
 
-StructuredBuffer<CloudRecord> cloud_records;
 RWStructuredBuffer<CloudRecord> cloud_records_target;
+RWStructuredBuffer<float2> sphere_bands_target;
 RWStructuredBuffer<float4> cloud_spheres_target;
 RWStructuredBuffer<uint> cloud_parents_target;
 RWStructuredBuffer<uint> cloud_sizes_target;
@@ -153,7 +155,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     CloudRecord record;
     record.place = float4(at.x, pool.sky.y - dot(at, at) / (2.0 * planet), at.y, pool.sky.z);
     record.turn = float4(cos(turn), sin(turn), 0.0, 0.0);
-    record.seed = uint4(hash.w, CLOUD_SPHERES_MAX, 0, 0);
+    record.seed = uint4(hash.w, CLOUD_SPHERES_MAX, pool.counts.w, 0);
     cloud_records_target[thread.x] = record;
 }
 
@@ -411,6 +413,40 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
             cloud_parents_target[cluster.first + k] = NO_PARENT;
     }
     cloud_sizes_target[group.x] = cluster.count;
+}
+
+// The points of a sphere's surface that its band is measured over.
+static const uint BAND_PROBES = 32;
+
+// A thread to a sphere: the least and the most the coarsest scale of its cloud's
+// billows moves its surface, over points spread evenly on it, which every reading of
+// that scale on the sphere is then held to; and with what the finer scales may add
+// either way, where the sphere's surface may lie. A sphere small beside the scale's
+// billows sees little of them, and so its band is narrow.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void measure_bands(uint3 thread: SV_DispatchThreadID)
+{
+    uint index = thread_index(thread);
+    if (!sphere_grown(index))
+        return;
+    CloudRecord cloud = cloud_records[index / CLOUD_SPHERES_MAX];
+    float2 band = 0.0;
+    if (cloud.seed.z > 0)
+    {
+        float4 sphere = cloud_spheres[index];
+        float3 centre = cloud.to_recipe(sphere.xyz);
+        float radius = sphere.w / cloud.place.w;
+        band = float2(FLOAT_MAX, -FLOAT_MAX);
+        for (uint probe = 0; probe < BAND_PROBES; probe++)
+        {
+            float shift = billow_shift(0, cloud.seed.x, centre + radius * fibonacci_direction(probe, BAND_PROBES), UNHELD).w;
+            band = float2(min(band.x, shift), max(band.y, shift));
+        }
+        float rest = billow_reach(1, cloud.seed.z);
+        band = cloud.place.w * float2(band.x - rest, band.y + rest);
+    }
+    sphere_bands_target[index] = band;
 }
 
 // A thread to a line of a sphere's table: the length of the cloud's spheres' union

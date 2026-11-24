@@ -33,6 +33,7 @@ const Cascades = @import("clouds/Cascades.zig");
 const CloudShape = @import("clouds/CloudShape.zig");
 const Spheres = @import("clouds/Spheres.zig");
 const ViewCells = @import("clouds/ViewCells.zig");
+const Billows = @import("clouds/Billows.zig");
 const BlueNoise = @import("BlueNoise.zig");
 const GpuLaps = @import("GpuLaps.zig");
 const Renderer = @import("Renderer.zig");
@@ -62,6 +63,8 @@ cascades: Cascades,
 spheres: Spheres,
 view_cells: ViewCells,
 sphere_march: Kernel,
+/// The billows that displace the spheres' surfaces.
+billows: Billows,
 sky: gpu.Texture,
 /// The sky as the droplets' scatters blur it, a slice per count, as of
 /// `sky_scatters_key`: baked only while the sphere-graph light's view reads it.
@@ -125,7 +128,7 @@ const Global = enum {
 };
 const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 const binding_count_max = std.enums.values(Global).len + std.enums.values(SphereGraph.Global).len + std.enums.values(Cascades.Global).len +
-    std.enums.values(Spheres.Global).len + std.enums.values(ViewCells.Global).len;
+    std.enums.values(Spheres.Global).len + std.enums.values(ViewCells.Global).len + std.enums.values(Billows.Global).len;
 
 /// The cascades of sphere lists: bricks of 32 m, 128 an axis, so that the first reaches
 /// 2 km from the camera and the seventh 131 km.
@@ -159,6 +162,7 @@ const Globals = struct {
     cascades: Cascades.Params,
     spheres: Spheres.Params,
     view_cells: ViewCells.Params,
+    billows: Billows.Params,
 
     fn find(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Globals {
         return .{
@@ -167,6 +171,7 @@ const Globals = struct {
             .cascades = try Cascades.findParams(kernel),
             .spheres = try Spheres.findParams(kernel),
             .view_cells = try ViewCells.findParams(kernel),
+            .billows = try Billows.findParams(kernel),
         };
     }
 };
@@ -338,7 +343,7 @@ const Volume = struct {
                 s * ProceduralCloud.unit,
             },
             .turn = .{ c, n, source.gap, 0 },
-            .seed = .{ source.seed, Spheres.cloud_spheres_max, 0, 0 },
+            .seed = .{ source.seed, Spheres.cloud_spheres_max, if (source.billowy) Billows.scale_count else 0, 0 },
         };
     }
 
@@ -436,6 +441,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer spheres.deinit();
     const view_cells: ViewCells = try .init(device, view_cell_settings);
     errdefer view_cells.deinit();
+    const billows: Billows = try .init(gpa, device);
+    errdefer billows.deinit();
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
 
@@ -554,6 +561,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .spheres = spheres,
         .view_cells = view_cells,
         .sphere_march = sphere_march,
+        .billows = billows,
         .sky = sky,
         .sky_scatters = sky_scatters_texture,
         .sky_scatters_key = null,
@@ -587,6 +595,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sun.deinit();
     mode.sky_scatters.deinit();
     mode.sky.deinit();
+    mode.billows.deinit();
     mode.view_cells.deinit();
     mode.spheres.deinit();
     mode.sphere_march.deinit();
@@ -678,6 +687,7 @@ pub fn record(
                 .height = records[0].place[1],
                 .scale = records[0].place[3],
                 .drift = .{ sky[2], sky[3] },
+                .billows = records[0].seed[2],
             });
         } else try mode.spheres.place(shared.device, records[0..mode.volumes.len]);
         mode.view_cells.fit(size);
@@ -822,6 +832,9 @@ fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, b
     }
     inline for (comptime std.enums.values(ViewCells.Global)) |global| {
         if (kernel.globals.view_cells.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.view_cells.resource(global) });
+    }
+    inline for (comptime std.enums.values(Billows.Global)) |global| {
+        if (kernel.globals.billows.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.billows.resource(global) });
     }
     return bindings.items;
 }

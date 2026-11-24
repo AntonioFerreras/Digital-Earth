@@ -63,6 +63,14 @@ struct CellRange
     }
 };
 
+// The pool's sphere `index`, as large as its cloud's billows may make it.
+float4 billowed(uint index)
+{
+    float4 sphere = cloud_spheres[index];
+    sphere.w = max(sphere.w + sphere_bands[index].y, 0.0);
+    return sphere;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void clear_cells(uint3 thread: SV_DispatchThreadID)
@@ -81,7 +89,7 @@ void count_cells(uint3 thread: SV_DispatchThreadID)
     uint index = thread_index(thread);
     if (!sphere_grown(index))
         return;
-    CellRange range = CellRange(cloud_spheres[index]);
+    CellRange range = CellRange(billowed(index));
     for (uint slice = range.low.z; slice < range.high.z; slice++)
         for (uint y = range.low.y; y < range.high.y; y++)
             for (uint x = range.low.x; x < range.high.x; x++)
@@ -109,7 +117,7 @@ void fill_cells(uint3 thread: SV_DispatchThreadID)
     uint index = thread_index(thread);
     if (!sphere_grown(index))
         return;
-    CellRange range = CellRange(cloud_spheres[index]);
+    CellRange range = CellRange(billowed(index));
     for (uint slice = range.low.z; slice < range.high.z; slice++)
         for (uint y = range.low.y; y < range.high.y; y++)
             for (uint x = range.low.x; x < range.high.x; x++)

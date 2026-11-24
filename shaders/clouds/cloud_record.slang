@@ -17,8 +17,16 @@ public struct CloudRecord
     // x, y: the cosine and the sine of its turn about the vertical; z: the air its two
     // parts keep between them, in recipe units, or zero for a cloud left whole.
     public float4 turn;
-    // x: its seed; y: the spheres it grows at most, the recipe's first, largest ones.
+    // x: its seed; y: the spheres it grows at most, the recipe's first, largest ones;
+    // z: the scales of billows that displace its surface, none for the plain union.
     public uint4 seed;
+
+    // Where the bench frame's `pos` lies in the cloud's recipe.
+    public float3 to_recipe(float3 pos)
+    {
+        float3 d = (pos - place.xyz) / place.w;
+        return float3(turn.x * d.x - turn.y * d.z, d.y, turn.y * d.x + turn.x * d.z);
+    }
 };
 
 // Kernels a thread to more elements than one row of a dispatch holds lay them out in

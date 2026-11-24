@@ -91,6 +91,8 @@ First measurements: `docs/research/20261124_2-per-frame-sky.md`.
 - **Differs from the frame above:** the view's cells are tiles and slices by
   distance, unsorted, in place of sorted tiles; the sun's depths are tables a sphere,
   filled from its own cloud's spheres alone, in place of tiles as the sun sees them.
-- **Not started:** billows, the sphere-graph light, one cloud's shadow on another,
+- **Billows are in** (`remeasured`, read at the march's samples within a band a
+  sphere): 12.6 to 22 ms a frame for 1,024 clouds by the view.
+- **Not started:** the sphere-graph light, one cloud's shadow on another,
   clouds grown with fewer spheres far off, shapes that change with time, aerial
   perspective, and the reference reading the spheres.

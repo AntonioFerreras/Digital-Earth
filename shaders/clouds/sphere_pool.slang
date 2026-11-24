@@ -9,9 +9,15 @@ import clouds.cloud_record;
 import shared.uniforms;
 
 public ConstantBuffer<SpherePoolUniforms> pool;
+public StructuredBuffer<CloudRecord> cloud_records;
 // Bench frame and units.
 public StructuredBuffer<float4> cloud_spheres;
 public StructuredBuffer<uint> cloud_sizes;
+// Per sphere, where its surface may lie once its cloud's billows displace it, as
+// distances out from its own surface in bench units: x the least and y the most. A
+// point nearer the centre than the least is inside the cloud whatever the billows
+// do, and none of the sphere reaches a point past the most.
+public StructuredBuffer<float2> sphere_bands;
 // Per sphere, a square of lines towards the sun over the sphere's disc as the sun sees
 // it, `pool.counts.y` a side, row by row: the length of cloud along each line past
 // where it leaves the sphere, or past the plane through the centre for a line that

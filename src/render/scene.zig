@@ -130,8 +130,9 @@ pub const CloudBench = struct {
     /// What the approximation reads the clouds from. `voxels`: the volumes the
     /// reference reads. `spheres`: the union of the clouds' spheres, which every frame
     /// grows from the clouds' seeds, lists in the cells of the view and marches, with
-    /// no volume and nothing kept from the frame before; it has no billows yet and
-    /// takes the `octaves` light.
+    /// no volume and nothing kept from the frame before; a cloud made with billows has
+    /// its spheres' surfaces displaced by them as the march reads it, and the light is
+    /// `octaves`'.
     density: Density = .voxels,
     /// With `density = .spheres`, a sky of clouds in place of the config's: a square of
     /// `sky_side` tiles a side about the camera, `sky_tile_m` each, a cloud of its own

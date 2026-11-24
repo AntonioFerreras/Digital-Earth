@@ -203,7 +203,7 @@ public struct SphereGraphUniforms {
 public struct SpherePoolUniforms {
     // x: the clouds; y: the sun's lines along a side of a sphere's table; z: the clouds
     // along a side of the sky's square about the camera, or zero where the host placed
-    // the clouds; w: unused.
+    // the clouds; w: the scales of billows a cloud of the sky has.
     public uint4 counts;
     // The sky's clouds, in bench units. x: the edge of the tiles of sky that hold one
     // each; y: the height of their recipes' origins; z: lengths per recipe unit;
@@ -211,6 +211,19 @@ public struct SpherePoolUniforms {
     public float4 sky;
     // xy: how far the wind has carried the sky along x and z; zw: unused.
     public float4 drift;
+};
+
+// The billows that displace the clouds' surfaces (clouds/sphere_billows.slang).
+public static const uint BILLOW_SCALES = 3;
+public struct BillowUniforms {
+    // The noise's values that stretch to 0 and 1, in x and y, and the stretched noise's
+    // mean, in z; w: unused.
+    public float4 stretch;
+    // Each scale's seed past its cloud's; w: unused.
+    public uint4 seed_steps;
+    // Per scale, coarsest first, in recipe units: x how far it moves the surface at
+    // most, y its billows' size; zw: unused.
+    public float4 scales[BILLOW_SCALES];
 };
 
 // The cells of the view that list the spheres a ray may meet (clouds/view_cells.slang).

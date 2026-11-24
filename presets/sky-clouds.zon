@@ -44,10 +44,10 @@
         42,
     },
     .cloud_billows = .{
-        false,
-        false,
-        false,
-        false,
+        true,
+        true,
+        true,
+        true,
     },
     .clouds = true,
     .water = .{
