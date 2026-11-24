@@ -36,7 +36,7 @@ device, for a whole sky of animated clouds, at a playable frame rate.
 | allocate bricks | a group of 64 threads to a sphere marks its bricks, claims slots, notes its cloud on them | done |
 | fill voxels | a group to a brick, a thread to a sample: `remeasured` off the brick's clouds' spheres | done |
 | skip air | the bricks' table, a flag per 8 bricks an axis, the rows of a cascade that hold cloud | done |
-| sun's light | a march towards the sun through the bricks at every step of the view | done, too slow near a cloud |
+| sun's light | a march towards the sun through the bricks at every step of the view, by the bricks' mean densities once deep | done, slow near a cloud |
 | high order scattering | `octaves`, its depths marched through the bricks | done |
 | render | a pixel walks the bricks from cascade to cascade | done |
 
@@ -44,20 +44,22 @@ Measurements: `docs/research/20261124_3-brick-sky.md`.
 
 ## Sizes, to start
 
-- 7 cascades of 128 bricks an axis; the first's voxels are 2 m, so it reaches 1 km
-  from the camera and the seventh 65 km.
+- 7 cascades of 128 bricks an axis; the first's bricks are 32 m and its voxels 4 m,
+  so it reaches 2 km from the camera and the seventh 131 km. Bricks of 16 m made the
+  light's walk near the camera three times as long.
 - A pool of 262,144 bricks, 9 samples an axis each so that a filtered read stays in
   its brick: 191 MB.
 - 4 clouds a brick at most.
 
 ## Known to be weak
 
-- **The light near a cloud.** Every step of the view marches to the sun through
-  bricks of 16 m; a cloud that fills the frame costs 65 ms. The light wants to be
-  made once a frame in the bricks, not once a step of the view.
-- **Voxels on screen.** A cascade's voxel spans 1/512 to 1/256 of its distance: 2 to
-  4 pixels at a 60 degree field of view, 4 to 8 at 31 degrees. A cloud 2 km off is
-  softer than its 2 m volume was.
+- **The light near a cloud.** Every step of the view marches to the sun through the
+  bricks; a cloud that fills the frame marches in 15 to 21 ms, the volumes' in 9.
+  The light wants to be made once a frame in the bricks, not once a step of the
+  view.
+- **Voxels on screen.** They are 4 m out to 2 km, and past that 1/512 to 1/256 of
+  their distance: 2 to 4 pixels at a 60 degree field of view, 4 to 8 at 31 degrees.
+  A cloud near the camera is softer than its 2 m volume was.
 - **Bricks off screen** are filled like those in view: about five in six from the
   side.
 - **Seams between cascades** are not blended.

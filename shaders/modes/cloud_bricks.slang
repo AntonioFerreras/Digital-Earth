@@ -237,6 +237,11 @@ void count_bricks()
 static const uint CANDIDATES = SLOT_CLOUDS * CLOUD_SPHERES_MAX;
 static groupshared uint reaching[CANDIDATES];
 static groupshared uint reaching_count;
+// The brick's samples' densities summed for its mean, in DENSITY_STEPS steps, each
+// weighted as the trapezoid rule over the brick's voxels weights it: by half along
+// each axis it lies at an end of.
+static groupshared uint density_sum;
+static const uint DENSITY_STEPS = 255;
 
 // From `point` to the surface of the pool's sphere `index` as its cloud's billows
 // displace it, where the density fades over `fade`.
@@ -257,7 +262,8 @@ float displaced(uint index, float3 point, float fade)
 
 // A group to a slot, a thread to a sample. The threads first list, a sphere each, the
 // spheres of the slot's clouds that reach the brick; each then reads its sample's
-// density off those alone: the union's of the spheres as
+// density off those alone, and adds it to the brick's mean, by which a brick whose
+// samples all came out cloud, or all air, is marked as such and read no more: the union's of the spheres as
 // displaced, fading over a voxel across the surface, and no billow read where a
 // sphere's band settles the sample.
 [shader("compute")]
@@ -275,7 +281,10 @@ void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint t
     float voxel = edge / float(BRICK_VOXELS);
     float3 low = bricks.corners[cascade].xyz + float3(brick) * edge;
     if (thread == 0)
+    {
         reaching_count = 0;
+        density_sum = 0;
+    }
     GroupMemoryBarrierWithGroupSync();
     uint cloud = thread < CANDIDATES ? brick_clouds[SLOT_CLOUDS * slot + thread / CLOUD_SPHERES_MAX] : NO_CLOUD;
     if (cloud != NO_CLOUD)
@@ -324,4 +333,17 @@ void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint t
     }
     float density = settled ? 1.0 : saturate(0.5 - nearest / voxel);
     brick_voxels_target[slot_texel(slot) + sample] = sqrt(density);
+    uint3 weights = select(sample == 0 || sample == BRICK_VOXELS, uint3(1), uint3(2));
+    InterlockedAdd(density_sum, weights.x * weights.y * weights.z * uint(density * float(DENSITY_STEPS) + 0.5));
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0)
+    {
+        uint whole = 8 * BRICK_VOXELS * BRICK_VOXELS * BRICK_VOXELS * DENSITY_STEPS;
+        if (density_sum == whole)
+            InterlockedOr(brick_table_target[index], BRICK_SOLID);
+        else if (density_sum == 0)
+            InterlockedAnd(brick_table_target[index], (1u << BRICK_SLOT_SHIFT) - 1);
+        else
+            InterlockedOr(brick_table_target[index], ((density_sum * BRICK_MEAN_STEPS + whole / 2) / whole) << BRICK_MEAN_SHIFT);
+    }
 }

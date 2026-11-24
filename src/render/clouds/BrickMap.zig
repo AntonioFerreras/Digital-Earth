@@ -45,7 +45,7 @@ const steps = [_]struct { entry: [*:0]const u8, over: enum { table, spheres, onc
 };
 
 pub const Settings = struct {
-    /// Bricks per axis of a cascade, a multiple of two groups.
+    /// Bricks per axis of a cascade, a multiple of four groups.
     bricks: u32,
     cascades: u32,
     /// The edge of the first cascade's bricks, in the frame the spheres are in.
@@ -83,7 +83,7 @@ pub fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
 }
 
 pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!BrickMap {
-    assert(settings.bricks % (2 * group_bricks) == 0);
+    assert(settings.bricks % (4 * group_bricks) == 0);
     assert(settings.cascades > 0 and settings.cascades <= uniforms.brick_cascades_max);
     const slot_count = settings.pool_side * settings.pool_side * settings.pool_depth;
     const table = try initBuffer(device, tableLength(settings.bricks, settings.cascades), .{}, "cloud brick table");
@@ -168,14 +168,15 @@ pub fn deinit(map: BrickMap) void {
     map.table.deinit();
 }
 
-/// Centres every cascade on `camera`, two bricks at a time, so that its voxels stay
-/// where they are while the camera moves within a brick and its box is made of whole
-/// bricks of the next cascade, which lies about it.
+/// Centres every cascade on `camera`, two groups of bricks at a time, so that its
+/// voxels stay where they are while the camera moves within a group and its box is
+/// made of whole groups of the next cascade, which lies about it.
 pub fn follow(map: *BrickMap, camera: [3]f32) void {
     const half: f32 = @floatFromInt(map.shared.size[0] / 2);
     for (map.shared.corners[0..map.shared.size[1]], 0..) |*corner, cascade| {
         const edge = map.shared.edge[0] * @as(f32, @floatFromInt(@as(u32, 1) << @intCast(cascade)));
-        for (corner[0..3], camera) |*lowest, at| lowest.* = (@floor(at / (2 * edge)) * 2 - half) * edge;
+        const snap = 2 * group_bricks * edge;
+        for (corner[0..3], camera) |*lowest, at| lowest.* = @floor(at / snap) * snap - half * edge;
     }
 }
 

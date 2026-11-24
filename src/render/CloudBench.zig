@@ -138,10 +138,10 @@ comptime {
     std.debug.assert(scene.CloudBench.sky_side_max * scene.CloudBench.sky_side_max <= Spheres.clouds_max);
 }
 
-/// The bricks of voxels: the first cascade's voxels the volumes' 2 m, so its bricks
-/// 16 m, 128 an axis; it reaches 1 km from the camera and the seventh 65 km. The pool
+/// The bricks of voxels: the first cascade's bricks 32 m, so its voxels 4 m, 128
+/// bricks an axis; it reaches 2 km from the camera and the seventh 131 km. The pool
 /// holds 262,144 bricks.
-const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 1.6, .pool_side = 64, .pool_depth = 64 };
+const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 3.2, .pool_side = 64, .pool_depth = 64 };
 
 /// Where a kernel declares the bench's globals, the sphere-graph light's, the
 /// cascades', the sphere pool's and the bricks'.
