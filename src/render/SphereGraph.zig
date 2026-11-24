@@ -1,5 +1,5 @@
 //! The sphere-graph light's state on the GPU (shaders/clouds/sphere_graph.slang): the
-//! spheres of the bench's procedural clouds in the bench frame and their cells,
+//! spheres of the bench's clouds in the bench frame and their cells,
 //! both from the host as the clouds are placed (SphereCells.zig); what each frame's
 //! solve (shaders/modes/cloud_bench_spheres.slang) writes for them, whose unknowns are
 //! kept from frame to frame; and the method's two tables, the sun's correction and the
@@ -13,33 +13,11 @@ const gpu = @import("../gpu.zig");
 const uniforms = @import("uniforms.zig");
 const CloudBench = @import("CloudBench.zig");
 const SphereCells = @import("SphereCells.zig");
-const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
-const BillowTables = @import("../assets/BillowTables.zig");
-const ErosionTables = @import("../assets/ErosionTables.zig");
 const Laps = @import("../Laps.zig");
 
 const log = std.log.scoped(.sphere_graph);
 
 spheres: gpu.Buffer,
-/// The clouds as their spheres and billows, for a march that reads no voxels
-/// (shaders/clouds/sphere_density.slang): per cloud its record, and every cloud's
-/// spheres in its own recipe frame, each with where its surface may lie; and both as
-/// last uploaded.
-clouds: gpu.Buffer,
-cloud_spheres: gpu.Buffer,
-/// Per cell of each cloud's grid over its recipe frame, where its list starts in
-/// `cloud_lists` and how many spheres it holds, or a sphere that holds the cell and
-/// `cell_full`; and the lists, the spheres whose surfaces may come within a cell's
-/// edge of the cell, deepest about its centre first.
-cloud_cells: gpu.Buffer,
-cloud_lists: gpu.Buffer,
-/// BillowTables' two, which that march reads the billows' noise from.
-noise: gpu.Texture,
-features: gpu.Texture,
-/// ErosionTables' two, the coarse and the detail.
-erosion: [2]gpu.Texture,
-cloud_records: [cloud_count_max][cloud_values][4]f32,
-cloud_placed: [sphere_count_max]PlacedSphere,
 /// SphereCells' arrays, under the same names.
 sphere_cells: gpu.Buffer,
 cells: gpu.Buffer,
@@ -73,19 +51,6 @@ shared: uniforms.SphereGraphUniforms,
 
 /// Every sphere of the clouds at most.
 const sphere_count_max = 1024;
-const cloud_count_max = uniforms.cloud_bench_volumes;
-/// CLOUD_VALUES in shaders/clouds/sphere_density.slang.
-const cloud_values = 5 + 2 * ProceduralCloud.pass_count;
-/// A cloud's grid of sphere lists has this many cells along its longest axis at most.
-const cloud_grid_cells_max = 64;
-/// CELL_FULL in shaders/clouds/sphere_density.slang: a cell some sphere holds past
-/// all the billows can take from it.
-const cell_full = std.math.maxInt(u32);
-/// A cloud's sphere in its recipe frame: xyz the centre and w the radius; then, as
-/// distances from its surface, outward positive, the least and the most at which the
-/// cloud's own surface may lie, and the least and the most the coarsest scale's shift
-/// is held to.
-const PlacedSphere = [2][4]f32;
 /// The lists' elements at most, per cell on average: past them the cells are built
 /// coarser.
 const faces_per_cell = 48;
@@ -109,20 +74,14 @@ comptime {
     for (tables) |table| assert(table.len == table_nodes * table_nodes * table_nodes * table_nodes * @sizeOf(f16));
 }
 
-/// A procedural cloud's spheres in its own frame, and where its volume lies; where
-/// the cloud is a function of them alone, its `billows` and per sphere the coarsest's
-/// `bands`, or with `erosion`, ProceduralCloud's, no billows and ErosionTables' reach
-/// either way as each sphere's band.
+/// A cloud's spheres in its own frame, and where its volume lies.
 pub const Cluster = struct {
     spheres: []const [4]f32,
-    erosion: ?[3]f32,
-    billows: ?[]const ProceduralCloud.Billow,
-    bands: []const [2]f32,
     volume: uniforms.CloudBenchVolumeUniforms,
     scale: f32,
 };
 
-pub fn init(gpa: std.mem.Allocator, device: gpu.Device, billow_tables: *const BillowTables, erosion_tables: *const ErosionTables) (gpu.Error || std.mem.Allocator.Error)!SphereGraph {
+pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
     const uploaded: gpu.Buffer.Usage = .{ .shader_resource = true, .copy_destination = true };
     const written: gpu.Buffer.Usage = .{ .shader_resource = true, .unordered_access = true };
     // Read back by `save`; the unknowns are also cleared from the host.
@@ -130,33 +89,6 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, billow_tables: *const Bi
     const cell_count = SphereCells.cell_count_max;
     const spheres = try initBuffer(device, sphere_count_max, [4]f32, .{ .shader_resource = true, .copy_source = true, .copy_destination = true }, "sphere graph spheres");
     errdefer spheres.deinit();
-    const clouds = try initBuffer(device, cloud_count_max * cloud_values, [4]f32, uploaded, "sphere graph clouds");
-    errdefer clouds.deinit();
-    const cloud_spheres = try initBuffer(device, sphere_count_max, PlacedSphere, uploaded, "sphere graph cloud spheres");
-    errdefer cloud_spheres.deinit();
-    // Both grow as the clouds need (`placeClouds`).
-    const cloud_cells = try initBuffer(device, 1, [2]u32, uploaded, "sphere graph cloud cells");
-    errdefer cloud_cells.deinit();
-    const cloud_lists = try initBuffer(device, 1, u32, uploaded, "sphere graph cloud lists");
-    errdefer cloud_lists.deinit();
-    const table_size: [3]u32 = @splat(BillowTables.size);
-    const gradient_halves = try BillowTables.halves(gpa, billow_tables.gradient);
-    defer gpa.free(gradient_halves);
-    const noise = try CloudBench.uploadTexels(device, table_size, .rgba16_float, std.mem.sliceAsBytes(gradient_halves), .{ .shader_resource = true }, "sphere graph noise");
-    errdefer noise.deinit();
-    const feature_halves = try BillowTables.halves(gpa, billow_tables.features);
-    defer gpa.free(feature_halves);
-    const features = try CloudBench.uploadTexels(device, table_size, .rgba16_float, std.mem.sliceAsBytes(feature_halves), .{ .shader_resource = true }, "sphere graph features");
-    errdefer features.deinit();
-    var erosion: [2]gpu.Texture = undefined;
-    var uploaded_erosion: usize = 0;
-    errdefer for (erosion[0..uploaded_erosion]) |table| table.deinit();
-    for (&erosion, [2][]const f32{ erosion_tables.coarse, erosion_tables.detail }) |*texture, table| {
-        const table_halves = try ErosionTables.halves(gpa, table);
-        defer gpa.free(table_halves);
-        texture.* = try CloudBench.uploadTexels(device, @splat(ErosionTables.size), .r16_float, std.mem.sliceAsBytes(table_halves), .{ .shader_resource = true }, "sphere graph erosion");
-        uploaded_erosion += 1;
-    }
     const sphere_cells = try initBuffer(device, sphere_count_max, [4]u32, uploaded, "sphere graph sphere cells");
     errdefer sphere_cells.deinit();
     const cells = try initBuffer(device, cell_count * SphereCells.cell_values, [4]f32, .{ .shader_resource = true, .copy_source = true, .copy_destination = true }, "sphere graph cells");
@@ -198,16 +130,6 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, billow_tables: *const Bi
     });
     return .{
         .spheres = spheres,
-        .clouds = clouds,
-        .cloud_spheres = cloud_spheres,
-        .cloud_cells = cloud_cells,
-        .cloud_lists = cloud_lists,
-        .noise = noise,
-        .features = features,
-        .erosion = erosion,
-        // No cloud's record is all NaN, so the first frame uploads.
-        .cloud_records = @splat(@splat(@splat(std.math.nan(f32)))),
-        .cloud_placed = undefined,
         .sphere_cells = sphere_cells,
         .cells = cells,
         .ranges = ranges,
@@ -244,13 +166,6 @@ pub fn deinit(graph: *SphereGraph) void {
     graph.ranges.deinit();
     graph.cells.deinit();
     graph.sphere_cells.deinit();
-    for (graph.erosion) |table| table.deinit();
-    graph.features.deinit();
-    graph.noise.deinit();
-    graph.cloud_lists.deinit();
-    graph.cloud_cells.deinit();
-    graph.cloud_spheres.deinit();
-    graph.clouds.deinit();
     graph.spheres.deinit();
     graph.* = undefined;
 }
@@ -276,11 +191,10 @@ fn benchPosition(volume: *const uniforms.CloudBenchVolumeUniforms, scale: f32, q
 }
 
 /// Places `clusters`' spheres in the bench frame and, where they have moved or the
-/// cloud's transport extinction per bench unit or the cells' cap or `exchange_through` has changed, builds
-/// their cells anew, uploads both and clears the unknowns; and sizes the grid of
-/// sphere lists over the volumes' boxes. Spheres past `sphere_count_max` are left out. With `sphere_density`
-/// the view's march reads the clouds from their spheres and billows, where every
-/// cloud is a function of them alone.
+/// cloud's transport extinction per bench unit or the cells' cap or `exchange_through`
+/// has changed, builds their cells anew, uploads both and clears the unknowns; and
+/// sizes the grid of sphere lists over the volumes' boxes. Spheres past
+/// `sphere_count_max` are left out.
 pub fn place(
     graph: *SphereGraph,
     gpa: std.mem.Allocator,
@@ -290,7 +204,6 @@ pub fn place(
     transport: f64,
     depth_cap: f64,
     exchange_through: bool,
-    sphere_density: bool,
 ) (gpu.Error || std.mem.Allocator.Error)!void {
     var placed: [sphere_count_max][4]f32 = undefined;
     var count: u32 = 0;
@@ -320,8 +233,6 @@ pub fn place(
         }
     }
     var laps: Laps = .start(io);
-    const analytic = try graph.placeClouds(gpa, device, clusters);
-    laps.end("cloud lists");
     const moved = count != graph.shared.counts[0] or !std.mem.eql(u8, std.mem.sliceAsBytes(placed[0..count]), std.mem.sliceAsBytes(graph.placed[0..count]));
     const rebuilt = moved or transport != graph.transport or depth_cap != graph.depth_cap or exchange_through != graph.exchange_through;
     var cell_count = graph.shared.counts[1];
@@ -374,159 +285,11 @@ pub fn place(
     const edge = @max(0.5 * radius_min, extent_max / grid_cells_max);
     var cells: [4]u32 = @splat(0);
     for (cells[0..3], low, high) |*n, l, h| n.* = std.math.clamp(@as(u32, @intFromFloat(@ceil((h - l) / edge))), 1, grid_cells_max);
-    cells[3] = @intFromBool(sphere_density and analytic);
     graph.shared = .{
         .counts = .{ count, cell_count, 0, point_count },
         .grid_origin = .{ low[0], low[1], low[2], edge },
         .grid_cells = cells,
     };
-}
-
-/// A cloud's grid of sphere lists over its recipe frame.
-const CloudGrid = struct {
-    low: [3]f32,
-    edge: f32,
-    size: [3]u32,
-
-    fn init(spheres: []const PlacedSphere) CloudGrid {
-        var low: [3]f32 = @splat(std.math.floatMax(f32));
-        var high: [3]f32 = @splat(-std.math.floatMax(f32));
-        var radius_min = std.math.floatMax(f32);
-        for (spheres) |sphere| {
-            const reach = sphere[0][3] + sphere[1][1];
-            for (&low, &high, sphere[0][0..3]) |*l, *h, c| {
-                l.* = @min(l.*, c - reach);
-                h.* = @max(h.*, c + reach);
-            }
-            radius_min = @min(radius_min, sphere[0][3]);
-        }
-        var extent_max: f32 = 0;
-        for (low, high) |l, h| extent_max = @max(extent_max, h - l);
-        // Cells the size of the smallest sphere, or as many as the grid may have.
-        const edge = @max(radius_min, extent_max / cloud_grid_cells_max);
-        var size: [3]u32 = undefined;
-        for (&size, low, high) |*n, l, h| n.* = @max(1, @as(u32, @intFromFloat(@ceil((h - l) / edge))));
-        return .{ .low = low, .edge = edge, .size = size };
-    }
-
-    /// Appends the grid's cells and their lists.
-    fn build(grid: CloudGrid, gpa: std.mem.Allocator, spheres: []const PlacedSphere, cells: *std.ArrayList([2]u32), lists: *std.ArrayList(u32)) std.mem.Allocator.Error!void {
-        const Listed = struct { distance: f32, sphere: u32 };
-        var listed: std.ArrayList(Listed) = .empty;
-        defer listed.deinit(gpa);
-        const half_diagonal = 0.5 * @sqrt(3.0) * grid.edge;
-        for (0..grid.size[2]) |z| for (0..grid.size[1]) |y| for (0..grid.size[0]) |x| {
-            listed.clearRetainingCapacity();
-            const at = [3]usize{ x, y, z };
-            var full: ?u32 = null;
-            for (spheres, 0..) |sphere, index| {
-                var squared: f32 = 0;
-                for (at, grid.low, sphere[0][0..3]) |cell, low, c| {
-                    const d = low + (@as(f32, @floatFromInt(cell)) + 0.5) * grid.edge - c;
-                    squared += d * d;
-                }
-                const distance = @sqrt(squared) - sphere[0][3];
-                if (distance + half_diagonal < sphere[1][0]) {
-                    full = @intCast(index);
-                    break;
-                }
-                // With a cell's edge to spare: no sphere left out comes nearer.
-                if (distance - half_diagonal <= sphere[1][1] + grid.edge) try listed.append(gpa, .{ .distance = distance, .sphere = @intCast(index) });
-            }
-            if (full) |holder| {
-                try cells.append(gpa, .{ holder, cell_full });
-                continue;
-            }
-            std.mem.sortUnstable(Listed, listed.items, {}, struct {
-                fn deeper(_: void, a: Listed, b: Listed) bool {
-                    return a.distance < b.distance;
-                }
-            }.deeper);
-            try cells.append(gpa, .{ @intCast(lists.items.len), @intCast(listed.items.len) });
-            for (listed.items) |entry| try lists.append(gpa, entry.sphere);
-        };
-    }
-};
-
-/// Replaces `buffer` by one of `size` bytes where it holds fewer.
-fn reserve(buffer: *gpu.Buffer, device: gpu.Device, size: u64, label: [*:0]const u8) gpu.Error!void {
-    if (size <= buffer.size) return;
-    const grown = try initBuffer(device, size / @sizeOf(u32), u32, .{ .shader_resource = true, .copy_destination = true }, label);
-    buffer.deinit();
-    buffer.* = grown;
-}
-
-/// Uploads the clouds' records, their spheres in each one's recipe frame and their
-/// grids of sphere lists where the records or the spheres have changed. Whether every
-/// cloud is a function of its spheres and billows.
-fn placeClouds(graph: *SphereGraph, gpa: std.mem.Allocator, device: gpu.Device, clusters: []const Cluster) (gpu.Error || std.mem.Allocator.Error)!bool {
-    var records: [cloud_count_max][cloud_values][4]f32 = @splat(@splat(@splat(0)));
-    var grids: [cloud_count_max]?CloudGrid = @splat(null);
-    var placed: [sphere_count_max]PlacedSphere = undefined;
-    var count: u32 = 0;
-    var cell_count: u32 = 0;
-    var analytic = clusters.len > 0;
-    for (clusters, records[0..clusters.len], grids[0..clusters.len]) |cluster, *record, *grid| {
-        const first = count;
-        for (cluster.spheres) |sphere| {
-            if (count == sphere_count_max) break;
-            placed[count] = @splat(@splat(0));
-            for (&placed[count][0], sphere) |*out, value| out.* = value / ProceduralCloud.unit;
-            count += 1;
-        }
-        const origin = benchPosition(&cluster.volume, cluster.scale, .{ 0, 0, 0 });
-        record[0] = .{ origin[0], origin[1], origin[2], 1.0 / (cluster.scale * ProceduralCloud.unit) };
-        record[1] = .{ cluster.volume.turn[0], cluster.volume.turn[1], @bitCast(first), @bitCast(count - first) };
-        const billows = cluster.billows orelse {
-            analytic = false;
-            continue;
-        };
-        record[2] = .{ @bitCast(@as(u32, @intCast(billows.len))), ProceduralCloud.voxel, if (cluster.erosion != null) ErosionTables.reach else 0, 0 };
-        if (cluster.erosion) |offset| {
-            record[5] = .{ offset[0], offset[1], offset[2], ErosionTables.coarse_period };
-            record[6] = .{ ErosionTables.detail_period, ErosionTables.detail_reach, 0, 0 };
-        }
-        // What the scales past the coarsest may add to its band, with the surface's fall.
-        var rest: f32 = 0.5 * ProceduralCloud.voxel;
-        for (billows, 0..) |billow, index| {
-            record[5 + 2 * index] = .{ billow.amplitude, billow.element_size, billow.low, billow.high };
-            record[6 + 2 * index] = .{ billow.mean, @bitCast(billow.seed), 0, 0 };
-            if (index > 0) rest += billow.amplitude;
-        }
-        for (placed[first..count], cluster.bands[0 .. count - first]) |*sphere, band| sphere[1] = .{ band[0] - rest, band[1] + rest, band[0], band[1] };
-        grid.* = .init(placed[first..count]);
-        record[3] = .{ grid.*.?.low[0], grid.*.?.low[1], grid.*.?.low[2], 1.0 / grid.*.?.edge };
-        record[4] = .{ @bitCast(grid.*.?.size[0]), @bitCast(grid.*.?.size[1]), @bitCast(grid.*.?.size[2]), @bitCast(cell_count) };
-        cell_count += grid.*.?.size[0] * grid.*.?.size[1] * grid.*.?.size[2];
-    }
-    const records_bytes = std.mem.sliceAsBytes(records[0..clusters.len]);
-    const placed_bytes = std.mem.sliceAsBytes(placed[0..count]);
-    if (std.mem.eql(u8, records_bytes, std.mem.sliceAsBytes(graph.cloud_records[0..clusters.len])) and
-        std.mem.eql(u8, placed_bytes, std.mem.sliceAsBytes(graph.cloud_placed[0..count]))) return analytic;
-    var cells: std.ArrayList([2]u32) = .empty;
-    defer cells.deinit(gpa);
-    var lists: std.ArrayList(u32) = .empty;
-    defer lists.deinit(gpa);
-    for (grids[0..clusters.len], records[0..clusters.len]) |maybe_grid, record| {
-        const grid = maybe_grid orelse continue;
-        const first: u32 = @bitCast(record[1][2]);
-        const sphere_count: u32 = @bitCast(record[1][3]);
-        try grid.build(gpa, placed[first..][0..sphere_count], &cells, &lists);
-    }
-    log.info("{d} clouds as spheres: {d} spheres, {d} cells, {d} listed", .{ clusters.len, count, cells.items.len, lists.items.len });
-    // Frames in flight may still read what these replace.
-    try device.waitIdle();
-    if (records_bytes.len > 0) try graph.clouds.upload(device, 0, records_bytes);
-    if (placed_bytes.len > 0) try graph.cloud_spheres.upload(device, 0, placed_bytes);
-    const cells_bytes = std.mem.sliceAsBytes(cells.items);
-    const lists_bytes = std.mem.sliceAsBytes(lists.items);
-    try reserve(&graph.cloud_cells, device, cells_bytes.len, "sphere graph cloud cells");
-    try reserve(&graph.cloud_lists, device, lists_bytes.len, "sphere graph cloud lists");
-    if (cells_bytes.len > 0) try graph.cloud_cells.upload(device, 0, cells_bytes);
-    if (lists_bytes.len > 0) try graph.cloud_lists.upload(device, 0, lists_bytes);
-    graph.cloud_records = records;
-    graph.cloud_placed = placed;
-    return analytic;
 }
 
 /// Writes the solve as the last frame left it to `path`, for validation

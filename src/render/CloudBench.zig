@@ -117,14 +117,6 @@ const Global = enum {
     cloud_shadow_map,
     graph,
     graph_spheres,
-    graph_clouds,
-    graph_cloud_spheres,
-    graph_cloud_cells,
-    graph_cloud_lists,
-    graph_noise,
-    graph_features,
-    graph_erosion_coarse,
-    graph_erosion_detail,
     graph_sphere_cells,
     graph_cells,
     graph_ranges,
@@ -228,12 +220,6 @@ const Volume = struct {
     uniforms: uniforms.CloudBenchVolumeUniforms,
     /// The cloud's spheres in its own frame, unscaled.
     spheres: [][4]f32,
-    /// ProceduralCloud's.
-    analytic: bool,
-    erosion: ?[3]f32,
-    billows: [ProceduralCloud.pass_count]ProceduralCloud.Billow,
-    billow_count: u32,
-    bands: [][2]f32,
     /// What the GPU makes its voxels of, where the host holds none of them.
     shaped: ?Shaped,
 
@@ -259,7 +245,7 @@ const Volume = struct {
             error.OutOfMemory => |other| return other,
         };
         errdefer gpa.free(cloud.spheres);
-        errdefer gpa.free(cloud.bands);
+        defer gpa.free(cloud.bands);
         defer cloud.volume.deinit(gpa);
         const volume = &cloud.volume;
         laps.end("density");
@@ -292,11 +278,6 @@ const Volume = struct {
                 .firsts = @splat(0),
             },
             .spheres = cloud.spheres,
-            .analytic = cloud.analytic,
-            .erosion = cloud.erosion,
-            .billows = cloud.scales,
-            .billow_count = cloud.scale_count,
-            .bands = cloud.bands,
             .shaped = null,
         };
     }
@@ -336,17 +317,11 @@ const Volume = struct {
                 .firsts = @splat(0),
             },
             .spheres = cluster.spheres,
-            .analytic = false,
-            .erosion = null,
-            .billows = undefined,
-            .billow_count = 0,
-            .bands = &.{},
             .shaped = .{ .io = procedural.io, .seed = procedural.seed, .billowy = procedural.billowy },
         };
     }
 
     fn deinit(volume: *Volume, gpa: std.mem.Allocator) void {
-        gpa.free(volume.bands);
         gpa.free(volume.spheres);
         volume.* = undefined;
     }
@@ -445,7 +420,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     defer billow_tables.deinit(gpa);
     var erosion_tables: ErosionTables = try .init(gpa);
     defer erosion_tables.deinit(gpa);
-    var graph: SphereGraph = try .init(gpa, device, &billow_tables, &erosion_tables);
+    var graph: SphereGraph = try .init(device);
     errdefer graph.deinit();
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
@@ -741,19 +716,12 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     const graph = &mode.graph;
     var clusters: [volume_count]SphereGraph.Cluster = undefined;
     for (mode.volumes, clusters[0..mode.volumes.len]) |volume, *cluster| {
-        cluster.* = .{
-            .spheres = volume.spheres,
-            .billows = if (volume.analytic) volume.billows[0..volume.billow_count] else null,
-            .erosion = volume.erosion,
-            .bands = volume.bands,
-            .volume = volume.uniforms,
-            .scale = volume.scale,
-        };
+        cluster.* = .{ .spheres = volume.spheres, .volume = volume.uniforms, .scale = volume.scale };
     }
     const bench = &frame.cloud_bench;
     const transport = transportShare() * bench.medium[0] * bench.origin[3];
     const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
-    try graph.place(std.heap.page_allocator, mode.io.?, mode.device, clusters[0..mode.volumes.len], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through, bench.graph[3] != 0);
+    try graph.place(std.heap.page_allocator, mode.io.?, mode.device, clusters[0..mode.volumes.len], transport, @as(f32, @bitCast(bench.graph[2])), flags.graph_exchange_through);
     if (!graph.series_baked) {
         try mode.dispatch(mode.graph_series, command_list, shared, frame, mode.graph_series.mode_kernel.kernel.groupCount(.{ SphereGraph.series_size[0], SphereGraph.series_size[1], 1 }));
         graph.series_baked = true;
@@ -825,14 +793,6 @@ fn dispatch(
                 .cloud_shadow_map => .{ .texture = mode.cloud_shadow_placeholder },
                 .graph => .{ .data = std.mem.asBytes(&mode.graph.shared) },
                 .graph_spheres => .{ .buffer = mode.graph.spheres },
-                .graph_clouds => .{ .buffer = mode.graph.clouds },
-                .graph_cloud_spheres => .{ .buffer = mode.graph.cloud_spheres },
-                .graph_cloud_cells => .{ .buffer = mode.graph.cloud_cells },
-                .graph_cloud_lists => .{ .buffer = mode.graph.cloud_lists },
-                .graph_noise => .{ .texture = mode.graph.noise },
-                .graph_features => .{ .texture = mode.graph.features },
-                .graph_erosion_coarse => .{ .texture = mode.graph.erosion[0] },
-                .graph_erosion_detail => .{ .texture = mode.graph.erosion[1] },
                 .graph_sphere_cells => .{ .buffer = mode.graph.sphere_cells },
                 .graph_cells => .{ .buffer = mode.graph.cells },
                 .graph_ranges => .{ .buffer = mode.graph.ranges },

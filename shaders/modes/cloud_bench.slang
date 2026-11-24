@@ -8,7 +8,6 @@
 import atmosphere.media;
 import atmosphere.phase;
 import clouds.bench_volume;
-import clouds.sphere_density;
 import clouds.sphere_graph;
 import clouds.sphere_light;
 import common.constants;
@@ -328,34 +327,6 @@ void march_view<M : IViewMarch>(inout M march, float3 pos, float3 dir, float pha
     }
 }
 
-// `march_view` through the first `count` clouds as their spheres and billows
-// (clouds/sphere_density.slang), with no volume read: the stretches of the ray that
-// may hold cloud, each paced a majorant cell's length at a time as a walk paces its
-// cells, under the cloud's whole extinction.
-void march_spheres<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, uint count, inout Rng rng)
-{
-    BenchVolume volume = BenchVolume(0);
-    float voxel = finest_voxel(count);
-    float step = MARCH_STEP_VOXELS * voxel;
-    float step_max = bench.march.w * voxel;
-    for (float2 span = clouds_span(pos, dir, 0.0, count); span.x < FLOAT_MAX && march.active(); span = clouds_span(pos, dir, span.y, count))
-    {
-        for (float start = span.x; start < span.y && march.active(); start += volume.cell_length)
-        {
-            uint step_count;
-            float dt;
-            march_steps(min(volume.cell_length, span.y - start), volume.extinction, step, step_max, march.depth(), bench.march.x, step_count, dt);
-            for (uint i = 0; i < step_count && march.active(); i++)
-            {
-                float3 position = pos + (start + (float(i) + phase) * dt) * dir;
-                float density = clouds_density(position, count);
-                if (density > 0.0)
-                    march.step(position, volume.extinction * density, dt, rng);
-            }
-        }
-    }
-}
-
 // Wrenninge, Kulla and Lundqvist 2013's octaves ("Oz: The Great and Volumetric") for
 // a view: each light scattered `count` times over, octave i with its optical depth to
 // the point times a^i, a share b^i, and a Henyey-Greenstein lobe of eccentricity c^i g,
@@ -577,21 +548,11 @@ struct GraphMarch : IViewMarch
         {
             // The optical depths towards the sun and on past the step, to the volumes'
             // ends both ways: the table reads either depth however deep.
-            float2 depths;
             float2 offsets = rng.next4().xy;
             uint level = uint(bench.march.z);
             uint count = bench.volume_count.x;
-            if (graph.grid_cells.w != 0)
-            {
-                float extinction = BenchVolume(0).extinction;
-                depths.x = clouds_optical_depth(position, light.sun_direction, extinction, finest_voxel(count), FLOAT_MAX, offsets.x, count);
-                depths.y = clouds_optical_depth(position, -light.sun_direction, extinction, finest_voxel(count), FLOAT_MAX, offsets.y, count);
-            }
-            else
-            {
-                depths.x = optical_depth_volumes(position, light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.x);
-                depths.y = optical_depth_volumes(position, -light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.y);
-            }
+            float2 depths = float2(optical_depth_volumes(position, light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.x),
+                                   optical_depth_volumes(position, -light.sun_direction, FLOAT_MAX, 1.0, FLOAT_MAX, level, count, offsets.y));
             float sun_slope = -dot(float3(gradient[0].x, gradient[1].x, gradient[2].x), light.sun_direction);
             fluence.x += sun_correction(share * depths.x, share * depths.y, fluence.x, sun_slope / transport);
             float forward = forward_series(depths.x + view_depth + 0.5 * extinction * dt, single_phase, series_angle);
@@ -647,10 +608,7 @@ void sphere_graph_main(uint3 thread: SV_DispatchThreadID)
     march.transmittance = 1.0;
     march.closure_transmittance = 1.0;
     march.view_depth = 0.0;
-    if (graph.grid_cells.w != 0)
-        march_spheres(march, ray.pos, ray.dir, phase, bench.volume_count.x, ray.s.rng);
-    else
-        march_view(march, ray.pos, ray.dir, phase, bench.volume_count.x, ray.s.rng);
+    march_view(march, ray.pos, ray.dir, phase, bench.volume_count.x, ray.s.rng);
     float behind = exp(-march.view_depth);
     float3 radiance = march.radiance;
     if (march.closure)

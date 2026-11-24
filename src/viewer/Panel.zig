@@ -323,7 +323,6 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         _ = c.ImGui_SliderScalarEx("sphere graph sweeps", c.ImGuiDataType_U32, &bench.graph_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
         _ = c.ImGui_Checkbox("sphere graph cut cells", &bench.graph_cells_cut);
         if (bench.graph_cells_cut) slider("sphere graph cell depth", &bench.graph_cell_depth, ranges.bench_graph_cell_depth);
-        enumCombo(scene.CloudBench.GraphDensity, "sphere graph density", &bench.graph_density);
         enumCombo(scene.CloudBench.GraphExchange, "sphere graph exchange", &bench.graph_exchange);
         enumCombo(scene.CloudBench.GraphView, "sphere graph view", &bench.graph_view);
         if (bench.graph_view == .closure) {

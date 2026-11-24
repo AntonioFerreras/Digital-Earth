@@ -19,7 +19,6 @@
 
 import atmosphere.phase;
 import clouds.bench_volume;
-import clouds.sphere_density;
 import clouds.sphere_graph;
 import common.constants;
 import common.geometry;

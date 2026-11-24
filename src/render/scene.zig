@@ -156,12 +156,6 @@ pub const CloudBench = struct {
     /// a sphere deeper than that is cut into 7, 15 or 27 cells
     /// (src/render/SphereCells.zig).
     graph_cell_depth: f64 = 4,
-    /// What its view's march reads the clouds' density from. `voxels`: the volumes, as
-    /// every other light does. `spheres`: the clouds' spheres and billows alone
-    /// (shaders/clouds/sphere_density.slang), where every cloud is made with a
-    /// `cloud_noise` that is a function of them, `remeasured` or `eroded`; else the
-    /// voxels stand in.
-    graph_density: GraphDensity = .voxels,
     /// How the sphere-graph light's fluence reaches the view. `rescaled`, the method's
     /// authors' way: scattered isotropically in the medium rescaled to the transport
     /// extinction, through which the view then sees a transport mean free path deep.
@@ -228,7 +222,6 @@ pub const CloudBench = struct {
     pub const GraphForwardSky = enum { scattered, smoothed };
     pub const GraphBlend = enum { across, holding };
     pub const GraphExchange = enum { through, walls };
-    pub const GraphDensity = enum(u32) { voxels, spheres };
     pub const DiffuseLight = enum { sphere_graph, octaves };
     /// Tagged by its walk level.
     pub const MarchCells = enum(u32) { @"1", @"2", @"4" };
@@ -335,7 +328,7 @@ pub const CloudBench = struct {
             .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
             .samples = @splat(0),
             .volume_count = @splat(0),
-            .graph = .{ bench.graph_sweeps, 0, @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), @backingInt(bench.graph_density) },
+            .graph = .{ bench.graph_sweeps, 0, @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), 0 },
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
             .atlas_texel = @splat(0),
             .volumes = @splat(std.mem.zeroes(uniforms.CloudBenchVolumeUniforms)),

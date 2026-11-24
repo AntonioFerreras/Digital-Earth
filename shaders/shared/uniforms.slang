@@ -167,11 +167,10 @@ public struct CloudBenchUniforms {
     // x: the volumes, the first of `volumes`; y: the scatter a dispatch of the sky's
     // scatters' bake works on; zw: unused.
     public uint4 volume_count;
-    // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; y:
-    // unused; z: the bits of the float its cells are at most across, in transport mean
-    // free paths, infinity where no sphere is cut, which the host alone reads
-    // (src/render/SphereCells.zig); w: whether the host is to have the view's march read
-    // the clouds from their spheres.
+    // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; z: the
+    // bits of the float its cells are at most across, in transport mean free paths,
+    // infinity where no sphere is cut, which the host alone reads
+    // (src/render/SphereCells.zig); yw: unused.
     public uint4 graph;
     // The octaves (modes/cloud_bench.slang's `Octaves`). x: their count; y, z, w: the
     // attenuation, contribution and eccentricity attenuation each octave multiplies in.
@@ -189,8 +188,7 @@ public struct SphereGraphUniforms {
     // xyz: the minimum corner of the grid of sphere lists, bench frame; w: its cells'
     // edge.
     public float4 grid_origin;
-    // xyz: its cells per axis; w: whether the view's march reads the clouds' density
-    // from their spheres and billows (clouds/sphere_density.slang), not the volumes.
+    // xyz: its cells per axis; w: unused.
     public uint4 grid_cells;
 };
 
