@@ -79,3 +79,18 @@ The targets are budgets, not measurements.
 - **Far clouds with fewer spheres** change their look, and may pop as they near.
 - **The reference** must read the same density function as the march, or the two are
   not one cloud.
+
+## Where it stands
+
+First measurements: `docs/research/20261124_2-per-frame-sky.md`.
+
+- **Done, in its simplest form:** place, grow, sun tables, view cells and march, as
+  the bench's `density = .spheres` with a sky of up to 45 by 45 clouds
+  (`presets/sky-clouds.zon`). 1,024 clouds, 126,000 spheres, cost 7 to 11 ms a frame
+  at 1920 x 1080 by the view.
+- **Differs from the frame above:** the view's cells are tiles and slices by
+  distance, unsorted, in place of sorted tiles; the sun's depths are tables a sphere,
+  filled from its own cloud's spheres alone, in place of tiles as the sun sees them.
+- **Not started:** billows, the sphere-graph light, one cloud's shadow on another,
+  clouds grown with fewer spheres far off, shapes that change with time, aerial
+  perspective, and the reference reading the spheres.

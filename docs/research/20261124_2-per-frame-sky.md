@@ -39,7 +39,11 @@ clouds on a regular grid in the same view the march took 4.1 ms.
   a cloud: a thread to each of a sphere's 64 lines merges the stretches the line
   spends in each of its own cloud's spheres. They hold no other cloud's shadow yet.
 - **The view's cells and the march do not grow with the sky**: far clouds are small
-  on screen. A view that fills the frame with near cloud has not been timed.
+  on screen.
+- **A near cloud costs more than the sky behind it.** With one cloud filling most of
+  the frame and 1,023 behind it (`presets/sky-clouds.zon`): grow 1.57, sun tables
+  5.20, view cells 2.24, march 2.28; 11.3 ms. A near sphere covers thousands of
+  cells, and its thread counts itself into each in turn.
 
 ## Growing a cloud: one thread against a group
 
