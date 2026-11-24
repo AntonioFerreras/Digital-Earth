@@ -538,9 +538,12 @@ struct SphereMarch
     }
 };
 
-// The spheres of a cell that one ray's march holds at a time; the rest of a longer
-// list go unseen.
+// The spheres one ray's march holds at a time. Where a ray meets more within a slice
+// the march takes the slice in stretches, each half the one before, until a stretch
+// holds no more than these or has been halved HALVINGS_MAX times, past which the
+// stretch's later spheres go unseen.
 static const uint HITS_MAX = 16;
+static const uint HALVINGS_MAX = 6;
 // The union's surface fades over the edge of a voxel of the volumes, which the
 // reference reads, so that the two show one cloud.
 static const float SURFACE_BLUR = 0.2;
@@ -582,63 +585,86 @@ void spheres_main(uint3 thread: SV_DispatchThreadID)
         float blur = max(SURFACE_BLUR, span.x * spread);
         uint indices[HITS_MAX];
         float4 spheres[HITS_MAX];
-        uint count = 0;
-        float start = span.y;
-        float stop = span.x;
-        for (uint k = 0; k < list.count && count < HITS_MAX; k++)
+        float from = span.x;
+        while (from < span.y && march.active())
         {
-            uint index = view_lists[list.first + k];
-            float4 sphere = cloud_spheres[index];
-            float2 hit = ray_sphere(ray.pos - sphere.xyz, ray.dir, sphere.w + 0.5 * blur);
-            if (hit.y <= span.x || hit.x >= span.y)
-                continue;
-            start = min(start, max(hit.x, span.x));
-            stop = max(stop, min(hit.y, span.y));
-            indices[count] = index;
-            spheres[count] = sphere;
-            count++;
-        }
-        float t = start;
-        while (t < stop && march.active())
-        {
-            float dt = min(max(STEP_DEPTH * (1.0 + march.depth()) / extinction, t * spread), stop - t);
-            float3 pos = ray.pos + (t + phase * dt) * ray.dir;
-            // How deep the union holds the point, and by which sphere.
-            float deepest = -FLOAT_MAX;
-            uint holder = 0;
-            float chord = 0.0;
-            float weight = 0.0;
-            for (uint h = 0; h < count; h++)
+            // The stretch from `from` that the march takes next, and within it where the
+            // ray's spheres begin and end.
+            float to = span.y;
+            uint count;
+            float start;
+            float stop;
+            for (uint halving = 0;; halving++)
             {
-                float held = spheres[h].w - distance(pos, spheres[h].xyz);
-                if (held > deepest)
+                count = 0;
+                start = to;
+                stop = from;
+                bool full = false;
+                for (uint k = 0; k < list.count; k++)
                 {
-                    deepest = held;
-                    holder = h;
+                    uint index = view_lists[list.first + k];
+                    float4 sphere = cloud_spheres[index];
+                    float2 hit = ray_sphere(ray.pos - sphere.xyz, ray.dir, sphere.w + 0.5 * blur);
+                    if (hit.y <= from || hit.x >= to)
+                        continue;
+                    start = min(start, max(hit.x, from));
+                    stop = max(stop, min(hit.y, to));
+                    if (count == HITS_MAX)
+                    {
+                        full = true;
+                        continue;
+                    }
+                    indices[count] = index;
+                    spheres[count] = sphere;
+                    count++;
                 }
-                if (held > 0.0 && march.sun_shines)
-                {
-                    chord += held * sun_chord(indices[h], spheres[h], pos, sun_frame);
-                    weight += held;
-                }
+                if (!full || halving == HALVINGS_MAX)
+                    break;
+                to = 0.5 * (start + stop);
             }
-            float next = t + dt;
-            if (deepest > -0.5 * blur)
+            float t = start;
+            while (t < stop && march.active())
             {
-                if (weight == 0.0 && march.sun_shines)
+                float dt = min(max(STEP_DEPTH * (1.0 + march.depth()) / extinction, t * spread), stop - t);
+                float3 pos = ray.pos + (t + phase * dt) * ray.dir;
+                // How deep the union holds the point, and by which sphere.
+                float deepest = -FLOAT_MAX;
+                uint holder = 0;
+                float chord = 0.0;
+                float weight = 0.0;
+                for (uint h = 0; h < count; h++)
                 {
-                    chord = sun_chord(indices[holder], spheres[holder], pos, sun_frame);
-                    weight = 1.0;
+                    float held = spheres[h].w - distance(pos, spheres[h].xyz);
+                    if (held > deepest)
+                    {
+                        deepest = held;
+                        holder = h;
+                    }
+                    if (held > 0.0 && march.sun_shines)
+                    {
+                        chord += held * sun_chord(indices[h], spheres[h], pos, sun_frame);
+                        weight += held;
+                    }
                 }
-                float density = saturate(0.5 + deepest / blur);
-                march.step(extinction * density, dt, weight > 0.0 ? extinction * chord / weight : 0.0, extinction * max(deepest, 0.0));
+                float next = t + dt;
+                if (deepest > -0.5 * blur)
+                {
+                    if (weight == 0.0 && march.sun_shines)
+                    {
+                        chord = sun_chord(indices[holder], spheres[holder], pos, sun_frame);
+                        weight = 1.0;
+                    }
+                    float density = saturate(0.5 + deepest / blur);
+                    march.step(extinction * density, dt, weight > 0.0 ? extinction * chord / weight : 0.0, extinction * max(deepest, 0.0));
+                }
+                else
+                    // Nothing lies nearer than the nearest of the ray's spheres.
+                    next = max(next, t - deepest - 0.5 * blur);
+                if (!(next > t))
+                    break;
+                t = next;
             }
-            else
-                // Nothing lies nearer than the nearest of the ray's spheres.
-                next = max(next, t - deepest - 0.5 * blur);
-            if (!(next > t))
-                break;
-            t = next;
+            from = to;
         }
     }
     float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
