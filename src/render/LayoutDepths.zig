@@ -12,6 +12,7 @@ const Io = std.Io;
 const gpu = @import("../gpu.zig");
 const CloudVolume = @import("../assets/CloudVolume.zig");
 const CloudBench = @import("CloudBench.zig");
+const DensityAtlas = @import("DensityAtlas.zig");
 const ProbeLayout = @import("ProbeLayout.zig");
 
 device: gpu.Device,
@@ -25,39 +26,49 @@ const LayoutUniforms = extern struct {
     voxels: [4]u32,
     texels: [4]u32,
     cells: [4]u32,
+    origin: [4]u32,
 };
 
-/// Marks the occupancy of `volume`, whose density `density` holds on the GPU.
-pub fn init(device: gpu.Device, volume: *const CloudVolume, density: gpu.Texture) gpu.Kernel.LayoutError!LayoutDepths {
-    const grid: ProbeLayout.Grid = .init(volume);
-    // The distances, which `mark_occupancy` overwrites with -1 where they hold no cloud.
-    const occupancy = try CloudBench.uploadVolume(device, grid.size, volume.distance, .{ .shader_resource = true, .unordered_access = true }, "cloud bench occupancy");
+/// Holds the distances inside the cloud of a volume of `voxels` per axis, which `mark`
+/// turns into its occupancy: `distance`, per texel of `grid`, or with none what the
+/// caller has the GPU write to `occupancy` before it marks.
+pub fn init(device: gpu.Device, grid: ProbeLayout.Grid, voxels: [3]u32, distance: ?[]const f16) gpu.Kernel.LayoutError!LayoutDepths {
+    const usage: gpu.Texture.Usage = .{ .shader_resource = true, .unordered_access = true };
+    const occupancy: gpu.Texture = if (distance) |values|
+        try CloudBench.uploadTexels(device, grid.size, .r16_float, std.mem.sliceAsBytes(values), usage, "cloud bench occupancy")
+    else
+        try .init(device, .{ .kind = .@"3d", .format = .r16_float, .width = grid.size[0], .height = grid.size[1], .depth_or_layers = grid.size[2], .usage = usage, .label = "cloud bench occupancy" });
     errdefer occupancy.deinit();
-
-    const mark: gpu.Kernel = try .init(device, "modes/cloud_bench_layout", "mark_occupancy", &.{});
-    defer mark.deinit();
-    const uniforms: LayoutUniforms = .{
-        .voxels = .{ volume.size[0], volume.size[1], volume.size[2], CloudVolume.distance_downsample },
-        .texels = .{ grid.size[0], grid.size[1], grid.size[2], 0 },
-        .cells = @splat(0),
-    };
-    try mark.checkLayout(LayoutUniforms, "layout");
-    const bindings = [_]gpu.CommandList.Binding{
-        .{ .param = try mark.param("layout"), .resource = .{ .data = std.mem.asBytes(&uniforms) } },
-        .{ .param = try mark.param("layout_density"), .resource = .{ .texture = density } },
-        .{ .param = try mark.param("layout_occupancy"), .resource = .{ .texture = occupancy } },
-    };
-    const commands: gpu.CommandList = try .begin(device);
-    const dispatched = commands.dispatch(mark, &bindings, mark.groupCount(grid.size));
-    try commands.submit(null);
-    try dispatched;
-    // `mark` goes once the GPU is done with it.
-    try device.waitIdle();
-
     const measure_cells: gpu.Kernel = try .init(device, "modes/cloud_bench_layout", "measure_cells", &.{});
     errdefer measure_cells.deinit();
     try measure_cells.checkLayout(LayoutUniforms, "layout");
-    return .{ .device = device, .grid = grid, .voxels = volume.size, .occupancy = occupancy, .measure_cells = measure_cells };
+    return .{ .device = device, .grid = grid, .voxels = voxels, .occupancy = occupancy, .measure_cells = measure_cells };
+}
+
+/// Marks the occupancy from the volume's density, which `density` holds from texel
+/// `origin` on; overwrites the distances with -1 where they hold no cloud.
+pub fn mark(depths: *const LayoutDepths, density: DensityAtlas, origin: [3]u32) gpu.Kernel.LayoutError!void {
+    const device = depths.device;
+    const kernel: gpu.Kernel = try .init(device, "modes/cloud_bench_layout", "mark_occupancy", &.{});
+    defer kernel.deinit();
+    const uniforms: LayoutUniforms = .{
+        .voxels = .{ depths.voxels[0], depths.voxels[1], depths.voxels[2], CloudVolume.distance_downsample },
+        .texels = .{ depths.grid.size[0], depths.grid.size[1], depths.grid.size[2], 0 },
+        .cells = @splat(0),
+        .origin = .{ origin[0], origin[1], origin[2], 0 },
+    };
+    try kernel.checkLayout(LayoutUniforms, "layout");
+    const bindings = [_]gpu.CommandList.Binding{
+        .{ .param = try kernel.param("layout"), .resource = .{ .data = std.mem.asBytes(&uniforms) } },
+        .{ .param = try kernel.param("layout_density"), .resource = .{ .texture = density.texture } },
+        .{ .param = try kernel.param("layout_occupancy"), .resource = .{ .texture = depths.occupancy } },
+    };
+    const commands: gpu.CommandList = try .begin(device);
+    const dispatched = commands.dispatch(kernel, &bindings, kernel.groupCount(depths.grid.size));
+    try commands.submit(null);
+    try dispatched;
+    // `kernel` goes once the GPU is done with it.
+    try device.waitIdle();
 }
 
 pub fn deinit(depths: *LayoutDepths) void {
@@ -71,11 +82,11 @@ pub fn source(depths: *const LayoutDepths) ProbeLayout.DepthSource {
 }
 
 /// Blocks until the GPU has measured the cells, as the layout's build goes on from them.
-fn measure(context: *const anyopaque, gpa: Allocator, io: Io, h0: f32, cells: [3]u32) ProbeLayout.BuildError!ProbeLayout.Depths {
+fn measure(context: *const anyopaque, gpa: Allocator, io: Io, h: f32, origin: [3]f32, cells: [3]u32) ProbeLayout.BuildError!ProbeLayout.Depths {
     _ = io;
     const depths: *const LayoutDepths = @ptrCast(@alignCast(context));
     const device = depths.device;
-    const ranges = try ProbeLayout.texelRanges(gpa, depths.grid, h0, cells);
+    const ranges = try ProbeLayout.texelRanges(gpa, depths.grid, h, origin, cells);
     defer gpa.free(ranges);
     const range_buffer: gpu.Buffer = try .init(device, .{
         .size = std.mem.sliceAsBytes(ranges).len,
@@ -100,6 +111,7 @@ fn measure(context: *const anyopaque, gpa: Allocator, io: Io, h0: f32, cells: [3
         .voxels = .{ depths.voxels[0], depths.voxels[1], depths.voxels[2], CloudVolume.distance_downsample },
         .texels = .{ depths.grid.size[0], depths.grid.size[1], depths.grid.size[2], 0 },
         .cells = .{ cells[0], cells[1], cells[2], 0 },
+        .origin = @splat(0),
     };
     const bindings = [_]gpu.CommandList.Binding{
         .{ .param = try kernel.param("layout"), .resource = .{ .data = std.mem.asBytes(&uniforms) } },

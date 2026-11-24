@@ -1,6 +1,12 @@
-// The cloud bench's volume (src/render/CloudBench.zig): a density grid in its own
-// frame, cloud units, with a majorant per cell of `bench.grid_size.w` voxels per edge
-// that bounds the filtered density anywhere in the cell.
+// The cloud bench's volumes (src/render/CloudBench.zig): each a density grid in its
+// own frame, cloud units, stored as its encoded square root
+// (src/render/DensityAtlas.zig), with a majorant per cell of `grid_size.w` voxels per
+// edge that bounds the filtered density anywhere in the cell. Every volume's density
+// and majorants share one texture each, so that a read binds nothing per volume. The
+// volumes' boxes may overlap, where their extinctions add; the `*_volumes` functions
+// track through them all, a volume at a time, the first `count` volumes: a kernel
+// that passes a count known at compile time has their loops unrolled and every
+// volume's uniforms at constant offsets, which instructions read directly.
 //
 // Importing this module declares the bench's globals next to those of
 // shared/bindings.slang.
@@ -11,15 +17,74 @@ import atmosphere.phase;
 import common.constants;
 import common.rng;
 import common.sampling;
+import common.spherical_harmonics;
 import shared.bindings;
 import shared.uniforms;
 
 public ConstantBuffer<CloudBenchUniforms> bench;
+// Every volume's density's root over its largest, side by side.
 public Texture3D<float> bench_density;
-public Texture3D<float> bench_majorant;
-// Of cells 2 and 4 times as large per axis, for walks of level 1 and 2.
-public Texture3D<float> bench_majorant_2;
-public Texture3D<float> bench_majorant_4;
+// Per volume, the majorants of its cells, then of cells 2 and 4 times as large per
+// axis, for walks of level 1 and 2, stacked along z.
+public Texture3D<float> bench_majorants;
+// Per volume, its density's levels: its mean density over cells of 2^level voxels per
+// axis, air past its grid, for levels DENSITY_LOD_FIRST to DENSITY_LOD_LAST, one after
+// another along z from its `lods.x`.
+public Texture3D<float> bench_density_lods;
+public static const uint DENSITY_LOD_FIRST = 3;
+public static const uint DENSITY_LOD_LAST = 7;
+
+// `xz` turned by the angle of cosine and sine `turn`, counter-clockwise seen from
+// above.
+public float2 turned(float2 xz, float2 turn)
+{
+    return float2(turn.x * xz.x + turn.y * xz.y, turn.x * xz.y - turn.y * xz.x);
+}
+
+// The bench frame's position of `world`, planet-centred metres.
+public float3 to_bench(float3 world)
+{
+    float3 u = (world - bench.origin.xyz) / bench.origin.w;
+    float2 xz = turned(u.xz, bench.turn.xy) + bench.turn.zw;
+    return float3(xz.x, u.y, xz.y);
+}
+
+// The bench frame's direction of `world`'s, planet-centred.
+public float3 bench_direction(float3 world)
+{
+    float2 xz = turned(world.xz, bench.turn.xy);
+    return float3(xz.x, world.y, xz.y);
+}
+
+// The planet-centred direction of the bench frame's `dir`.
+public float3 world_direction(float3 dir)
+{
+    float2 xz = turned(dir.xz, float2(bench.turn.x, -bench.turn.y));
+    return float3(xz.x, dir.y, xz.y);
+}
+
+// The direction towards the sun, in the bench frame.
+public float3 bench_sun_direction()
+{
+    return bench_direction(frame.sun_direction.xyz);
+}
+
+// Two directions square to the sun's and to each other.
+public void sun_frame(float3 sun, out float3 across, out float3 across2)
+{
+    across = normalize(cross(sun, abs(sun.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    across2 = cross(sun, across);
+}
+
+// The finest voxel edge over the volumes.
+public float finest_voxel(uint count)
+{
+    float voxel = FLOAT_MAX;
+    for (uint volume = 0; volume < count; volume++)
+        voxel = min(voxel, bench.volumes[volume].grid_min.w);
+    return voxel;
+}
+
 // Direction components below it count as zero: a ray that crosses the grid moves
 // far less than a voxel along them, and their crossing distances along the walk would
 // exceed what floats resolve, so that the walk never finishes.
@@ -37,8 +102,16 @@ public float3 safe_inverse(float3 dir)
     return 1.0 / select(crosses(dir), dir, float3(1e-30));
 }
 
+// A volume's grid, in its own frame moved to its pivot, where its methods take
+// positions and directions: `local` takes the bench frame's there, once per ray, so
+// that the steps along it cost what they would in the bench frame.
 public struct BenchVolume
 {
+    public uint index;
+    // Where the pivot lies in the bench frame, and the cosine and sine of the
+    // volume's turn there.
+    float3 pivot_at;
+    float2 turn;
     public float3 grid_min;
     public float3 grid_extent;
     public float voxel;
@@ -46,62 +119,140 @@ public struct BenchVolume
     // Of a majorant cell.
     public float cell_length;
     public float extinction;
+    // Voxels per axis.
+    public uint3 size;
+    // xyz: its first texel in `bench_density`; w: the density an encoded 1 stands for.
+    float4 density_origin;
+    // Past which its density is clipped.
+    float density_max;
+    // Its first slice in `bench_majorants` of each walk level.
+    uint3 majorant_firsts;
+    // Its first slice in `bench_density_lods`.
+    uint lods_first;
 
-    public __init()
+    // Reads the fields one by one, as a copy of the whole indexed struct goes through
+    // local memory.
+    public __init(uint index)
     {
-        voxel = bench.grid_min.w;
-        grid_min = bench.grid_min.xyz;
-        grid_extent = float3(bench.grid_size.xyz) * voxel;
-        cells = (bench.grid_size.xyz + bench.grid_size.w - 1) / bench.grid_size.w;
-        cell_length = float(bench.grid_size.w) * voxel;
+        this.index = index;
+        float4 turn_pivot = bench.volumes[index].turn;
+        float3 pivot = float3(turn_pivot.z, 0.0, turn_pivot.w);
+        float4 shift = bench.volumes[index].shift;
+        pivot_at = shift.xyz + pivot;
+        density_max = shift.w;
+        turn = turn_pivot.xy;
+        uint4 grid_size = bench.volumes[index].grid_size;
+        size = grid_size.xyz;
+        voxel = bench.volumes[index].grid_min.w;
+        grid_min = bench.volumes[index].grid_min.xyz - pivot;
+        grid_extent = float3(size) * voxel;
+        cells = (size + grid_size.w - 1) / grid_size.w;
+        cell_length = float(grid_size.w) * voxel;
         extinction = bench.medium.x * bench.origin.w;
+        density_origin = bench.volumes[index].density;
+        majorant_firsts = bench.volumes[index].firsts.xyz;
+        lods_first = bench.volumes[index].lods.x;
     }
 
-    // The grid's centre in planet-centred metres, where the sky and the sun are taken.
-    public float3 world_centre()
+    public float3 local(float3 pos)
     {
-        return bench.origin.xyz + bench.origin.w * (grid_min + 0.5 * grid_extent);
+        float3 r = pos - pivot_at;
+        float2 xz = turned(r.xz, float2(turn.x, -turn.y));
+        return float3(xz.x, r.y, xz.y);
     }
 
-    // `world` in planet-centred metres.
-    public float3 to_cloud(float3 world)
+    public float3 local_direction(float3 dir)
     {
-        return (world - bench.origin.xyz) / bench.origin.w;
+        float2 xz = turned(dir.xz, float2(turn.x, -turn.y));
+        return float3(xz.x, dir.y, xz.y);
     }
 
-    // Texture coordinates of the grid, and of any grid covering the same box.
-    public float3 uvw(float3 pos)
+    public float3 bench_position(float3 q)
     {
-        return (pos - grid_min) / grid_extent;
+        float2 xz = turned(q.xz, turn);
+        return float3(xz.x, q.y, xz.y) + pivot_at;
     }
 
-    public float extinction_at(float3 pos)
+    // The density at voxel coordinates `q`, the square of the roots filtered as a
+    // clamping trilinear sampler filters the dense grid.
+    public float density(float3 q)
     {
-        return extinction * bench_density.SampleLevel(linear_clamp, uvw(pos), 0.0);
+        // The clamp to the outer voxels' centres gives what the sampler's clamp to the
+        // edge gives, and keeps the filter off the neighbouring volumes' texels.
+        float3 t = clamp(q, 0.5, float3(size) - 0.5);
+        float root = bench_density.SampleLevel(linear_clamp, (t + density_origin.xyz) * bench.atlas_texel.xyz, 0.0);
+        return min(density_origin.w * root * root, density_max);
     }
 
-    // The tricubic B-spline's eight filtered fetches. Its support reaches two voxels,
+    // The majorant of cell `cell` of walk level `level`.
+    public float majorant(uint3 cell, uint level)
+    {
+        // Selected, not indexed: a vector indexed at run time goes through local memory.
+        uint first = level == 0 ? majorant_firsts.x : level == 1 ? majorant_firsts.y : majorant_firsts.z;
+        return min(bench_majorants.Load(int4(cell.xy, first + cell.z, 0)), density_max);
+    }
+
+    // Its first slice in `bench_density_lods` of the cells of 2^level voxels.
+    public uint lods_slice(uint level)
+    {
+        uint first = lods_first;
+        for (uint below = DENSITY_LOD_FIRST; below < level; below++)
+            first += (size.z + (1u << below) - 1) >> below;
+        return first;
+    }
+
+    // Where `q` reads the cells of 2^level voxels, DENSITY_LOD_FIRST to
+    // DENSITY_LOD_LAST, in `bench_density_lods`'s layout, trilinear between their
+    // centres: the texture coordinate.
+    public float3 lods_coordinate(float3 q, uint level)
+    {
+        uint3 cells = (size + (1u << level) - 1) >> level;
+        // Clamped to the outer cells' centres, which keeps the filter off the
+        // neighbouring levels' and volumes' cells.
+        float3 t = clamp((q - grid_min) / (voxel * float(1u << level)), 0.5, float3(cells) - 0.5);
+        uint3 texels;
+        bench_density_lods.GetDimensions(texels.x, texels.y, texels.z);
+        return float3(t.xy, t.z + float(lods_slice(level))) / float3(texels);
+    }
+
+    // The mean extinction over the cells of a level at `coordinate` of `lods_coordinate`.
+    public float mean_extinction(float3 coordinate)
+    {
+        return extinction * min(bench_density_lods.SampleLevel(linear_clamp, coordinate, 0.0), density_max);
+    }
+
+    public bool contains(float3 q)
+    {
+        return all(q >= grid_min && q < grid_min + grid_extent);
+    }
+
+    public float extinction_at(float3 q)
+    {
+        return extinction * density((q - grid_min) / voxel);
+    }
+
+    // The tricubic B-spline's eight trilinear reads. Its support reaches two voxels,
     // so it may exceed the majorant slightly, which only paces a march.
-    public float extinction_cubic(float3 pos)
+    public float extinction_cubic(float3 q)
     {
-        float3 size = float3(bench.grid_size.xyz);
-        CubicTaps<3> taps = CubicTaps<3>(uvw(pos) * size - 0.5, size);
-        float density = 0.0;
+        // Taps in voxel coordinates, as the grid's size is left at one.
+        CubicTaps<3> taps = CubicTaps<3>((q - grid_min) / voxel - 0.5, float3(1.0));
+        float filtered = 0.0;
         for (uint lobe = 0; lobe < 8; lobe++)
         {
             bool3 up = bool3((lobe & 1) != 0, (lobe & 2) != 0, (lobe & 4) != 0);
             float3 weight = select(up, taps.g1, taps.g0);
-            density += weight.x * weight.y * weight.z * bench_density.SampleLevel(linear_clamp, select(up, taps.upper, taps.lower), 0.0);
+            filtered += weight.x * weight.y * weight.z * density(select(up, taps.upper, taps.lower));
         }
-        return extinction * density;
+        return extinction * filtered;
     }
 
     // Where the ray enters and leaves the grid's box; entry >= exit for a miss.
-    public float2 box_range(float3 pos, float3 dir)
+    public float2 box_range(float3 q, float3 dir)
     {
         float3 inverse = safe_inverse(dir);
-        float3 t0 = (grid_min - pos) * inverse;
-        float3 t1 = (grid_min + grid_extent - pos) * inverse;
+        float3 t0 = (grid_min - q) * inverse;
+        float3 t1 = (grid_min + grid_extent - q) * inverse;
         float3 near = min(t0, t1);
         float3 far = max(t0, t1);
         return float2(max(max(near.x, near.y), near.z), min(min(far.x, far.y), far.z));
@@ -112,6 +263,15 @@ public struct BenchVolume
 // vertical at the cloud, in Hillaire's latitude mapping, which spends texels near the
 // horizon.
 public static const uint2 BENCH_SKY_SIZE = uint2(256, 128);
+// The scatters modes/cloud_bench_sky.slang's `bake_sky_scatters` blurs the sky by, none
+// first. Past them the droplets' phase has faded the bands above the sky's harmonics
+// to a hundredth.
+public static const uint BENCH_SKY_SCATTERS = 6;
+// Where the sky's harmonics in the sun's frame start along modes/cloud_bench_sky.slang's
+// `bench_sun_target`, past the sun's irradiance and the sky's own harmonics, and then the
+// flux of the sky's light per harmonic of the transmittance, each axis's in turn.
+public static const uint BENCH_SUN_FRAME_SKY = 1 + SH3_COUNT;
+public static const uint BENCH_SKY_DIRECT_FLUX = BENCH_SUN_FRAME_SKY + SH2_COUNT;
 
 public float2 sky_uv(float3 dir)
 {
@@ -174,9 +334,7 @@ public struct MajorantWalk
     // cloud, whose light falls as exp(-depth) so that an error in it counts the less.
     public void steps(float step, float step_max, float depth, float scale, out uint count, out float length)
     {
-        float span = stop - start;
-        count = uint(ceil(scale * span / clamp(STEP_MAJORANT_DEPTH * (1.0 + depth) / majorant, step, step_max)));
-        length = span / float(count);
+        march_steps(stop - start, majorant, step, step_max, depth, scale, count, length);
     }
 
     // Moves to the next cell along the ray.
@@ -184,9 +342,12 @@ public struct MajorantWalk
     public void advance(BenchVolume volume)
     {
         uint axis = t_next.x < t_next.y ? (t_next.x < t_next.z ? 0 : 2) : (t_next.y < t_next.z ? 1 : 2);
-        cell[axis] += step[axis];
-        t_next[axis] += t_delta[axis];
-        if (cell[axis] < 0 || cell[axis] >= cells[axis])
+        // Masked, not indexed by `axis`, which would put the walk in local memory.
+        bool3 moved = axis == uint3(0, 1, 2);
+        cell += select(moved, step, int3(0));
+        t_next += select(moved, t_delta, float3(0.0));
+        // A cell before the first wraps to past the last.
+        if (any(uint3(select(moved, cell, int3(0))) >= uint3(cells)))
         {
             start = end;
             return;
@@ -199,14 +360,52 @@ public struct MajorantWalk
     {
         start = t;
         stop = min(min(min(t_next.x, t_next.y), t_next.z), end);
-        float bound = level == 0 ? bench_majorant.Load(int4(cell, 0))
-                    : level == 1 ? bench_majorant_2.Load(int4(cell, 0))
-                                 : bench_majorant_4.Load(int4(cell, 0));
-        majorant = volume.extinction * bound;
+        majorant = volume.extinction * volume.majorant(uint3(cell), level);
     }
 };
 
 static const float STEP_MAJORANT_DEPTH = 0.25;
+
+// `MajorantWalk.steps` over `span` under `majorant`.
+public void march_steps(float span, float majorant, float step, float step_max, float depth, float scale, out uint count, out float length)
+{
+    count = uint(ceil(scale * span / clamp(STEP_MAJORANT_DEPTH * (1.0 + depth) / majorant, step, step_max)));
+    length = span / float(count);
+}
+
+// The ray's interval from `start` to the next boundary of the volumes' boxes:
+// `inside` of them hold it, `first` the first. Where none does it ends where the next
+// box begins, or at FLOAT_MAX past the last.
+public struct BoxInterval
+{
+    public float start;
+    public float end;
+    public uint inside;
+    public uint first;
+
+    public __init(float3 pos, float3 dir, float start, uint count)
+    {
+        this.start = start;
+        end = FLOAT_MAX;
+        inside = 0;
+        first = 0;
+        for (uint index = 0; index < count; index++)
+        {
+            BenchVolume volume = BenchVolume(index);
+            float2 range = volume.box_range(volume.local(pos), volume.local_direction(dir));
+            if (!(range.x < range.y) || range.y <= start)
+                continue;
+            if (range.x <= start)
+            {
+                first = inside == 0 ? index : first;
+                inside++;
+                end = min(end, range.y);
+            }
+            else
+                end = min(end, range.x);
+        }
+    }
+};
 
 // The ray's part inside the grid's box before `t_max`; empty when start >= end.
 public float2 grid_span(BenchVolume volume, float3 pos, float3 dir, float t_max)
@@ -217,8 +416,10 @@ public float2 grid_span(BenchVolume volume, float3 pos, float3 dir, float t_max)
 
 // The distance to the ray's first real collision before `t_max` by delta tracking,
 // or a negative value for none.
-public float sample_collision(BenchVolume volume, float3 pos, float3 dir, float t_max, inout Rng rng)
+public float sample_collision(BenchVolume volume, float3 bench_pos, float3 bench_dir, float t_max, inout Rng rng)
 {
+    float3 pos = volume.local(bench_pos);
+    float3 dir = volume.local_direction(bench_dir);
     float2 span = grid_span(volume, pos, dir, t_max);
     if (!(span.x < span.y))
         return -1.0;
@@ -245,8 +446,10 @@ static const float ROULETTE_TRANSMITTANCE = 0.1;
 
 // An unbiased estimate of the transmittance through the grid along the whole ray,
 // by ratio tracking.
-public float transmittance(BenchVolume volume, float3 pos, float3 dir, inout Rng rng)
+public float transmittance(BenchVolume volume, float3 bench_pos, float3 bench_dir, inout Rng rng)
 {
+    float3 pos = volume.local(bench_pos);
+    float3 dir = volume.local_direction(bench_dir);
     float2 span = grid_span(volume, pos, dir, FLOAT_MAX);
     if (!(span.x < span.y))
         return 1.0;
@@ -274,12 +477,18 @@ public float transmittance(BenchVolume volume, float3 pos, float3 dir, inout Rng
     return result;
 }
 
-// The optical depth through the grid along the whole ray, by midpoint steps of at
-// most `step` in the cells of walk level `level` that hold cloud, or a value past
-// `depth_max` once it exceeds it.
-public float optical_depth(BenchVolume volume, float3 pos, float3 dir, float step, float depth_max, uint level)
+// The optical depth through the grid along the ray to `t_max`, by steps of at most
+// `step` in the cells of walk level `level` that hold cloud, each read `offset` of its
+// length along, or a value past `depth_max` once it exceeds it. Read at STEP_MIDPOINT
+// the march is a fixed quadrature; read at a draw its error is noise the samples
+// average away, which the steps' growth with depth would otherwise leave as structure.
+public static const float STEP_MIDPOINT = 0.5;
+
+public float optical_depth(BenchVolume volume, float3 bench_pos, float3 bench_dir, float t_max, float step, float depth_max, uint level, float offset)
 {
-    float2 span = grid_span(volume, pos, dir, FLOAT_MAX);
+    float3 pos = volume.local(bench_pos);
+    float3 dir = volume.local_direction(bench_dir);
+    float2 span = grid_span(volume, pos, dir, t_max);
     if (!(span.x < span.y))
         return 0.0;
     float depth = 0.0;
@@ -292,7 +501,48 @@ public float optical_depth(BenchVolume volume, float3 pos, float3 dir, float ste
         float dt;
         walk.steps(step, FLOAT_MAX, depth, 1.0, count, dt);
         for (uint i = 0; i < count; i++)
-            depth += volume.extinction_at(pos + (walk.start + (float(i) + 0.5) * dt) * dir) * dt;
+            depth += volume.extinction_at(pos + (walk.start + (float(i) + offset) * dt) * dir) * dt;
+    }
+    return depth;
+}
+
+
+// The nearest collision over the volumes, each sampled by `sample_collision` before
+// the nearest so far, which draws it in their summed extinction: x the distance,
+// negative for none; y the volume.
+public float2 sample_collision_volumes(float3 pos, float3 dir, float t_max, uint count, inout Rng rng)
+{
+    float2 nearest = float2(-1.0, 0.0);
+    for (uint volume = 0; volume < count; volume++)
+    {
+        float t = sample_collision(BenchVolume(volume), pos, dir, nearest.x < 0.0 ? t_max : nearest.x, rng);
+        if (t >= 0.0)
+            nearest = float2(t, float(volume));
+    }
+    return nearest;
+}
+
+// The transmittance through the volumes along the whole ray, by `transmittance`.
+public float transmittance_volumes(float3 pos, float3 dir, uint count, inout Rng rng)
+{
+    float result = 1.0;
+    for (uint volume = 0; volume < count && result > 0.0; volume++)
+        result *= transmittance(BenchVolume(volume), pos, dir, rng);
+    return result;
+}
+
+// The optical depth through the volumes along the ray to `t_max`, by `optical_depth`
+// in each with steps of `step_voxels` of its voxels read `offset` along, or a value
+// past `depth_max` once it exceeds it.
+public float optical_depth_volumes(float3 pos, float3 dir, float t_max, float step_voxels, float depth_max, uint level, uint count, float offset)
+{
+    float depth = 0.0;
+    // Bounded by the count alone, which keeps the index the same across the warp; a
+    // walk with no depth left ends at once.
+    for (uint index = 0; index < count; index++)
+    {
+        BenchVolume volume = BenchVolume(index);
+        depth += optical_depth(volume, pos, dir, t_max, step_voxels * volume.voxel, depth_max - depth, level, offset);
     }
     return depth;
 }

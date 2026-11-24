@@ -83,6 +83,17 @@ public float3 sample_draine_phase(float2 u, float3 view, float g, float a)
     return phase_direction((1.0 + g2 - root * root) / (2.0 * g), u.y, view);
 }
 
+// Draine's phase's Legendre moment of order `l`, 2 pi times its integral against P_l.
+// Henyey-Greenstein's is g^l, and each factor of the cosine turns moments m into
+// ((l + 1) m(l + 1) + l m(l - 1)) / (2 l + 1), by the polynomials' recurrence.
+float draine_moment(float l, float g, float alpha)
+{
+    float once_below = (l * pow(g, l) + (l - 1.0) * pow(g, l - 2.0)) / (2.0 * l - 1.0);
+    float once_above = ((l + 2.0) * pow(g, l + 2.0) + (l + 1.0) * pow(g, l)) / (2.0 * l + 3.0);
+    float twice = ((l + 1.0) * once_above + l * once_below) / (2.0 * l + 1.0);
+    return (pow(g, l) + alpha * twice) / (1.0 + alpha * (1.0 + 2.0 * g * g) / 3.0);
+}
+
 // HG + Draine mixture fitted to water droplets of diameter `d` um, 5 to 50.
 struct CloudPhaseFit
 {
@@ -147,6 +158,14 @@ public float cloud_phase(float cos_theta, bool reduce_peak)
 public float cloud_phase_mean_cosine(bool reduce_peak)
 {
     return cloud_phase_fit(reduce_peak).mean_cosine();
+}
+
+// The Legendre moment of order `l` of the clouds' phase, which a scatter multiplies
+// those of the light's distribution about its direction by.
+public float cloud_phase_moment(uint l, bool reduce_peak)
+{
+    CloudPhaseFit fit = cloud_phase_fit(reduce_peak);
+    return lerp(pow(fit.g_hg, float(l)), draine_moment(float(l), fit.g_draine, fit.alpha_draine), fit.w_draine);
 }
 
 // The mixture for droplets of diameter `d` um with its HG lobe's g replaced by `g_hg`.

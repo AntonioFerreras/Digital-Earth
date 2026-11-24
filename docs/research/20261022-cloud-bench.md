@@ -84,9 +84,12 @@ once is a faint backscatter in this view.
 
 ## Approximation, real cumulus
 
-Since then the cloud is 10 m per volume unit: 2.8 km tall, 4 x 5 km across. Every
-grid's base lies where the WDAS half cloud's centre would be 1.8 km up (since
-2026-10-26; 1 km base before), with the presets' cameras 1.6 km up. Its extinction is set per metre, 0.1 /m at unit density by default,
+Since then the cloud is 10 m per volume unit: 2.8 km tall, 4 x 5 km across. Its
+grid's base lies at its layer's altitude, 2 km for a cumulus (see "Layers of
+cloud" below; before 2026-10-27 every grid's base sat 1.1 km up, 1 km before
+that), with the presets' cameras 2.3 km up; the bench's camera speed counts from
+3.5 km at least, so that it does not crawl near the ground. Its extinction is set per metre,
+0.1 /m at unit density by default,
 about a real cumulus's, and it uses the half-resolution grid. The approximation's
 steps span at most a quarter of a cell's majorant optical depth, scaled by one
 plus the optical depth already marched. Its light falls as exp(-depth), so deep
@@ -1562,11 +1565,12 @@ column to the WDAS cloud's (`intel_dense_1` at its own 0.5 voxels, `--density 4`
 `--voxel 1.0 --centre --z-up --density 11`), rendering as the WDAS cloud does with
 bright tops over a dark base, and replaced on 2026-10-27 by the four below.
 
-The viewer's cloud bench panel lists the volumes of `cache/clouds` and the config
-names the active one as `cloud_volume`, which the presets `wdas-cloud*` set;
-`--cloud-volume` outranks it. Switching rebuilds the bench mode around the new
-volume, and the probe cache tells volumes apart by their grid alone, so a volume
-converted again onto the same grid must have its probe cache deleted.
+The viewer's cloud bench panel lists the volumes of `cache/clouds` once per slot
+(see "Volumes of cloud" below) and the config names the active ones as
+`cloud_volumes`, which the presets `wdas-cloud*` set; `--cloud-volume` outranks the
+first slot's. Switching rebuilds the bench mode around the new volumes, and the
+probe cache tells volumes apart by their grid alone, so a volume converted again
+onto the same grid must have its probe cache deleted.
 
 ### Resolution by resampling and erosion
 
@@ -1701,3 +1705,933 @@ through an array over the lattice instead of a hash map, in the same order.
 The layout now takes 55 ms (per trial: 10 ms of depths, 3 ms of pyramid, 10 ms of
 tree), and `earth bake-probes` starts its bake 3.5 s sooner: the whole process takes
 3.5 s for 8 rounds, against 7.5 s.
+
+## Volumes of cloud
+
+Since 2026-10-27 the bench holds up to four volumes at once, each with transfer
+probes of its own: the config's `cloud_volumes` names a volume per slot or none,
+the panel has a picker per slot, and `cloud_bench.volumes` places each, its grid's
+base at an altitude and its own frame moved along the bench frame's x and z. Every
+volume's probes bake and cache apart, keyed by their grid as before, so the WDAS
+cloud's caches survive. A bench without a volume shows the sky alone. A first
+version named the slots after layers of the sky with fixed altitudes; the
+placements replaced them.
+
+The default base and the guide for placing the others is one place and season: a
+late June afternoon over the southern Great Plains, where surface air of about 32
+degrees with a 16 degree dew point lifts to its condensation level 2 km up, so
+that every convective cloud shares that base, and the summer tropopause caps the
+storms at 13 to 14 km. Over the sea the bases would drop to 600 m and the WDAS
+cloud would top out at 3.4 km, a different cloud.
+
+| cloud | base | typical top |
+| --- | --- | --- |
+| cumulus, congestus (WDAS half, hd_cloud 1 to 5) | 2.0 km | 3 to 5 km |
+| altocumulus (altocumulus 1 to 9) | 4.0 km | 4.5 to 5 km |
+| cumulonimbus (cumulonimbus_field_8, 11 km tall) | 2.0 km | 13 to 14 km |
+| cirrus (none converted yet) | 10 km | 12 km |
+
+Each volume keeps its own frame, where its grid and probes are laid out, and the
+bench traces in one bench frame, 10 m units with the planet's surface on its +Y axis
+at the origin; a volume's uniforms carry the shift from the one to the other, which
+the host computes each frame from the placement, and the probe positions are shifted
+when read. Every volume's density and majorants share one 3D texture each (The
+density's root in 8 bits, below), the majorant grids of every volume and walk level
+stacked along z, so that no read indexes an array of bindings. The boxes may overlap, where
+the extinctions add. The reference draws a collision in each volume, before the
+nearest so far, and keeps the nearest, which samples the summed extinction exactly;
+its transmittance towards the sun is the product over the volumes. The
+approximation takes the ray in intervals between box boundaries (`BoxInterval`):
+inside one box it walks that volume's majorant cells as the single-volume march
+did, inside several it steps evenly at the shortest step, summing the boxes'
+extinctions and weighting their probes by them. The sun's beam is marched through
+every volume.
+
+The probes' bake sees one volume, so another's shadow is not in its transfer.
+Instead `light_probes` dims the sun each probe is lit by, by the optical depth
+through the other volumes towards the sun, marched at walk level 2 in steps of 4
+voxels, once per relight; the sky's light is not dimmed. Before the volumes it had
+no effect from a later slot on an earlier one: the bench relit a slot's probes
+before it set the next slots' uniforms, so the march found no grid there. With
+every volume's uniforms set first it works as written, and shows its limit: with
+the altocumulus_7 field 2 km above the WDAS half, the reference's single scattering
+loses 3 % on the cloud's lit side, where the sun reaches it from the side under the
+field, but the approximation darkens the whole cloud, as each probe's straight line
+to the sun crosses the field. The probe field over every volume
+(`docs/outlines/20261027-sparse-cloud-medium.md`) replaces it.
+
+What the volumes cost the single cloud, at 2560 x 1440 against the last commit's
+single-volume code, in ms per sample. The GPU's clocks and the desktop moved
+absolute times between sessions, so each row pairs with the baseline measured
+interleaved with it:
+
+| version | reference | approximation | baseline |
+| --- | --- | --- | --- |
+| layers, dense density | 73 | 19.3 | 66, 13.2 |
+| layers, bricks | 90 | 23.8 | 66, 13.2 |
+| volumes, loops bound by a uniform count | 108 | 20.2 | 58, 12.8 |
+| the same, majorants in a 3D texture, not a buffer | 86.4 | 20.1 | 59, 12.9 |
+| reference compiled for the count, approximation reading it at run time, sun march caching the brick's offset | 70.4 | 18.7 | 70.0, 13.3 |
+
+The layers' loops ran over every slot with an index the compiler could not resolve,
+so that `LayerWalk`'s four walks and flags lived in local memory and every read
+indexed an array of textures. A volume's uniforms read at an index known only at
+run time cost the reference a quarter more: an instruction reads a constant buffer at
+a fixed offset directly, while a run-time offset loads it. Hence the reference
+kernel is compiled for the volume count, a generic argument the bench passes when
+it starts, as it does on any change of volume. The approximation runs slower so
+compiled, 27 against 20, and keeps the count as a uniform. Its per-step sun march
+dominates it: without the march it takes 2.9 at the last commit and 3.7 here, with
+it 12.4 and 28.2; caching the last brick's offset along the march takes it from
+29.3 to 23.0. The remaining cost is the bricked read in the sun march. The probes'
+bake to 2048 walks takes 11.96 s against 11.05 s; compiling its kernels for the
+baked volume changes nothing measurable.
+
+The driver's own statistics (VK_KHR_pipeline_executable_properties, read by a
+standalone tool outside the repository) put the reference at 56 registers against
+48 and the approximation at 64 against 64, so occupancy explains neither; the
+counts of the same kernels compiled through PTX differ from the driver's and
+misled.
+
+## The density's root in 8 bits
+
+Since 2026-10-27 the volumes' density is stored dense again, a texel of 8 bits per
+voxel holding the square root of the density over the volume's largest
+(`DensityAtlas.zig`), every volume in one 3D texture, side by side along the axis
+that wastes the fewest texels. A read clamps to the outer voxels' centres, samples
+once, and squares. The root spends the 255 steps where thin cloud needs them; a
+density above zero never encodes to zero, so the layouts, and the probe caches
+keyed by them, stay as they were; and the majorants are widened by a step of the
+root, so that they bound the decoded density, whose filtered roots never square
+above the largest.
+
+The error of the encodings against the f16 density, per voxel, on a slab of 48
+slices through the WDAS half and one through altocumulus_7 (thin cloud is under a
+tenth of the mean density, 3 % and 15 % of the cloud's voxels):
+
+| storage | WDAS half | thin cloud, rms of its mean | cloud made air |
+| --- | --- | --- | --- |
+| 8 bits, linear | 0.77 GiB | 8 %, 35 % | 1.1 %, 6.4 % |
+| 8 bits, root | 0.77 GiB | 2 %, 4 %, unbiased | 0.3 %, 0.05 % |
+| BC4, linear | 0.38 GiB | 67 %, 41 %, 8 to 16 % too thin | 1.6 %, 5.2 % |
+| BC4, root | 0.38 GiB | 33 %, 21 %, unbiased | 0.7 %, 0.4 % |
+
+BC4, which the 4090 samples in 3D textures, halves the memory again but coarsens
+the blocks that mix thick and thin cloud, up to 19 % of the largest density.
+
+Filtering the roots and squaring is not the density's trilinear filter: halfway
+between a full voxel and an empty one it gives a quarter of the full density, not
+half, so that edges are slightly crisper. At 2560 x 1440 with the WDAS half, against
+the exact f16 bricks at the same placement, the approximation differs by 1.8e-3 of
+the image mean (mean ratio 1.0006, at most 0.36 of the mean in a pixel), and the
+reference by 0.26 of the mean against 0.28 between two seeds.
+
+The full WDAS cloud would take 6.2 GiB. The root alone, on the last single-volume
+commit, makes the approximation and the bake about 4 % faster and leaves the
+reference as it was; what the volumes cost is below.
+
+## What the volumes cost a single cloud
+
+The last single-volume commit puts the WDAS half's base at 1090 m, the volumes'
+default at 2000 m, so the bench's camera sees another picture: times taken with each
+build's default compare different views. With the base at 1090 m in both, the same
+probe field, 2560 x 1440, best of three to five, ms per sample:
+
+| | last commit, root in 8 bits | volumes |
+| --- | --- | --- |
+| reference | 59.7 | 74.6 |
+| approximation | 11.9 | 14.0 |
+| the same without the sun's march | 2.55 | 5.72 |
+| without the probe reads | 9.45 | 12.45 |
+| without both | 1.89 | 3.32 |
+| bake to 2048 walks, s | 10.58 | 10.94 |
+
+The majorant walk stepped to the next cell by indexing its vectors with the axis it
+crossed, which the driver's statistics show as local memory, 176 bytes per thread
+before the volumes and 240 after. Masking by the axis instead leaves none, gives the
+same images, and helps both:
+
+| | last commit, before | masked | volumes, before | masked |
+| --- | --- | --- | --- | --- |
+| reference | 59.7 | 51.6 | 74.6 | 61.5 |
+| approximation | 11.92 | 10.54 | 14.11 | 12.18 |
+| without the sun's march and the probes | 1.85 | | 3.31 | 1.89 |
+| bake to 2048 walks, s | 10.58 | 10.48 | 10.94 | 10.76 |
+
+What remains, about 16 % of the approximation (10.31 against 11.92 at best of five),
+is in the sun's march at every step, a loop over the volumes: calling the first
+volume's march directly gives 10.99, bounding the loop by the count alone and not
+also by the depth gives 11.51, and compiling the count as one gives 11.93. The
+bound by the count alone is kept: 11.28 to 11.55 against 11.86 to 11.90, the same
+image. Marching the volume the view is in apart from a loop over the others, so that
+a single cloud never enters the loop, does not keep the direct call's gain: 11.96,
+11.86 with the loop behind a branch on the count, and 12.92 with the view's volume
+swapped into the loop's first place. Changes to
+the density read (the clamp, the atlas's offset) change nothing. The driver's choice
+of registers is fragile here: before the masked walk, removing the loop over the
+boxes' intervals, or the branch for overlapping boxes, made the approximation slower
+(17.6 and 20.0), though without the sun's march the interval loop alone had cost 1.4.
+
+The branch for overlapping boxes declared its step count under the name of the volume
+count, so that its loop over the volumes ran once per step and read the uniforms of
+volumes past the last, which robust access returns as zero. Renamed, with the masked
+walk, two overlapping volumes at 960 x 540 render the same image in 9.3 ms per
+sample instead of 42.7.
+
+## One probe field over the volumes
+
+Since 2026-10-28 one probe layout covers every volume (`ProbeLayout.zig`,
+`docs/outlines/20261027-sparse-cloud-medium.md`, steps 3 to 5), in place of the probes
+per volume and the march of the sun through the other volumes when they were relit.
+
+- **Layout:** finest cells of edge h0 over the union of the boxes, in the first
+  volume's frame. A volume's leaves start at its floor level, its texel over the
+  finest rounded down to a power of two, and its depths are measured on cells of that
+  level; where boxes overlap a cell takes the deeper depth and the finer floor. The
+  builder works one root of 64³ finest cells at a time. A point finds its leaf through
+  a table of blocks of 8³ finest cells: per block the leaf that covers it whole, or a
+  page of 512 entries where finer leaves lie.
+- **Bake:** the walks, the photons and the sky's transmittance track through every
+  volume. A round's photons are shared among the boxes as their probes are, by ranges
+  of photon index, so that one volume keeps its random streams; a photon counts only
+  where its line enters no other box first, weighted by its box's projected area over
+  the box's photons. Each volume's sun reach is measured through every volume, the
+  volumes' cells stacked in one texture.
+- **Cache:** the key as before, followed by the other volumes' grids and shifts from
+  the first, which the header's spare word counts. A single volume's file name and
+  bytes are as before, and its 23 cached fields load.
+
+One volume lays out cell for cell as before, checked on the test ball at four
+spacings. The WDAS half's approximation from a saved field is bit for bit the same
+image, and 64 rounds bake the same sums up to the order of the GPU's atomic adds
+(5.8e-8 relative). Building its layout takes 110 ms against 59.
+
+Two volumes, 512 rounds, 960 x 540, the approximation over the reference in blocks
+of 12 x 12 pixels:
+
+| scene | upper third | middle third |
+| --- | --- | --- |
+| WDAS half under altocumulus_7 at 4 km, one field | 1.004 | 0.983 |
+| the same, probes per volume and the sun's occlusion march | 0.448 | 0.734 |
+| altocumulus_7 20 km away, one field | 1.003 | 0.934 |
+| WDAS half alone, same view | 1.008 | 0.938 |
+
+The field's one budget thins the WDAS half's probes when another volume joins: finest
+spacing 4.67 and 4.75 against 3.56. Baking 512 rounds took 3.37 s overlapping, 1.85 s
+apart, and 2.64 s for the WDAS half alone.
+
+At 1440p, the WDAS half's reference is unchanged (52.9 against 53.7 ms per sample),
+and its approximation slower: 12.45 to 12.72 against 11.05 to 11.29, best of five
+over four runs. Without its probe reads the approximation is faster than before
+(9.53 against 10.25), so the read costs about 3 ms against 1. The block table's
+second load accounts for 0.24 of it; neither a branchless lookup, nor dropping the
+atlas's size query, nor the overlap branch's absence changes it, and compiling the
+read apart triples the march's time. Later runs were dominated by other load on the
+GPU (12.6 to 21.4 for one build), so the cause is still open.
+
+## Turned and scaled volumes
+
+Since 2026-10-28 a volume's placement also turns it about the vertical and scales it,
+both about the centre of its base, the density per metre kept, so that a larger cloud
+is also thicker; the viewer's cloud editor sets them with Blender's handles.
+
+- **Frames:** the bench frame turns with the first volume, which keeps the probes'
+  layout, their bake and their cache, all in the first volume's frame, the same for a
+  lone cloud however it turns. The other volumes carry their turn from the first, and
+  a ray enters a volume's own frame once per volume it tracks through
+  (`BenchVolume.local`). The camera, the sun and the sky's table take the bench
+  frame's turn.
+- **Layout:** a scaled volume's cells are measured as before, at its scaled edge. A
+  volume turned from the first is measured on cells of its own grid as wide as the
+  layout's, and a layout cell takes the least depth over the cells the box around it
+  meets, or zero where one holds air or lies outside the grid, which can only refine.
+- **Cache:** the first volume's key keeps its grid as scaled; the other volumes'
+  records keep their scaled grids and their turn from the first in the shift's
+  fourth component. An unturned, unscaled volume's file is as before.
+
+The WDAS half unturned renders as before: the approximation from a saved field to
+1.3e-6 relative, the reference's mean to 2e-4 with its paths diverging in the last
+bits. Turned by 90 degrees it keeps its field, and the approximation over the
+reference is 1.046 over the image, against 1.001 unturned, at 64 rounds. The WDAS half
+turned by 20 degrees under altocumulus_7 turned by 65 degrees and scaled by 0.7, 256
+rounds: 1.033 in the upper third and 0.954 in the middle third.
+
+The turn costs the approximation 0.7 ms per sample at 1440p (11.97 against 11.26,
+best of four), the reference about 2% (91.0 against 88.8), and the bake nothing (2.62 s
+against 2.67 s for 512 rounds). The march's registers rise from 96 to 128 as it holds
+the ray in both frames. Variants that fit back in 96, a walk without its step vector
+and without its cells, ran slower (13.5 and 16.3), as did one that rebuilt the bench
+position from the volume's frame each step (12.4).
+
+The editor shows the `preview` view while it is open: the optical depth through every
+volume along each pixel's centre, steps of a voxel in cells of walk level 1, as white
+over the sky by the opacity, without the probes, their layout or either
+accumulation. It takes 0.4 ms a frame at 1080p for the two volumes above and 0.7 ms at
+1440p for the WDAS half alone.
+
+## What more volumes cost
+
+Measured 2026-10-28 at 1080p, best of two or three, ms per sample, from fields of 64
+rounds; the work per path counted by a copy of the shaders that wrote it in place of
+the radiance.
+
+| scene | reference | approximation |
+| --- | --- | --- |
+| WDAS half alone | 54 | 9.1 |
+| with three volumes 60 km away, never met | 71 | 9.4 |
+| with three small cumulus in view, apart | 82 | 11.0 |
+| a field: WDAS half, hd_cloud 1 and 3 beside it, altocumulus_7 over it, boxes overlapping at their margins | 263 | 28.9 |
+| the field's four volumes rendered alone, summed | 92 | 22.8 |
+| WDAS half with three volumes inside its box, their densities adding | 699 | 63 |
+
+- **Volumes a ray never meets** cost the reference 28% for three and the approximation
+  3%, with the same cells walked and densities read as the WDAS half alone. Limiting
+  the reference's tracking to the first volume brings it to 54 again. In dense cloud a
+  bounce costs about one density read, so each volume's setup and box test per bounce,
+  for the collision and again towards the sun, is not small beside it. A test against
+  a precomputed bench-frame box before turning into the volume's frame took the three
+  far volumes to 67 only, and slowed the approximation by a tenth through the sun
+  march, so it was dropped; forcing the volume loops unrolled took them to 77.
+- **The field's reference** costs 2.9 times its volumes' sum while its paths do the
+  same work: 44 bounces, 229 density reads and 668 cells per pixel against 45, 219
+  and 448 summed. Tracking all the volumes in one walk, from cell to cell of any of
+  them under their summed majorant, renders the same image (means within 2e-5) but
+  takes 105 for the WDAS half alone and 309 for the field, as each cell then rebuilds
+  its walks, so it was dropped. The cause is still open; Nsight Compute does not see
+  the Vulkan dispatches, so the next look is Nsight Graphics' shader profiler.
+- **Volumes inside one another** add their densities, and the reference's bounces
+  grow with the optical depth squared: 65 per pixel against 30, the longest 2995
+  against 794, which a warp waits on. That is the scene, not the bench.
+- **The approximation where boxes overlap** stepped at its shortest step and read
+  every volume's cubic filter at every step. It now skips a volume's read where its
+  majorant cell holds none, as the walks skip empty cells: 63 to 53 inside one another,
+  28.9 to 26.6 for the field, the WDAS half alone unchanged. Walking the overlap's
+  cells under the summed majorant reached 52 and 28.7 but slowed the WDAS half alone
+  from 10.4 to 11.4, as each cell then rebuilds its walk.
+
+A larger volume costs what its cloud does. The WDAS half scaled about its base in the
+same view, a path counted where it meets the cloud:
+
+| scale | cloud pixels | bounces per path | density reads per path | reference | approximation | bake, 64 rounds |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.5 | 9% | 40 | 140 | 10.1 | 3.3 | 344 ms |
+| 1 | 39% | 76 | 279 | 53.6 | 9.3 | 382 ms |
+| 1.5 | 78% | 113 | 432 | 151 | 14.6 | 445 ms |
+| 2 | 91% | 136 | 569 | 194 | 13.7 | 496 ms |
+
+The density per metre stays, so the optical depth grows with the scale, and with it a
+path's bounces and reads, nearly in proportion; the reference's time follows the
+cloud's pixels times its bounces, 4.2 times from scale 1 to 2 against 3.6 measured,
+and its 99th percentile path, which a warp waits on, from 331 bounces to 794. The
+majorant cells a path walks stay near 700 to 800. The approximation's time per cloud
+pixel falls (24, 19, 15), and the bake's walks bounce more as the reference's do.
+
+The approximation's march towards the sun is most of its time: without it the WDAS
+half at scale 2.5, filling the frame, takes 2.6 against 13.5, and
+`cumulonimbus_field_8` 30 km off 2.1 against 10.8. The field does less of the work
+counted per pixel than the WDAS half (22 view steps, 678 density reads, 222 cells
+against 40, 1510 and 296) yet nearly as long: its light material lets the view in far,
+so the sun's marches start far apart and their reads share little cache, and the WDAS
+half made four times thinner likewise reads less (1219) in more time (13.8 against
+13.2). Of the WDAS half's view steps 1% came after the view was opaque, as a cell's
+steps went on past it, and 18% where it was below 1e-2; of the sun's reads 23% came
+past an optical depth of 6. The field: 6%, 26% and 27%. A cell's steps now stop once
+the view is opaque, and both depths past which the march stops are settings,
+`view_depth_max` (that of transmittance 1e-4) and `sun_depth_max` (12):
+
+| view, sun | WDAS half x2.5 | field | change, mean / 99th percentile / most |
+| --- | --- | --- | --- |
+| 1e-4, 12 | 12.7 | 10.2 | |
+| 1e-3, 8 | 11.3 | 9.2 | 0.03% / 0.11% / 0.2%, field 0.5% |
+| 1e-3, 6 | 10.9 | 8.8 | the same |
+| 1e-2, 8 | 10.4 | 8.3 | 0.40% / 1.3% / 2.3%, field 5.5% |
+| 1e-2, 6 | 10.1 | 8.0 | the same |
+
+The sun's depth past 6 changes nothing measurable. The defaults are now 1e-3 and 6.
+
+Looking into the sun the cut at 6 showed: with the WDAS half between the camera and a
+sun 9 degrees up, the cloud's core lit in a grid of the sun's walk cells. What the cut
+drops is the phase times exp(-depth), and the forward peak makes it visible, while the
+march ends at the end of the cell where the depth passes the cut, so that what it
+drops jumps from cell to cell. The cut now grows by the log of the phase over the
+isotropic one: that view then matches a cut at 30 to within 2 of 255 in any pixel
+(0.045 on average), views away from the sun are unchanged to the bit, and the time is
+the same, 3.54 against 3.61 ms per sample.
+The rest of the march, about 37 reads per view step, stays: one march per step.
+
+`hd_cloud_1` scaled by 1.3 against the WDAS half, both alone in the same view: 8.4
+against 6.9 for 38% of the frame in cloud against 47%, 1.5 times as long per cloud
+pixel, with 40 view steps against 27, 1533 reads towards the sun against 762, and 423
+cells against 323. The marches pace their steps by the majorant, and the density they
+read towards the sun averages 0.05 of it against the WDAS half's 0.23. The density
+itself: the WDAS half's nonzero voxels lie between 0 and 1, 0.99 at the 99th
+percentile against 0.50 at the median, and a cell holding cloud averages 0.71 of its
+largest voxel; `hd_cloud_1`'s reach 10.5, 4.2 at the 99th percentile against 0.22 at
+the median, and a cell averages 0.26 of its largest. Its dense cores set majorants
+that the steps through the rest of a cell pay for.
+
+Each volume's placement now caps its density, `density_max`, 1 by default, the WDAS
+half's largest, which it therefore leaves as it was: the shaders clip the density
+they read and the majorants with it. ProbeCache keys a cap only where it clips, so
+the WDAS half's fields keep their files. `hd_cloud_1` as above, 512 rounds, 960 x 540,
+blocks of 12 x 12 pixels where the cloud is:
+
+| | reference | approximation | bake |
+| --- | --- | --- | --- |
+| uncapped | 31.4 | 7.57 | 3.16 s |
+| capped at 1 | 13.5 | 6.97 | 2.47 s |
+
+The cap changes the cloud: 2.7% darker over the image in the approximation and 2.3%
+in the reference, the blocks 2.2% apart on average, 9% at the 95th percentile and 33%
+at most, its billows' shading softer where the cores lay under them. The
+approximation follows either reference alike, 4.2% from it uncapped and 4.0% capped.
+
+## The density in bricks
+
+Replaced the same day by the density's root in 8 bits, below, which reads faster.
+Each volume's density was stored in bricks of 16³ voxels (`DensityBricks.zig`,
+`clouds/density_bricks.slang`), as `docs/outlines/20261027-sparse-cloud-medium.md`
+lays out: only the bricks whose footprint, the brick and one voxel past its high side,
+holds density are kept, each as 17³ voxels in a slot of a 3D atlas per volume. Per
+brick a buffer holds the offset that takes voxel coordinates, times the atlas's texel,
+to the slot's atlas coordinates; the other bricks all point at slot 0, which holds no
+density. A trilinear read clamps its voxel coordinates to the outer voxels' centres,
+finds the brick of its lower voxel, and samples the atlas at its coordinates times the
+texel plus the offset, so that it reads the eight voxels the dense texture's filter
+reads, without a branch; the B-spline's eight reads each find their own brick. The
+loader bricks the dense `.ecld` as it uploads, a slab of slots at a time, and the
+layout's occupancy is marked through the bricks.
+
+The WDAS half keeps 57,576 of its 208,593 bricks, a 0.51 GiB atlas against 1.53 GiB
+dense, and lays its probes out as before, cell for cell. Against the dense build at
+640 x 360, 1024 samples, seed 0, with one baked field, runs interleaved:
+
+| | dense | bricked |
+| --- | --- | --- |
+| reference, ms per sample | 10.29 to 10.39 | 11.97 to 12.08 |
+| approximation, ms per sample | 5.50 to 5.61 | 5.18 to 5.22 |
+| bake to 2048 walks | 11.45 s | 11.81 s, 11.90 s |
+| setup | 2.82 to 2.91 s | 3.71 to 3.75 s |
+
+At 2560 x 1440 the bricks cost more than at 640 x 360, where a frame keeps too few
+rays in flight to strain the caches: the layered build's reference went from 73 to
+90 ms per sample and its approximation from 19.3 to 23.8 (Volumes of cloud).
+
+The approximation, a deterministic march, matches the dense one to 1.6e-5 of the
+image mean, at most 1 % in a pixel: the hardware filter's subtexel weights round the
+two texture coordinates differently. The reference differs by 3.7e-3 of the mean
+against noise far larger between two seeds: a collision decided by such a rounding
+sends the path elsewhere, and the mean is unchanged (ratio 1.00001).
+
+How the reads came to cost this, in reference and approximation milliseconds per
+sample, each run interleaved with the dense build's, which gave 10.3 to 11.0 and 5.5
+to 8.8 as the GPU's clocks drifted between sessions:
+
+| read | reference | approximation |
+| --- | --- | --- |
+| slot index per brick, decoded to the slot's texel, a branch for air | 13.1 to 13.3 | 7.2 to 8.9 |
+| the same with every brick kept | 12.9 to 13.3 | 7.2 to 9.0 |
+| the same with the slot computed instead of loaded | 13.1 to 13.3 | 8.9 to 9.2 |
+| 15³ bricks in 16³ slots, aligned to the texture's tiling | 13.1 to 13.5 | 8.5 to 9.3 |
+| the walk loading each cell's slot as it enters it | 17.5 | 9.7 to 10.1 |
+| offsets in 12-byte entries, slot 0 for air | 14.0 | 4.9 to 5.1 |
+| offsets in 16-byte entries | 12.0 to 12.1 | 5.2 |
+| the same, the last brick's offset kept along a ray | 12.8 to 12.9 | 5.2 |
+
+Neither the slot's load nor the sparsity costs anything measurable; the decoding did:
+the dense build's reference went from 10.9 to 12.0 with the decoding's arithmetic
+added and its result unused. The layer index was first marked non-uniform, which cost the
+approximation about 1.5 ms; every read's layer is a loop's counter or the baked
+layer, uniform across the wave, so the mark is gone.
+
+## MRPNN
+
+A stand-in for the probes from the cloud about each point alone, with nothing baked for
+any cloud (`shaders/clouds/mrpnn.slang`, `diffuse_light = .mrpnn`): two networks, one
+for the sun's light and one for the sky's, that read the density's means on a stencil
+about the point. The tables below also score the models tried beside them and since
+removed: the slab across the sun with its slab sky, the cones' network that read the
+cloud along a few cones, and the sky's network on shells. Those models, with the
+escape sky, the harmonic model, the SDF light and the fitted balls, and their records
+here and in `docs/`, are on the branch `cloud-approximations-archive`.
+
+### The sun's stencil network
+
+The sun's network takes the sun's light past its first scatter from a network
+after Hu et al. 2023's MRPNN ("Deep Real-time Volumetric Rendering Using Multi-feature
+Fusion"), which adds the sun's transmittance to the hierarchical density stencil of
+Kallweit et al. 2017's Deep Scattering. Both read the cloud about the point on a grid
+per density level rather than along a few cones, and MRPNN's ablation finds the sun's
+transmittance there critical to a small network; the cones' network sees the sun only
+where each cone meets the air.
+
+- **Reads.** At each of the density levels 3 to 7, a grid of 3 × 3 × 5 points a cell
+  of that level apart, one cell either way across the sun, one away from it and three
+  towards it, in a frame whose z is the sun's direction and whose x turns about it by
+  a draw per read; each point reads the log of one plus its cell's optical depth and
+  of one plus the sun's optical depth there.
+- **The sun's depths** come from a texture laid out as the density's levels, each
+  texel the sun's optical depth from its cell's centre to the boxes' exit through that
+  level's means a cell at a time (`bake_sun_depths`), baked again as the sun, the
+  extinction or the volumes' arrangement change. MRPNN thins each level's density by a
+  hand-set factor before its transmittance; the network reads the depth itself and
+  learns any such function of it.
+- **The network.** The levels, finest first, each through a residual block of width
+  32 that also takes the blocks' sum so far (Kallweit et al.'s progressive feeding),
+  then two layers to the log2 of the fluence and a vector v in the frame whose
+  v / (1 + |v|) is the flux over the fluence: 26 148 weights,
+  `src/render/stencil_network.zig`. Unlike both papers it gives fluence and flux to the
+  view's closure rather than radiance towards the view, as the ground truth tallies
+  only those.
+- **Training** is the cones' network's: per ray, the |log2| error of its light, on
+  48 scenes (the 16 of the cones' network, with their positions traced again, and 32
+  more of `hd_cloud_3`, `hd_cloud_5`, `altocumulus_1`, `_2`, `_3`, `_5`, `_6`, `_7`,
+  `_8`, `cumulonimbus_field_8` and more suns and extinctions of the four before), the
+  same five held out, and `hd_cloud_1`, in no scene, under suns a and d.
+- **Two failures in training,** each a NaN within a few steps. The truth's cells that
+  no photon reached have zero fluence and flux, which the closure divided; and a flux
+  above its fluence, which no light has, turned the closure's lobe so sharp that its
+  radiance away from it underflowed to zero, and the ray's log with it. The closure
+  now guards the first, and the flux's v / (1 + |v|) rules out the second.
+
+Held out per ray (WDAS d and g, `hd_cloud_1` a and d, `hd_cloud_2` k, `hd_cloud_4` n,
+`altocumulus_4` p):
+
+| network | d | g | hd1 a | hd1 d | k | n | p |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| cones, 16 scenes as shipped | 0.286 | 0.243 | | | 0.901 | 0.380 | 0.900 |
+| cones, the 24 scenes | 0.306 | 0.270 | 0.308 | 0.356 | 0.789 | 0.350 | 0.872 |
+| stencil, width 16, 24 scenes | 0.159 | 0.135 | 0.187 | 0.225 | 0.396 | 0.223 | 0.394 |
+| stencil, width 32, 24 scenes | 0.159 | 0.123 | 0.158 | 0.224 | 0.369 | 0.189 | 0.445 |
+| the same, 20 000 steps | 0.159 | 0.122 | 0.164 | 0.210 | 0.349 | 0.191 | 0.502 |
+| stencil, width 32, 48 scenes, kept | 0.158 | 0.121 | 0.166 | 0.172 | 0.335 | 0.189 | 0.279 |
+| the same, 20 000 steps | 0.165 | 0.114 | 0.162 | 0.173 | 0.333 | 0.187 | 0.279 |
+
+The stencil halves the cones' error on every held-out scene; the cones' network gains
+nothing from the new scenes, and the stencil's from more scenes rather than more
+steps, most on the clouds unlike WDAS.
+
+Images, 960 × 540, 128 samples against 1024 of the path tracer, |log2| luminance over
+the cloud's pixels, signed by the reference's brightness quintile, darkest first:
+
+| image | cones | stencil | stencil by quintile |
+| --- | --- | --- | --- |
+| WDAS a, sun and sky | 0.195 | **0.172** | −0.09 −0.06 +0.00 +0.05 −0.03 |
+| WDAS a, sun alone | 0.265 | **0.230** | −0.06 −0.10 −0.02 +0.05 −0.04 |
+| WDAS d, sun and sky | 0.271 | **0.234** | +0.30 +0.10 +0.02 −0.07 −0.14 |
+| WDAS d, sun alone | 1.306 | **1.117** | +3.32 +0.08 −0.15 −0.18 −0.14 |
+| `hd_cloud_1` a, sun and sky | 0.170 | **0.161** | +0.04 −0.05 −0.04 −0.03 −0.07 |
+| `hd_cloud_1` a, sun alone | 0.223 | **0.205** | −0.03 −0.10 −0.07 −0.06 −0.10 |
+| `hd_cloud_1` d, sun and sky | **0.313** | 0.324 | +0.49 +0.36 +0.16 −0.02 −0.31 |
+| `hd_cloud_1` d, sun alone | 0.686 | **0.649** | +1.34 +0.42 +0.12 −0.03 −0.30 |
+
+The 24-scene network scored within 0.01 of these on WDAS; width 16 cost 40 ms a sample
+with the sun alone and scored 0.005 to 0.011 worse in five of six images.
+
+- **The images gain far less than the rays.** On WDAS a, in training, the 24-scene
+  stencil's rays err 0.092 against the cones' 0.271, its image with the sun alone
+  0.222 against 0.265. Both
+  networks' images sit about as far from their rays' signed error (`hd_cloud_1` d:
+  the cones' rays −0.11, image +0.01; the stencil's +0.02 and +0.14), a floor that
+  neither removes: the closure, which training takes as the truth's, the sky's slab,
+  and the reference's own noise in the darkest fifth. Reading the light at every step
+  of the view, 0.214 against 0.222; 384 samples against 128, no change.
+- **With the sun behind `hd_cloud_1`** its shadow reads too bright (+0.36 and +0.16 in
+  the second and third fifths with the sky) where the cones' read too dark, though
+  over rays from every side its error is unbiased (+0.023).
+- **Cost.** 70.5 ms a sample with the sky, marginal, against the cones' 13.7. The first
+  version held each level's 122 inputs for the first layer, 156 ms with the sun alone;
+  adding each read into the first layer's sums as it comes, its weights column by
+  column, took that to 70 with the same image. Of the rest, about half is the 450
+  texture reads a read, half the first layers' columns.
+
+### One read a view
+
+Hu et al. 2023 report 5 ms a frame at 1024², on an RTX 2080, for a network twice the
+stencil's size that reads about as many texels. That is one sample per pixel, with the
+network evaluated once per pixel at a point delta tracking draws along the view, and 64
+samples to converge. The march here instead read the network every half optical depth
+(times one plus the depth passed), four to seven times along a dense pixel's view.
+Each read sat inside the march loop, so a warp ran the network whenever any of its
+pixels reached a read, with the rest of the warp idle. The march now reads
+once, past the march, at a step drawn in proportion to the light it scatters. Its
+expectation is the steps' light without the linear filter between reads, and a warp's
+pixels all read together.
+
+Measured 2026-11-02, 960×540, 128 samples against 1024-sample references. Each cell is
+the mean |log2| error with the signed mean in parentheses, then ms a sample:
+
+| image | cones, spaced | cones, once | stencil, spaced | stencil, once |
+| --- | --- | --- | --- | --- |
+| WDAS a, sun and sky | 0.188 (−0.072), 19.4 | 0.189 (−0.033), 5.5 | 0.166 (−0.024), 77.5 | **0.164** (+0.003), 7.9 |
+| WDAS a, sun alone | 0.265 (−0.099), 15.9 | 0.257 (−0.058), 4.2 | 0.230 (−0.035), 63.2 | **0.221** (−0.007), 5.2 |
+| WDAS d, sun and sky | 0.250 (+0.086), 21.9 | 0.247 (+0.095), 7.4 | 0.217 (+0.033), 86.4 | **0.213** (+0.036), 6.6 |
+| WDAS d, sun alone | 1.305 (+0.891), 13.3 | 1.303 (+0.921), 5.5 | 1.116 (+0.583), 62.9 | **1.110** (+0.581), 7.1 |
+| `hd_cloud_1` a, sun and sky | 0.164 (−0.053), 9.4 | 0.166 (+0.056), 3.7 | **0.155** (−0.028), 39.6 | 0.165 (+0.061), 4.0 |
+| `hd_cloud_1` d, sun and sky | 0.294 (+0.006), 9.9 | 0.283 (−0.013), 4.5 | 0.305 (+0.123), 37.9 | **0.262** (+0.108), 5.8 |
+
+Reading once cut the stencil network's time about tenfold and the cones' about
+threefold. The error held or fell in five of six images; under `hd_cloud_1` a it rose
+0.010, with its signed error turned from −0.03 to +0.06. The single read's noise does
+not show in the error. At 4 samples, WDAS a with the sky scored 0.166 spaced and 0.165
+once, and 0.166 and 0.164 at 16. The tile filter that averages the cones' subsets also
+averages the reads, and the error's floor (above) lies well over the noise.
+
+### The sky's stencil network
+
+The sky's network reads the sun's stencil network's density reads and nothing else, so
+that the sky adds no texture reads. Unlike the sun, the sky has no one direction: the network gives
+its light for every sky at once, as the probes' sky transfer does, and the shader takes
+the dot with the sky's harmonics.
+
+- **Outputs,** in the stencil's frame and to order 2: per harmonic of the sky's
+  radiance, the fluence and flux of its light past the first scatter (36), and the
+  harmonics of the transmittance towards every direction (9), through which the sky's
+  light enters without scattering and which the view scatters into the sky's single
+  scattering. The shader takes that light's fluence as the dot of the transmittance's
+  harmonics with the sky's, and its flux as their dot with the sky's light's flux per
+  harmonic, -∫ L Y_j ω, which `bake_sun` projects from the full sky with the sky's own
+  harmonics: no product of harmonics is needed.
+- **Frames.** Training turns the stencil by a uniformly random rotation, so that no
+  direction is special and the network holds under any frame; the shader turns the
+  stencil about the sun as the sun's network does, and turns the sky's harmonics,
+  baked in the sun's frame, about the sun with it, which mixes only each pair of order
+  m and -m. The harmonics are the shader's, without the Condon-Shortley phase.
+- **Truth.** `ground_truth.py --sky` traces photons from directions over the whole
+  sphere through a disc that covers the box, each weighed by the harmonics of its
+  direction, so that any sky's light past the first scatter is the dot of its harmonics
+  with the nine tallies. The transmittance's truth is features.py's, marched towards 64
+  directions at each point.
+- **Training** (`sky.py`): per ray, under a sky drawn per ray (a uniform sky mixed by a
+  uniform weight with max(0, cos)^p, p 0, 1 or 4, about a direction drawn over the
+  sphere), the symmetric relative error of its light from entry on, the light that
+  enters without scattering summed over the 64 directions alike for the network and the
+  truth, plus the transmittance's mean absolute error there. 32 scenes, none of WDAS;
+  WDAS a, d and g, `hd_cloud_1` a and d, k, n and p held out. 10 000 steps, 9 minutes.
+
+Per ray, held out, under a uniform sky over the upper hemisphere, the sky's light past
+the first scatter alone, before the transmittance was added (`shells` read 26 points on
+each sphere of 1, 2 or 3 cells about the point, at every level, instead of the grid):
+
+| stencil | extra reads | WDAS | hd1 | k | n | p |
+| --- | --- | --- | --- | --- | --- | --- |
+| the sun's network's grid | 0 | 0.205 (+0.09) | 0.084 | 0.194 (−0.09) | 0.078 | 0.072 |
+| 2 shells | 265 | 0.184 | 0.080 | 0.207 | 0.082 | 0.071 |
+| 3 shells | 395 | **0.124** | **0.071** | 0.195 | **0.070** | 0.071 |
+| grid, fit to the transfers rather than the light | 0 | 0.237 | 0.095 | **0.147** | 0.091 | 0.080 |
+
+With the transmittance, the grid, kept: from entry on 0.206 (+0.09), 0.093, 0.384
+(−0.28), 0.092 and 0.065, and under random skies 0.12, 0.064, 0.072, 0.053 and 0.052.
+The transmittance's rms error at the 64 directions is 0.11 to 0.15, against 0.085 to
+0.095 for its best order-2 fit. `hd_cloud_2` (k) under the hemisphere doubled its error
+when the network took on the transmittance, though under random skies it holds.
+
+- **Single scattering, first missed.** The first sky networks were trained on the light
+  past the first scatter alone, the sun network's tally; with nothing else in the
+  approximation to give the sky's single scattering, their image read 0.19 too dark.
+  Tallying the photons from entry on traced three times slower; summing the sets'
+  marched transmittance over the 64 directions into the old truth fell 3 to 4 % short
+  of it in fluence, 15 % in flux. The network's own transmittance avoids both.
+
+Images, 960 × 540, 128 samples against 1024, |log2| luminance over the cloud's pixels,
+signed, and ms a sample:
+
+| image | slab's sky | stencil's sky |
+| --- | --- | --- |
+| `hd_cloud_1` a, sky alone | 0.190 (+0.171) | **0.095** (−0.081) |
+| WDAS a, sky alone | 0.160 (+0.029) | **0.119** (−0.113) |
+| `hd_cloud_1` a, sun and sky, `.mrpnn`, `.once` | 0.165 (+0.061), 4.65 | 0.165 (+0.027), 5.07 |
+
+The slab's sky reads flat and too bright; the network's keeps the cloud's shading and
+reads a little dark. With the sun, whose light dominates this view, the two score alike,
+the network's less biased. Sharing the sun's reads, the sky's network costs 0.42 ms a
+sample, 9 %, over the slab's sky.
+
+#### Training under the bench's own skies
+
+The random skies leave the sky's order 2 thin: the hemisphere's vanishes, and a cosine
+lobe's is small. The bench's sky at a low sun holds an order 2 of 0.91 of its order 0,
+against 0.48 overhead. `earth bake-sky` writes the bench's sky's harmonics to order 2,
+as `bake_sun` projects them, for 64 heights from the lowest sun the bench takes
+(cos_zenith −0.07) to overhead, spaced by their square so that they crowd the horizon,
+times 8 azimuths: 512 suns in 10 s. `sky.py --atmosphere` draws half its skies from
+that table, a sun and a colour channel each, scaled to a mean radiance of 1; the light
+is linear in the sky and the loss relative, so a sunset's dimness changes nothing else.
+The sky in the turned frame is then its exact order-2 fit at the 64 directions, the
+world's at the directions turned, as the table's skies are no lobes about one axis.
+
+Held out per ray, the light from entry on, under the table's skies (all of them, and
+those of suns below cos_zenith 0.1), grid stencil with and without them, and three
+shells with:
+
+| cloud | grid, random skies | grid, mixed, kept | 3 shells, mixed |
+| --- | --- | --- | --- |
+| WDAS | 0.126 / 0.178 | 0.119 / 0.168 | **0.091 / 0.124** |
+| `hd_cloud_1` | 0.096 / 0.127 | 0.077 / 0.098 | **0.065 / 0.083** |
+| `hd_cloud_2` (k) | 0.225 / 0.422 | 0.077 / 0.101 | **0.069 / 0.088** |
+| `hd_cloud_4` (n) | 0.095 / 0.131 | 0.063 / 0.082 | **0.055 / 0.071** |
+| `altocumulus_4` (p) | 0.081 / 0.098 | 0.067 / 0.081 | **0.064 / 0.077** |
+
+Under the random skies the mixed networks score as the random ones, within 0.01. With
+the mixed grid network the sky-alone images score `hd_cloud_1` a 0.075 (−0.048) and WDAS
+a 0.114 (−0.105), against 0.095 and 0.119; sun and sky 0.165 (+0.028), 5.03 ms a sample.
+
+The three shells' network ran in the shader: its 79 points a level
+(the centre and the 26 neighbours' directions at 1, 2 and 3 cells, as far every way as
+the grid reaches towards the sun) were read after the grid's in the same loop, both sky
+networks in one buffer. Against the same references, 128 samples:
+
+| image | slab sky | grid network | shells network |
+| --- | --- | --- | --- |
+| `hd_cloud_1`, sky alone | 0.183 (+0.158) | 0.075 (−0.048) | **0.069 (−0.043)** |
+| WDAS, sky alone | 0.161 (+0.024) | 0.114 (−0.105) | **0.090 (−0.080)** |
+| `hd_cloud_1`, sun and sky | 0.165 (+0.061) | 0.165 (+0.028) | 0.165 (+0.028) |
+
+Sun and sky, three runs each, at the GPU's clocks of the day: slab sky 6.9 ms a sample,
+grid 7.6, shells 8.4; the shells' own reads cost 0.8 ms over the shared ones. Sky alone,
+`hd_cloud_1` 0.50 / 1.09 / 1.50 ms and WDAS 0.83 / 1.96 / 2.66.
+
+### The stencil network trained without WDAS
+
+The kept stencil network had seen the WDAS cloud under 14 of its 21 base scenes, sun a
+of the bench's own view among them; only suns d and g were held out, so its WDAS
+images were in-training results. Retrained on 2026-11-06 on the 32 scenes of the
+other clouds (every scene of the 55 but WDAS's 18 and the held-out five), the same
+width 32 and 10 000 steps, the sets traced again at 2^28 photons (about 40 s a scene
+beside the viewer). Held-out ray error, |log2|, the kept network's in brackets: WDAS a
+0.290 (in training), d 0.328 (0.158), g 0.256 (0.121); `hd_cloud_1` a 0.154 (0.166),
+d 0.185 (0.172); `hd_cloud_2` k 0.327 (0.335), `hd_cloud_4` n 0.170 (0.189),
+`altocumulus_4` p 0.288 (0.279). Images at 480x270, 64 samples, ratio mean / dark /
+mid / bright and log rms: WDAS a sun alone 0.91 / 0.82 / 0.93 / 0.92 (0.28) against
+the kept network's 1.03 / 0.95 / 1.03 / 1.04 (0.19), its darkest decile 0.67 against
+0.86; `hd_cloud_1` a with the sky 1.01 / 1.12 / 1.06 / 0.93 (0.23) against 1.04 /
+1.13 / 1.08 / 0.97 (0.23). Side by side the two renders are hard to tell apart on
+either cloud; on WDAS the retrained one is a tenth darker, its shadows a fifth. So
+WDAS cost the kept network about half its WDAS error and nothing on the unseen cloud,
+and the retrained network, now shipped in src/render/stencil_network.zig, is the one
+whose WDAS renders mean something. The WDAS-trained weights are kept in the session's
+scratch as stencil_network_wdas_trained.zig.
+
+## Slices for intuition
+
+### A slice viewer of the probe field
+
+`python/clouds/probe_slice.py <cloud>.ecld --extinction E` opens a window over the
+probe cache's field for that cloud alone at that extinction (the file with the most
+walks): a slice along x, y or z at a chosen offset, showing the sun's light past its
+first scatter at the probes under a sun two sliders pick among the 64 bins, the
+fluence as intensity (log2 or linear) and the flux over the fluence, the field's mean
+cosine in the plane, as arrows, the light's travel.
+The probes lie on the adaptive lattice, so a slice is resampled from the eight nearest
+probes by inverse distance, which shows the lattice as a faint blobbing, and masked
+where the cloud has no density. The cache leaves the positions out, so the renderer now
+writes them beside it as `<stem>.epos` (count x float4) whenever it stores the probes
+(ProbeCache.savePositions); a cache without one needs the bench run once with the
+probes on. A slice draws in about a second.
+
+### Scattering in a slice
+
+`python/clouds/slice_scattering.py <cloud>.ecld --extinction E` traces photons in two
+dimensions through a slice of the cloud's density at the file's own voxels (WDAS at
+half resolution, 994 by 676 for a z slice), under a sun in the plane at a slider's angle, with the
+wrapped Cauchy phase of a slider's mean cosine (the cloud phase's 0.858 by default), by
+cell-exact tracking with track-length tallies of fluence and flux per band of
+scattering orders, the beam, single scattering, then each doubling from 2 to 3 up to
+64 to 127, and 128 or more, a range slider picking the bands shown, no absorption; and
+shows them as the probe slice viewer does, with the slice's own SDF and gradient,
+averaged over square blocks of voxels so that the view's longer side has at most
+`--cells` (256) of them: a box dragged on the slice zooms in and shows finer blocks of
+the same tallies, down to the voxels themselves, with the photons so far kept, since
+the trace is at the voxels whatever the view (a million photons through the 994 by 676
+slice take 0.15 s, 0.05 s at 4-voxel cells). A
+"transmittance to sun" layer shows each cell's transmittance towards the sun, its
+optical depth marched from the cell's centre by the photons' own cell tracking, on the
+viewer's linear or twelve-octave log scale; it is what the beam band's tally converges
+to, averaged over the voxel rather than taken at its centre, so the tally reads higher
+in a dense voxel (sinh(tau/2) / (tau/2) for a voxel of optical depth tau: median
+1.01 where the transmittance exceeds 0.05 at 0.2 /m, 1.13 at the ninetieth
+percentile, four million photons). At 0.2 /m a voxel of density one is 0.83 deep, so
+the sun reaches 4 voxels in at the median before the twelve-octave floor, 11 at the
+ninetieth percentile. A
+million photons, the default, trace in a tenth of a second on the 4090, so a view is a
+press of "trace" away; at two million the deep fluence agrees between seeds to 1 %,
+and the deep mean cosine (0.038) has stopped falling (0.044 at 200 000). A uniform band of optical depth 80 across
+checks it, read in the middle of a box tall enough that little leaves its open ends:
+with isotropic scattering it transmits 0.022 and reflects 0.979 of the light, its lit face
+at 3.46 times the irradiance, its middle 1.72 and its far face 0.08; with the cloud phase's
+mean cosine it transmits 0.139 and reflects 0.861, its faces at 2.89 and 0.26. That is the
+diffusion limit's shape: a linear fall across the band from a lit face a few times the
+irradiance.
+
+### Curvature from the SDF at the transport scale
+
+For a lighting feature that scales with the transport mean free path, the slice
+viewer's three "sdf curvature" layers put a dimensionless convexity on WDAS (0.2 /m,
+g 0.858: the path is 8.5 voxels at full density). The measure is the field's excess over
+its mean on a ring of radius r, four times over r: the level set's curvature at scale r
+in units of 1 / r to second order, a circle of radius R reading r / R, convex positive.
+Read three ways:
+
+- At the point with r the path: deep inside the field is linear and reads flat, but
+  its kink along the medial axis reads 8 / pi however thick the body (a slab's
+  mid-plane, phi = D - |y|, has a ring mean of D - 2 r / pi), so the whole interior is
+  a tree of convex ridges. Not a feature.
+- At the nearest surface point, p + phi n, with r the path: the surface's own
+  curvature, but the nearest-point map hands most of the body to its concave points,
+  as inward normals from a bump meet at its medial axis within a radius while those
+  from a crevice or a pinhole diverge and claim a wedge: the body is a Voronoi
+  tessellation of strong concavity about every pinhole. Not a feature.
+- At the point with r the point's depth, no finer than the path, times path / r so
+  that it reads in inverse paths: the ring is the largest about the point inside the
+  cloud, the body as light diffusing from the point sees it. Deep in a thick body
+  reads flat (a slab's mid-plane 2.55 path / D), a wisp thinner than a path convex,
+  bumps convex and crevices concave, and a crevice narrower than a point's depth is
+  smoothed away. The candidate feature; in three dimensions the sphere mean gives the
+  mean curvature as 3 (phi - mean) / r^2, a box of side r as 12 (phi - mean) / r^2,
+  so the field's own mips serve. Rings at radii doubling from the path, interpolated
+  in the log of the radius, 0.5 s for the slice.
+
+Two caveats of the field itself. The distance transform's staircase takes a few
+hundredths off within a ring radius of the surface (a circle of radius 100 reads 0.02
+for 0.09 three voxels in, right from ten in). And a pinhole, one zero voxel, is a
+surface to the field, which makes everything nearer to it than to the real surface
+read its own depth: a 2-voxel hole 30 voxels from the centre of a disc of radius 120
+sets the centre's depth to 28.5 and its curvature to -0.32 for +0.28, and WDAS's
+underside is a field of blue halos about its pinholes. A feature's field should be
+built from the density closed at the transport scale, since a void smaller than a
+path is nothing to diffusion.
+
+The light is brighter under hollows and slants with the sun, which the SDF cannot
+show, since it knows no direction. The "sun-length curvature at depth" layer applies
+the same depth-scaled ring to the length of cloud between each point and the sun
+instead of the distance to the surface: a distance to the surface taken along the sun
+alone, linear across any flat face whatever its tilt (a face tilted 22 degrees reads
+-0.03), a bump towards the sun convex, a hollow open to it concave, the reading carried
+along the sun's lines from where the beam enters, and shadowed by cloud sunwards. It is
+streaky within a few rings of the surface, where a sun line grazing a wisp or the edge
+of a shadow jumps the length.
+
+### Matching the high order fluence from features, in two dimensions
+
+Twenty references traced at eight million photons each (WDAS at half resolution: z
+slices 612 and 400 and the middle x slice; hd_cloud_1 and hd_cloud_3, middle z slices;
+suns at 90, 60, 25 and 135 degrees; 0.2 /m, g 0.858), against the fluence of orders 2
+and up, in log2 over every voxel inside above 2^-10 of the slice's peak ("all") and over
+those a transport path or more deep by optical depth along the normal ("interior").
+Scores are the rms of log2 model / trace after one bias pooled over all twenty, the
+error a single global constant leaves; WDAS and the hd clouds averaged apart. The hd
+clouds are very uneven inside, density from 0.001 to over 4 (WDAS 0.44 to 0.96), so
+their surface sits in haze.
+
+| model | all: WDAS | all: hd | interior: WDAS | interior: hd |
+|---|---|---|---|---|
+| slab across the sun, whole slice | 0.87 | 1.14 | 0.75 | 1.08 |
+| slab across the sun, in the point's body (air gaps over a transport path end it) | 0.91 | 1.11 | 0.79 | 1.05 |
+| that slab, log-averaged on each point's inscribed circle | 0.85 | 1.02 | 0.70 | 0.90 |
+| surface data, cosine times beam, averaged over the surface by 1 / r^2 | 0.82 | 1.69 | 0.58 | 1.46 |
+| same over the surface where the transport depth reaches 0.5, beam transport-scaled | 1.20 | 1.41 | 0.73 | 0.81 |
+| P1 diffusion solved on the slice (Marshak surface), for scale | 2.82 | 2.12 | 0.91 | 0.71 |
+
+What did not help, each a fix of a stated origin: a rectangle lit on its sun face with
+dark sides, the exact Fourier solution of the strip through the point (2 to 6 stops
+rms: real sides are partly lit); the column's lowest mode across the sun's chord
+(1.2 to 3); the slab falling to zero at the nearest face out of the sun over any of five
+reaches (1.2 to 2); four faces, along and against the sun and the normal, weighed by one
+over their transport distance (no better than the sun's two); and least squares, fitted
+on WDAS and tested on the hd clouds, of the curvatures of the SDF and of the sun's
+optical depth at the point's depth, the nearest face's facing and nearness, and the
+beam, on the slab's log residual: 0.95 to 0.94 on WDAS, 1.12 to 1.09 on hd. The local
+features carry almost none of the slab's error. Binned against the trace, the slab's
+fall along the sun matches the median (the share of the chord sunwards from 0.1 to 0.9
+costs the trace 3 stops, the slab 3.2); what it misses is sideways: a face out of the
+sun takes 3 stops off the trace at the surface, recovering over about ten transport
+paths, and the slab's per-ray depths draw streaks wherever a sun line grazes a notch.
+Even exact two-dimensional diffusion is no better than the slab on WDAS's interior: at
+g 0.858 the light here is not diffusive enough for a theory of that kind to win. The
+pooled biases also vary with the sun by up to 0.9 stops per cloud (the body slab on
+WDAS z 612: -1.24, -1.08, -0.41, -0.72 at 90, 60, 25, 135 degrees), as much as the
+shape error.
+
+None of these models was kept in the slice viewer; the 2D harness and its scripts were
+scratch work and are not in the repo. The viewer instead skews its curvatures' rings
+along the sun (a shear: a ring point one radius across the sun moves the skew's
+radii towards it), to judge by eye whether the brighter concave regions lean with the
+sun as the skewed curvature does.
+
+**The probes' flux is mostly noise deep inside.** With the two slice viewers side by
+side, WDAS at 0.2, the sun from above: in the two-dimensional trace the flux over the
+fluence, the field's mean cosine, falls with depth as diffusion says it must, median
+0.40 within 8 voxels of the surface, 0.15 at 8 to 32, 0.06 at 32 to 128 and 0.04
+deeper; in the baked three-dimensional probes (4096 walks of photons) it is 0.22 to
+0.24 at every depth with a 90th percentile of 0.74, which no deep interior can have.
+A probe's flux is a sum of a few deposited directions, and its noise sets a floor of
+about that size on |F| / phi; so the closure's anisotropy deep inside comes from the
+bake's noise, not the light, and a view of the probes' arrows shows that noise. The
+viewers now draw unit arrows for the flux's direction, faded as the mean cosine falls,
+with a switch to show |F| as the intensity instead of the fluence.
+
+### Flux against the fluence's gradient
+
+Both slice viewers have a "flux vs gradient" layer: the cosine between the flux and
+minus the fluence's gradient at each point, which Fick's law F = -D grad phi puts at
+one wherever the light diffuses, with the fluence-weighted mean in the title. In the
+two-dimensional trace the gradient is a central difference over the cells. In the
+probe viewer it is the slope of a plane fitted by least squares to each point's
+nearest probes with their resampling weights, about their weighted centroid, because a
+difference over the grid's step reads the inverse-distance resampling's bumps as the
+field's; the fit is exact on a linear field and runs with the SDF's own gradient at a
+median cosine of 0.98 when fed the SDF at the probes. WDAS at 0.2, the sun at 60
+degrees, a million photons: the mean is 0.70 over all orders and 0.77 over orders 16
+and more, the map blue wherever the fluence has a slope and speckled only in the
+flattest part of the interior, where the gradient lies below the tallies' noise. The
+probes (4096 walks) give -0.01 with the sun up and 0.05 with it at the horizon, at
+every depth and at every flux ratio, blotches at the probes' own scale: their fluence
+is noise at that scale. A deep probe's fluence in one sun bin differs from the mean of
+its 8 nearest probes' by a factor 2.7 in the median (|log ratio| 0.98, 90th
+percentile 2.9), the 64 bins summed by 14 %, and a column of the resampled fluence
+down from the cloud's top reads 0.70, 0.56, 0.63, 1.2, 1.09, 0.19, 1.02 every 16
+voxels. Neither this bake's flux nor its gradient means anything at the probe
+spacing; only sums over many probes do.
+
+**WDAS's core is filled at half.** The WDAS cloud's density is a constant 0.5 deeper
+than about 32 voxels (10th, 50th and 90th percentiles all 0.500 from 64 voxels in)
+while its shell peaks near 1 (90th percentile 0.97 at 1 to 2 voxels in, 0.93 at 2 to
+4); the converter does nothing to the interior, so the fill is the file's own. The
+two-dimensional viewer's density switch, "core to 1", fills the cloud from its core
+like a bucket: the core is the largest connected region at the file's fill value, the
+most frequent density inside, and the fill's level is one over it and over everything
+nearer the core than a slider's last share of the way out to the surface, falling to
+zero over that last stretch, the way measured as the share of the distance to the
+core in the distances to the core and to the surface together; the density traced is
+the greater of the level and the stored density. At the default half, full wherever
+the core is nearer than the surface, the interior is solid to a wispy edge a cell or
+two thick and the underside keeps its wisps and holes; at 0.2 the edge thins to a
+cell. A first cut that divided by the fill and clamped at one turned the underside
+solid too, and a level falling linearly from the core left a grey ring through the
+shell. Each press of "trace" with unchanged settings adds its photons to a running
+mean, so the noise is accumulated away rather than retraced. A box dragged on the
+slice zooms in on it, the arrows respaced to the width in view, and a right click
+shows the whole slice again.
+
+#### The octaves, as a baseline
+
+`diffuse_light = .octaves` (2026-11-21) is Wrenninge, Kulla and Lundqvist 2013's
+octaves ("Oz: The Great and Volumetric") at the paper's defaults: 8 octaves, the
+attenuation, the contribution and the eccentricity each one half. At every step of
+the view octave i scatters each light with its optical depth times 0.5^i, a share
+0.5^i, and a Henyey-Greenstein lobe of eccentricity 0.5^i g; octave 0 is single
+scattering by the phase itself. It takes the place of the sun's single scattering
+and of the diffuse light together, with no forward peak split along the view.
+
+The sky's light is taken to reach a point along one ray, out from the centre of the
+box of the volume that holds it, whose optical depth the octaves scale as the sun's;
+what arrives is the sky's radiance through each octave's lobe about the view, its
+harmonics to order 3 times the lobe's Legendre moments.
+
+Against the reference on the procedural cloud (seed 42, 960 x 540, the views of
+docs/research/20261121-sphere-graph-light.md): the sun's light comes out at 0.33 to
+0.49 of the reference's and the sky's at 1.2 to 1.6, the mean absolute difference 48
+to 87% of the reference's mean. Sunlit, the cloud is dim and takes the sky's blue; under
+the sky alone the flanks glow where the ray out is short and the creases towards the
+centre are black. A frame is 5.5 ms at 1920 x 1080 on the RTX 4090: two
+marches through the cloud a step, to the sun and outwards.

@@ -56,21 +56,56 @@ pub const CloudBenchFlags = packed struct(u32) {
     probe_jitter: bool = false,
     blue_noise: bool = false,
     sun_linear: bool = false,
-    _: u18 = 0,
+    mrpnn: bool = false,
+    sphere_graph: bool = false,
+    graph_closure: bool = false,
+    octaves: bool = false,
+    graph_sky_scatters: bool = false,
+    graph_blend_across: bool = false,
+    graph_sun_map: bool = false,
+    graph_exchange_through: bool = false,
+    _: u10 = 0,
+};
+
+/// CLOUD_BENCH_VOLUMES.
+pub const cloud_bench_volumes = 4;
+
+pub const CloudBenchVolumeUniforms = extern struct {
+    shift: [4]f32,
+    turn: [4]f32,
+    grid_min: [4]f32,
+    grid_size: [4]u32,
+    density: [4]f32,
+    firsts: [4]u32,
+    photons: [4]u32,
+    lods: [4]u32,
 };
 
 pub const CloudBenchUniforms = extern struct {
-    origin: [4]f32,
-    grid_min: [4]f32,
-    grid_size: [4]u32,
     medium: [4]f32,
+    origin: [4]f32,
+    turn: [4]f32,
+    centre: [4]f32,
     march: [4]f32,
     options: [4]u32,
     samples: [4]u32,
+    probes: [4]u32,
+    volume_count: [4]u32,
+    graph: [4]u32,
+    octaves: [4]f32,
+    atlas_texel: [4]f32,
     probe_origin: [4]f32,
     probe_spacing: [4]f32,
     probe_cells: [4]u32,
     probe_counts: [4]u32,
+    volumes: [cloud_bench_volumes]CloudBenchVolumeUniforms,
+};
+
+pub const SphereGraphUniforms = extern struct {
+    counts: [4]u32,
+    grid_origin: [4]f32,
+    grid_cells: [4]u32,
+    bounds: [4]f32,
 };
 
 /// Field names are those of `assets.EarthMaps.Role`.

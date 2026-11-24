@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const c = @import("c");
 const DataRoot = @import("../assets/DataRoot.zig");
 const EarthMaps = @import("../assets/EarthMaps.zig");
+const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const Renderer = @import("../render/Renderer.zig");
 const View = @import("../render/View.zig");
 const scene = @import("../render/scene.zig");
@@ -55,6 +56,22 @@ pub const ranges = struct {
     pub const bench_probe_depth_ratio: Range = .{ .min = 0.5, .max = 8 };
     /// From the march's shortest step to past a majorant cell, where the cap is off.
     pub const bench_view_step_max_voxels: Range = .{ .min = 0.5, .max = 64 };
+    pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
+    pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
+    pub const bench_graph_sweeps: Range = .{ .min = 1, .max = 128 };
+    pub const bench_graph_cell_depth: Range = .{ .min = 1, .max = 16 };
+    /// One octave is each light's single scattering alone; OCTAVES_MAX in
+    /// shaders/modes/cloud_bench.slang.
+    pub const bench_octaves: Range = .{ .min = 1, .max = 16 };
+    /// Below 0.1 the sixteenth octave's depth is scaled past any cloud's.
+    pub const bench_octave_attenuation: Range = .{ .min = 0.1, .max = 1 };
+    pub const bench_octave_contribution: Range = .{ .min = 0, .max = 1 };
+    pub const bench_octave_eccentricity: Range = .{ .min = 0, .max = 1 };
+    /// From the ground to the tropopause, where the storms top out.
+    pub const bench_volume_base_altitude_m: Range = .{ .min = 0, .max = 14000 };
+    pub const bench_volume_offset_m: Range = .{ .min = -20000, .max = 20000 };
+    pub const bench_volume_yaw_degrees: Range = .{ .min = -180, .max = 180 };
+    pub const bench_volume_scale: Range = .{ .min = 0.25, .max = 4 };
     /// Greyscale up to a strong chroma boost; 1 keeps OpenDRT's look.
     pub const saturation: Range = .{ .min = 0, .max = 3.6 };
     /// Keeps every preset's contrast power at or above the shader's floor of 0.25.
@@ -70,7 +87,8 @@ pub const Actions = struct {
     load_preset: bool = false,
     screenshot: bool = false,
     rescan_networks: bool = false,
-    rescan_clouds: bool = false,
+    /// The cloud bench's volume slot whose picker's rescan was pressed.
+    rescan_clouds: ?u32 = null,
     /// The cloud bench's probes, for their present settings.
     reset_probes: bool = false,
 };
@@ -112,8 +130,8 @@ pub fn deinit(panel: *Panel, gpa: std.mem.Allocator) void {
 
 /// `config.camera_response` must name a loaded camera response; `gpa` owns it. The
 /// network and cloud pickers edit their lists' `selected`, the preset picker and save
-/// field `presets`.
-pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *InputList, clouds: *InputList, presets: *PresetList, renderer: *const Renderer) Actions {
+/// field `presets`, and the cloud bench's checkbox `editing`.
+pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *InputList, clouds: []InputList, presets: *PresetList, renderer: *const Renderer, editing: *bool) Actions {
     var actions: Actions = .{};
     c.ImGui_SetNextWindowPos(.{ .x = 24, .y = 24 }, c.ImGuiCond_FirstUseEver);
     defer c.ImGui_End();
@@ -130,7 +148,7 @@ pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *In
     }
     // The cloud bench has a world of its own, which uses none of the Earth's settings.
     if (config.mode == .cloud_bench) {
-        drawCloudBench(config, clouds, renderer, &text, &actions);
+        drawCloudBench(config, clouds, renderer, editing, &text, &actions);
     } else {
         drawEarth(config, networks, renderer, &text, &actions);
     }
@@ -249,7 +267,7 @@ fn drawEarth(config: *Config, networks: *InputList, renderer: *const Renderer, t
 /// A picker over `list` with a rescan button; returns whether that was pressed.
 fn inputCombo(label: [*:0]const u8, list: *InputList) bool {
     var selected: c_int = @intCast(list.selected);
-    if (list.files.len > 0 and c.ImGui_Combo(label, &selected, list.labels)) list.selected = @intCast(selected);
+    if (list.len() > 0 and c.ImGui_Combo(label, &selected, list.labels)) list.selected = @intCast(selected);
     c.ImGui_SameLine();
     return c.ImGui_Button("rescan");
 }
@@ -273,16 +291,41 @@ pub fn drawBakeProgress(renderer: *const Renderer) void {
     c.ImDrawList_AddTextImFontPtr(draw_list, c.ImGui_GetFont(), font_size, origin, 0xffffffff, label.ptr);
 }
 
-fn drawCloudBench(config: *Config, clouds: *InputList, renderer: *const Renderer, text: *[96]u8, actions: *Actions) void {
+fn drawCloudBench(config: *Config, clouds: []InputList, renderer: *const Renderer, editing: *bool, text: *[96]u8, actions: *Actions) void {
     if (!c.ImGui_CollapsingHeader("cloud bench", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
     const bench = &config.cloud_bench;
-    actions.rescan_clouds = inputCombo("cloud", clouds);
+    _ = c.ImGui_Checkbox("edit clouds (Tab)", editing);
+    for (clouds, &bench.volumes, 0..) |*list, *placement, slot| {
+        // Each slot's widgets need an identity of their own.
+        c.ImGui_PushIDInt(@intCast(slot));
+        defer c.ImGui_PopID();
+        var label: [32]u8 = undefined;
+        const picker = std.mem.printSentinel(&label, "volume {d}", .{slot}, 0) catch unreachable;
+        if (inputCombo(picker.ptr, list)) actions.rescan_clouds = @intCast(slot);
+        if (list.stem(list.active).len == 0) continue;
+        if (list.isGenerated(list.active)) {
+            // Taken on Enter, as every seed's cloud takes seconds to make.
+            var seed = config.cloud_seeds[slot];
+            if (c.ImGui_InputScalarEx("seed", c.ImGuiDataType_U32, &seed, null, null, "%u", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_seeds[slot] = seed;
+            _ = c.ImGui_Checkbox("billowy noise", &config.cloud_billows[slot]);
+            if (config.cloud_billows[slot]) enumCombo(ProceduralCloud.Noise, "noise shape (every cloud's)", &config.cloud_noise);
+            // Taken on Enter, as the seed is.
+            var gap = config.cloud_gap;
+            if (c.ImGui_InputScalarEx("gap, 100 m (every cloud's)", c.ImGuiDataType_Float, &gap, null, null, "%.2f", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_gap = @max(gap, 0);
+        }
+        slider("base altitude m", &placement.base_altitude_m, ranges.bench_volume_base_altitude_m);
+        slider("x m", &placement.x_m, ranges.bench_volume_offset_m);
+        slider("z m", &placement.z_m, ranges.bench_volume_offset_m);
+        slider("yaw degrees", &placement.yaw_degrees, ranges.bench_volume_yaw_degrees);
+        slider("scale", &placement.scale, ranges.bench_volume_scale);
+        if (renderer.mode == .cloud_bench) if (renderer.mode.cloud_bench.volumeStatus(@intCast(slot))) |status| {
+            c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "{d} probes, finest spacing {d:.2}, {d} walks", .{ status.probes, status.spacing, status.walks }, 0) catch unreachable).ptr);
+        };
+    }
     switch (renderer.mode) {
         .cloud_bench => |*mode| {
             const counts = mode.sampleCounts();
-            c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "reference {d} spp, approximation {d} spp, probes {d} walks", .{ counts[0], counts[1], counts[2] }, 0) catch unreachable).ptr);
-            if (mode.probes) |probes|
-                c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "{d} probes, finest spacing {d:.2}", .{ probes.count, probes.spacing[0] }, 0) catch unreachable).ptr);
+            c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "reference {d} spp, approximation {d} spp", .{ counts[0], counts[1] }, 0) catch unreachable).ptr);
         },
         else => {},
     }
@@ -306,6 +349,31 @@ fn drawCloudBench(config: *Config, clouds: *InputList, renderer: *const Renderer
     const probe_walks_max: u32 = @intFromFloat(ranges.bench_probe_walks.max);
     _ = c.ImGui_SliderScalarEx("probe walks", c.ImGuiDataType_U32, &bench.probe_walks, &probe_walks_min, &probe_walks_max, "%u", c.ImGuiSliderFlags_AlwaysClamp | c.ImGuiSliderFlags_Logarithmic);
     logSlider("view step max voxels", &bench.view_step_max_voxels, ranges.bench_view_step_max_voxels);
+    slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
+    slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
+    enumCombo(scene.CloudBench.DiffuseLight, "diffuse light", &bench.diffuse_light);
+    if (bench.diffuse_light == .sphere_graph) {
+        const sweeps_min: u32 = @intFromFloat(ranges.bench_graph_sweeps.min);
+        const sweeps_max: u32 = @intFromFloat(ranges.bench_graph_sweeps.max);
+        _ = c.ImGui_SliderScalarEx("sphere graph sweeps", c.ImGuiDataType_U32, &bench.graph_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+        _ = c.ImGui_Checkbox("sphere graph cut cells", &bench.graph_cells_cut);
+        if (bench.graph_cells_cut) slider("sphere graph cell depth", &bench.graph_cell_depth, ranges.bench_graph_cell_depth);
+        enumCombo(scene.CloudBench.GraphDensity, "sphere graph density", &bench.graph_density);
+        enumCombo(scene.CloudBench.GraphSunDepths, "sphere graph sun depths", &bench.graph_sun_depths);
+        if (bench.graph_sun_depths == .map) enumCombo(scene.CloudBench.SunTexels, "sphere graph sun texels", &bench.graph_sun_texels);
+        enumCombo(scene.CloudBench.GraphExchange, "sphere graph exchange", &bench.graph_exchange);
+        enumCombo(scene.CloudBench.GraphView, "sphere graph view", &bench.graph_view);
+        if (bench.graph_view == .closure) c.ImGui_TextDisabled("closure: by 'probe closure', its peak by 'first scatter'");
+        c.ImGui_TextDisabled("needs every volume procedural");
+    }
+    if (bench.diffuse_light == .octaves) {
+        const octaves_min: u32 = @intFromFloat(ranges.bench_octaves.min);
+        const octaves_max: u32 = @intFromFloat(ranges.bench_octaves.max);
+        _ = c.ImGui_SliderScalarEx("octaves", c.ImGuiDataType_U32, &bench.octaves, &octaves_min, &octaves_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+        slider("octave attenuation", &bench.octave_attenuation, ranges.bench_octave_attenuation);
+        slider("octave contribution", &bench.octave_contribution, ranges.bench_octave_contribution);
+        slider("octave eccentricity", &bench.octave_eccentricity, ranges.bench_octave_eccentricity);
+    }
     enumCombo(scene.CloudBench.ProbeLayout, "probe layout", &bench.probe_layout);
     if (bench.probe_layout == .adaptive) {
         const probe_budget_min: u32 = @intFromFloat(ranges.bench_probe_budget.min);
@@ -396,6 +464,18 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .bench_probe_budget = @as(f64, @floatFromInt(defaults.cloud_bench.probe_budget)),
         .bench_probe_depth_ratio = defaults.cloud_bench.probe_depth_ratio,
         .bench_view_step_max_voxels = defaults.cloud_bench.view_step_max_voxels,
+        .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
+        .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
+        .bench_graph_sweeps = @as(f64, @floatFromInt(defaults.cloud_bench.graph_sweeps)),
+        .bench_graph_cell_depth = defaults.cloud_bench.graph_cell_depth,
+        .bench_octaves = @as(f64, @floatFromInt(defaults.cloud_bench.octaves)),
+        .bench_octave_attenuation = defaults.cloud_bench.octave_attenuation,
+        .bench_octave_contribution = defaults.cloud_bench.octave_contribution,
+        .bench_octave_eccentricity = defaults.cloud_bench.octave_eccentricity,
+        .bench_volume_base_altitude_m = defaults.cloud_bench.volumes[0].base_altitude_m,
+        .bench_volume_offset_m = defaults.cloud_bench.volumes[0].x_m,
+        .bench_volume_yaw_degrees = defaults.cloud_bench.volumes[0].yaw_degrees,
+        .bench_volume_scale = defaults.cloud_bench.volumes[0].scale,
         .saturation = defaults.saturation,
         .contrast = defaults.contrast,
         .gamma = defaults.gamma,

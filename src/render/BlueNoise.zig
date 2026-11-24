@@ -24,7 +24,7 @@ pub fn generate(seed: u64) [texel_count * channels]u8 {
     for (0..channels) |channel| {
         var ranks: [texel_count]u16 = undefined;
         rank(prng.random(), &ranks);
-        for (&ranks, 0..) |r, i| tile[i * channels + channel] = @intCast(r * 256 / texel_count);
+        for (&ranks, 0..) |r, i| tile[i * channels + channel] = @intCast(@as(u32, r) * 256 / texel_count);
     }
     return tile;
 }

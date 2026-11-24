@@ -84,6 +84,7 @@ earth [command] [options]
 | `bake-textures` | decode the NASA PNGs into `<data>/cache/` |
 | `download` | fetch the streamed terrain tiles into `<data>/tiles/` |
 | `datagen` | MLP training data and scattering tables from the symmetric path tracer |
+| `bake-sky` | the cloud bench's sky, in spherical harmonics, under suns from the horizon up, for the sky network's training (`python/clouds/sun_network/sky.py`) |
 
 Options for every command:
 
@@ -136,6 +137,34 @@ A quick ray-marched preview:
 | `G` | show or hide the panel |
 | `I` / `O` | save / load `<data>/config.zon` |
 | `P` | save a screenshot to `<data>/screenshots/` |
+| `Tab` | in the cloud bench, enter or leave the cloud editor |
+
+The cloud editor outlines each cloud's box over the image; Blender's keys and handles
+place them, writing the config's `cloud_bench.volumes`, which a saved preset keeps.
+While it is open the bench shows the `preview` view, the clouds' density alone in
+flat white over the sky, and neither accumulates nor bakes its probes; leaving it
+lays the probes out for where the clouds then lie.
+
+Each volume picker also lists `procedural`: a cumulus of overlapping spheres under a
+billowy noise, made from the seed in the field below the picker, with or without the
+noise by the checkbox under it (`src/assets/ProceduralCloud.zig`). Where every volume is one, the bench's
+`sphere_graph` diffuse light can take the approximation's place: a diffusion solve
+over the spheres' cells, measured as the clouds move and swept on each frame
+([docs/research/20261121-sphere-graph-light.md](docs/research/20261121-sphere-graph-light.md)).
+
+The `octaves` diffuse light is Wrenninge, Kulla and Lundqvist 2013's, for any volume:
+each light scattered 8 times over at halving attenuation, contribution and
+eccentricity, the sky's taken to arrive along one ray out from its cloud's centre.
+It bakes and solves nothing, and stands as the baseline the others are judged against.
+
+| Input | Action |
+| --- | --- |
+| left click | pick the cloud under the cursor, or drop the pick on empty sky |
+| left drag on a handle | move along an arrow or over the square's horizontal plane, turn by the ring, scale by the circle |
+| `G` / `R` / `S` | show the move, turn or scale handles |
+| `X` / `Y` / `Z` | during a move, keep to that axis |
+| `Esc` | undo the drag under way, or drop the pick |
+| right mouse held | look around, and fly with the movement keys |
 
 The panel selects the mode, scene preset, texture quality, and the `neural`
 mode's network (`rescan` relists `<data>/cache/neural/`), and sets the sun

@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("c");
 const Camera = @import("Camera.zig");
+const CloudEditor = @import("CloudEditor.zig");
 const Window = @import("../platform/Window.zig");
 
 const Controls = @This();
@@ -22,6 +23,14 @@ save_config: Scancode = c.SDL_SCANCODE_I,
 load_config: Scancode = c.SDL_SCANCODE_O,
 screenshot: Scancode = c.SDL_SCANCODE_P,
 toggle_gui: Scancode = c.SDL_SCANCODE_G,
+/// The cloud bench's editor, Blender's keys: G, R and S pick the handles that move,
+/// turn and scale, and X, Y and Z the axis a move keeps to.
+toggle_edit: Scancode = c.SDL_SCANCODE_TAB,
+edit_move: Scancode = c.SDL_SCANCODE_G,
+edit_turn: Scancode = c.SDL_SCANCODE_R,
+edit_scale: Scancode = c.SDL_SCANCODE_S,
+edit_axes: [3]Scancode = .{ c.SDL_SCANCODE_X, c.SDL_SCANCODE_Y, c.SDL_SCANCODE_Z },
+edit_cancel: Scancode = c.SDL_SCANCODE_ESCAPE,
 
 pub const Scancode = u16;
 
@@ -36,14 +45,20 @@ pub const Intent = struct {
     load_config: bool,
     screenshot: bool,
     toggle_gui: bool,
+    toggle_edit: bool,
+    edit: CloudEditor.Keys,
 };
 
-/// Movement keys act while held; every other binding acts once per press.
-pub fn map(controls: Controls, input: Window.Input) Intent {
+/// Movement keys act while held; every other binding acts once per press. While
+/// `editing`, the camera flies and looks only while the right button is held, and the
+/// editor takes the keys the rest of the time.
+pub fn map(controls: Controls, input: Window.Input, editing: bool) Intent {
     const held = input.held;
     const pressed = input.pressed;
+    const flying = !editing or input.right_held;
+    const editor_keys = editing and !flying;
     return .{
-        .motion = .{
+        .motion = if (!flying) .{} else .{
             .forward = axis(held, controls.move_forward, controls.move_back),
             .left = axis(held, controls.move_left, controls.move_right),
             .up = axis(held, controls.move_up, controls.move_down),
@@ -58,12 +73,27 @@ pub fn map(controls: Controls, input: Window.Input) Intent {
                 null,
             .teleport = pressed.isSet(controls.teleport),
         },
-        .sun_drag = input.right_drag,
-        .sun_drag_held = input.right_held,
+        .sun_drag = if (editing) .{ 0, 0 } else input.right_drag,
+        .sun_drag_held = !editing and input.right_held,
         .save_config = pressed.isSet(controls.save_config),
         .load_config = pressed.isSet(controls.load_config),
         .screenshot = pressed.isSet(controls.screenshot),
-        .toggle_gui = pressed.isSet(controls.toggle_gui),
+        .toggle_gui = !editing and pressed.isSet(controls.toggle_gui),
+        .toggle_edit = pressed.isSet(controls.toggle_edit),
+        .edit = if (!editor_keys) .{} else .{
+            .tool = if (pressed.isSet(controls.edit_move))
+                .move
+            else if (pressed.isSet(controls.edit_turn))
+                .turn
+            else if (pressed.isSet(controls.edit_scale))
+                .scale
+            else
+                null,
+            .axis = for (controls.edit_axes, 0..) |key, index| {
+                if (pressed.isSet(key)) break @intCast(index);
+            } else null,
+            .cancel = pressed.isSet(controls.edit_cancel),
+        },
     };
 }
 
@@ -83,7 +113,7 @@ test "held keys thrust, opposite keys cancel, presses fire once" {
     input.pressed.set(controls.up_radial);
     input.pressed.set(controls.toggle_gui);
 
-    const intent = controls.map(input);
+    const intent = controls.map(input, false);
     try std.testing.expectEqual(1, intent.motion.forward);
     try std.testing.expectEqual(0, intent.motion.left);
     try std.testing.expectEqual(0, intent.motion.up);
@@ -95,5 +125,29 @@ test "held keys thrust, opposite keys cancel, presses fire once" {
     try std.testing.expect(!intent.save_config);
 
     input.pressed.set(controls.up_world_y);
-    try std.testing.expectEqual(Camera.UpMode.world_y, controls.map(input).motion.up_mode.?);
+    try std.testing.expectEqual(Camera.UpMode.world_y, controls.map(input, false).motion.up_mode.?);
+}
+
+test "editing, the keys go to the editor until the right button flies the camera" {
+    const controls: Controls = .{};
+    var input: Window.Input = .{ .drag = .{ 0.25, 0 }, .right_drag = .{ 3, 4 } };
+    input.held.set(controls.move_back);
+    // G toggles the panel, but picks the move handles while editing.
+    input.pressed.set(controls.edit_move);
+    input.pressed.set(controls.edit_axes[2]);
+
+    const editing = controls.map(input, true);
+    try std.testing.expectEqual(0, editing.motion.forward);
+    try std.testing.expectEqual([2]f64{ 0, 0 }, editing.motion.drag);
+    try std.testing.expectEqual(CloudEditor.Tool.move, editing.edit.tool.?);
+    try std.testing.expectEqual(2, editing.edit.axis.?);
+    try std.testing.expect(!editing.toggle_gui);
+    try std.testing.expect(!editing.sun_drag_held);
+
+    input.right_held = true;
+    const flying = controls.map(input, true);
+    try std.testing.expectEqual(-1, flying.motion.forward);
+    try std.testing.expectEqual(input.drag, flying.motion.drag);
+    try std.testing.expectEqual(null, flying.edit.tool);
+    try std.testing.expectEqual([2]f64{ 0, 0 }, flying.sun_drag);
 }

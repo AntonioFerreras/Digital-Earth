@@ -40,6 +40,9 @@ pub const Motion = struct {
     /// A factor on the speed, which grows with altitude, for scenes far smaller than
     /// the altitude they are seen from.
     speed_scale: f64 = 1,
+    /// The least altitude the speed counts from, for a scene whose scale does not
+    /// shrink as the camera nears the ground.
+    speed_altitude_min_m: f64 = 0,
     /// Cursor travel as a fraction of the window size (x right, y down).
     drag: [2]f64 = .{ 0, 0 },
     up_mode: ?UpMode = null,
@@ -74,7 +77,7 @@ pub fn update(camera: *Camera, motion: Motion, dt_s: f64) bool {
         const direction = camera.forward * splat(motion.forward) +
             camera.left() * splat(motion.left) +
             camera.up * splat(motion.up);
-        const altitude_m = math.clamp(camera.altitude(), 0, planet_radius_m / 2);
+        const altitude_m = math.clamp(camera.altitude(), motion.speed_altitude_min_m, planet_radius_m / 2);
         const boost: f64 = if (motion.boost) boost_factor else 1;
         const moved = camera.position + direction * splat(speed_per_altitude_hz * altitude_m * boost * motion.speed_scale * dt_s);
         if (length(moved) >= planet_radius_m) camera.position = moved;
@@ -230,6 +233,11 @@ test "speed scales with altitude up to half the planet radius, boost triples it"
     camera = far;
     _ = camera.update(.{ .forward = 1 }, 1);
     try testing.expectApproxEqAbs(1.5 * planet_radius_m / 2, camera.position[0] - far.position[0], 1e-3);
+
+    const low: Camera = .{ .position = .{ planet_radius_m + 10, 0, 0 }, .forward = .{ 1, 0, 0 } };
+    camera = low;
+    _ = camera.update(.{ .forward = 1, .speed_altitude_min_m = altitude_m }, 0.5);
+    try testing.expectApproxEqAbs(1.5 * altitude_m * 0.5, camera.position[0] - low.position[0], 1e-6);
 }
 
 test "a step that would end below the planet radius is dropped" {

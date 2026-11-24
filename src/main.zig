@@ -20,6 +20,7 @@ const usage =
     \\  datagen         MLP training data
     \\  bake-textures   decode Earth maps into the raw cache
     \\  bake-probes     bake the cloud bench's probe field into a file, for validation
+    \\  bake-sky        the cloud bench's sky's harmonics over the sun's heights, for training
     \\  download        fetch the streamed terrain tiles (13 GB) into <data>/tiles/
     \\
     \\options:
@@ -37,8 +38,8 @@ const usage =
     \\  --lut <file.edgn>              scattering table of the bruneton mode, from
     \\                                 `datagen --sampling grid` (default: <data>/
 ++ assets.Lut4d.default_path ++ ", if present)\n" ++
-    \\  --cloud-volume <file.ecld>     volume of the cloud_bench mode, from python/clouds/convert_vdb.py
-    \\                                 (default: the config's cloud_volume in <data>/
+    \\  --cloud-volume <file.ecld>     the cloud_bench mode's first volume, from python/clouds/convert_vdb.py
+    \\                                 (default: the config's cloud_volumes in <data>/
 ++ assets.CloudVolume.directory_path ++ ", if present)\n" ++
     \\  --texture-quality q1|q2        Earth map set to render or bake (default: the config's)
     \\  --help                         this text
@@ -51,11 +52,13 @@ const usage =
     \\  --spp <n>                      samples per pixel (default: 64)
     \\  --out <file.png>               output image (default: render.png)
     \\  --out-linear <file.pfm>        also the mean linear Rec.709 samples, before display
+    \\  --out-graph <file.f32>         also the cloud bench's sphere-graph solve as the last
+    \\                                 frame left it, for validation (TESTING.md)
     \\  --single-scattering            light scatters once only (one bounce; raymarch drops
     \\                                 its multiple-scattering table), for accuracy studies
     \\  --no-clouds                    leave the cloud shell out of presets that have one
     \\  --clouds-only                  the clouds alone: no air and a black surface
-    \\  --bench-view reference|approximation|split|error
+    \\  --bench-view reference|approximation|split|error|coverage|preview
     \\                                 what the cloud_bench mode shows (default: the config's)
     \\  --seed <n>                     first frame of the random-number key (default: 0);
     \\                                 renders seeded --spp apart are independent
@@ -69,6 +72,12 @@ const usage =
     \\  --probes <file.eprb>           field to go on from (default: none)
     \\  --out <file.eprb>              the baked field (required)
     \\  --half <file.eprb>             also the field at half the walks, for the split-half noise
+    \\
+    \\bake-sky options (the config's cloud bench and atmosphere):
+    \\  --out <file.f32>               per sun, little-endian floats: its cos_zenith and
+    \\                                 azimuth in degrees, then the sky's radiance's
+    \\                                 harmonics to order 2, each its r, g and b
+    \\                                 (required)
     \\
     \\datagen options (the symmetric scene's radiance at uvwz points):
     \\  --sampling uniform|grid        point set (default: uniform)
@@ -88,7 +97,7 @@ const usage =
     \\
 ;
 
-const Command = enum { view, render, datagen, @"bake-textures", @"bake-probes", download };
+const Command = enum { view, render, datagen, @"bake-textures", @"bake-probes", @"bake-sky", download };
 
 const Arguments = struct {
     command: Command = .view,
@@ -121,6 +130,7 @@ const RenderArguments = struct {
     size: [2]u32 = .{ 1920, 1080 },
     sample_count: u32 = 64,
     out_linear_path: ?[]const u8 = null,
+    out_graph_path: ?[]const u8 = null,
     single_scattering: bool = false,
     no_clouds: bool = false,
     clouds_only: bool = false,
@@ -180,6 +190,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         },
         .@"bake-probes" => bakeProbes(gpa, io, arguments) catch |err| {
             log.err("bake-probes failed: {t}", .{err});
+            return 1;
+        },
+        .@"bake-sky" => bakeSky(gpa, io, arguments) catch |err| {
+            log.err("bake-sky failed: {t}", .{err});
             return 1;
         },
         .@"bake-textures" => bakeTextures(gpa, io, arguments) catch |err| {
@@ -246,6 +260,8 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.out_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--out-linear")) {
             arguments.render.out_linear_path = try nextValue(args, &index);
+        } else if (std.mem.eql(u8, arg, "--out-graph")) {
+            arguments.render.out_graph_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--single-scattering")) {
             arguments.render.single_scattering = true;
         } else if (std.mem.eql(u8, arg, "--no-clouds")) {
@@ -397,7 +413,11 @@ fn view(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         .earth_map_cache = if (cache_dir) |dir| .{ .io = io, .dir = dir } else null,
         .network = modeInput(io, data_root, arguments.weights_path, assets.Network.default_path),
         .lut4d = modeInput(io, data_root, arguments.lut_path, assets.Lut4d.default_path),
-        .cloud_volume = if (arguments.cloud_volume_path) |path| .{ .io = io, .dir = .cwd(), .path = path } else null,
+        .cloud_volumes = volumes: {
+            var volumes: [render.scene.CloudBench.volume_count]?render.Renderer.InputFile = @splat(null);
+            if (arguments.cloud_volume_path) |path| volumes[0] = .{ .io = io, .dir = .cwd(), .path = path };
+            break :volumes volumes;
+        },
         .tile_files = if (tile_files) |*files| files else null,
     });
     defer earth_viewer.deinit();
@@ -451,8 +471,10 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         } else try config.clone(gpa);
         defer job_config.deinit(gpa);
         applyRenderOverrides(&job_config, options, job.bench_view);
-        if (job_config.mode != config.mode or job_config.preset != config.preset or !std.mem.eql(u8, job_config.cloud_volume, config.cloud_volume)) {
-            log.err("{s}: every job renders the command's mode, preset and cloud volume", .{job.out});
+        if (job_config.mode != config.mode or job_config.preset != config.preset or !viewer.Config.cloudVolumesEql(job_config.cloud_volumes, config.cloud_volumes) or
+            !std.mem.eql(u32, &job_config.cloud_seeds, &config.cloud_seeds) or !std.mem.eql(bool, &job_config.cloud_billows, &config.cloud_billows) or job_config.cloud_noise != config.cloud_noise or job_config.cloud_gap != config.cloud_gap)
+        {
+            log.err("{s}: every job renders the command's mode, preset and cloud volumes", .{job.out});
             return error.InvalidArguments;
         }
         renderer.cloud_bench = job_config.cloud_bench;
@@ -468,6 +490,10 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         try renderer.image.read(device, 0, pixels);
         try assets.Image.writePng(io, .cwd(), job.out, options.size[0], options.size[1], 4, pixels);
         if (job.out_linear) |path| try writeLinear(gpa, io, &renderer, path);
+        if (options.out_graph_path) |path| switch (renderer.mode) {
+            .cloud_bench => |*mode| try mode.saveGraph(gpa, io, .cwd(), path),
+            else => {},
+        };
         std.debug.print("auto exposure {d:.4} -> {s}\n", .{ render.Post.autoExposure(job_config.camera.cosZenith(job_config.sunDirection())), job.out });
         std.debug.print("{t} {t} {d}x{d}, {d} spp: {d:.1} ms ({d:.3} ms/spp) -> {s}\n", .{
             job_config.mode, job_config.preset, options.size[0],                              options.size[1],
@@ -563,13 +589,70 @@ fn bakeProbes(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         if (index == 0) half_ms = bake_ms;
         try mode.saveProbes(gpa, io, .cwd(), field_path);
     }
-    std.debug.print("bake-probes: {d} walks in {d:.1} ms", .{ mode.probe_walks, bake_ms });
+    std.debug.print("bake-probes: {d} walks in {d:.1} ms", .{ mode.probeWalks(), bake_ms });
     if (half_ms) |ms| std.debug.print(", {d} at {d:.1} ms -> {s}", .{ walks / 2, ms, arguments.half_path.? });
     std.debug.print(" -> {s}\n", .{out_path});
 }
 
 /// The bake renders an image only to drive its frames.
 const bake_size = [2]u32{ 16, 16 };
+
+/// Writes the cloud bench's sky, projected onto the spherical harmonics to order 2 as
+/// the approximation bakes it (shaders/modes/cloud_bench_sky.slang's `bake_sun`), under
+/// suns from the lowest the bench takes to overhead, for the sky's network
+/// (python/clouds/sun_network/sky.py) to train under the skies it will see. The heights
+/// are spaced by the square of their share of the range, finest at the lowest sun,
+/// where the sky changes fastest.
+fn bakeSky(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
+    const out_path = arguments.out_path orelse {
+        log.err("bake-sky needs --out", .{});
+        return error.InvalidArguments;
+    };
+    var config = try initialConfig(gpa, io, arguments);
+    defer config.deinit(gpa);
+    config.mode = .cloud_bench;
+    config.cloud_bench.view = .approximation;
+    // The networks bake no probes; the sky's bake runs as the sun moves either way.
+    config.cloud_bench.diffuse_light = .mrpnn;
+    const data_root: assets.DataRoot = try .open(io, arguments.data_path);
+    defer data_root.close(io);
+    const device = try initHeadlessDevice(gpa, io, arguments);
+    defer device.deinit();
+    var renderer = try initOfflineRenderer(gpa, io, arguments, &config, bake_size, data_root, device, null, .{ .file = null });
+    defer renderer.deinit();
+
+    const CloudBench = render.CloudBench;
+    const Row = extern struct { cos_zenith: f32, azimuth_degrees: f32, harmonics: [CloudBench.sky_harmonics_order2][3]f32 };
+    const rows = try gpa.alloc(Row, bake_sky_heights * bake_sky_azimuths);
+    defer gpa.free(rows);
+    const lowest = render.Post.auto_exposure_table[0][0];
+    for (0..bake_sky_heights) |height| {
+        const share = @as(f64, @floatFromInt(height)) / @as(f64, @floatFromInt(bake_sky_heights - 1));
+        for (0..bake_sky_azimuths) |azimuth| {
+            config.bench_sun = .{
+                .cos_zenith = lowest + (1 - lowest) * share * share,
+                .azimuth_degrees = 360 * @as(f64, @floatFromInt(azimuth)) / @as(f64, @floatFromInt(bake_sky_azimuths)),
+            };
+            try renderer.render(config.camera.view(config.sunDirection()), config.tone());
+            const row = &rows[height * bake_sky_azimuths + azimuth];
+            row.* = .{ .cos_zenith = @floatCast(config.bench_sun.cos_zenith), .azimuth_degrees = @floatCast(config.bench_sun.azimuth_degrees), .harmonics = undefined };
+            try renderer.mode.cloud_bench.readSkyHarmonics(&row.harmonics);
+        }
+    }
+    const file = try Io.Dir.cwd().createFile(io, out_path, .{});
+    defer file.close(io);
+    var buffer: [1 << 16]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    try file_writer.interface.writeAll(std.mem.sliceAsBytes(rows));
+    try file_writer.interface.flush();
+    std.debug.print("bake-sky: {d} suns -> {s}\n", .{ rows.len, out_path });
+}
+
+/// The suns of `bake-sky`: the sky about a low sun changes over a few degrees, which 64
+/// heights spaced by their square step through in under a degree at the horizon; and
+/// azimuths all about, as the sun may stand anywhere about the cloud.
+const bake_sky_heights = 64;
+const bake_sky_azimuths = 8;
 /// Short enough for a dispatch not to stall a display GPU for long.
 const bake_rounds_per_frame = 32;
 
@@ -593,7 +676,17 @@ fn initOfflineRenderer(
     const scene_flags: render.uniforms.SceneFlags = @bitCast(config.preset.sceneUniforms().config[0]);
     var cache_dir: ?Io.Dir = if (scene_flags.earth_maps) try openCacheDir(io, data_root) else null;
     defer if (cache_dir) |*dir| dir.close(io);
-    var cloud_volume_buffer: assets.CloudVolume.PathBuffer = undefined;
+    // The command line's volume takes the first slot.
+    var cloud_volumes: render.Renderer.CloudVolumes = @splat(null);
+    var path_buffers: [render.scene.CloudBench.volume_count]assets.CloudVolume.PathBuffer = undefined;
+    for (&cloud_volumes, config.cloud_volumes, config.cloud_seeds, config.cloud_billows, &path_buffers, 0..) |*volume, stem, seed, billowy, *buffer, slot| {
+        if (slot == 0 and arguments.cloud_volume_path != null)
+            volume.* = .{ .file = .{ .io = io, .dir = .cwd(), .path = arguments.cloud_volume_path.? } }
+        else if (std.mem.eql(u8, stem, assets.ProceduralCloud.stem))
+            volume.* = .{ .procedural = .{ .io = io, .dir = data_root.dir, .seed = seed, .billowy = billowy, .noise = config.cloud_noise, .gap = config.cloud_gap } }
+        else if (stem.len > 0)
+            volume.* = if (modeInput(io, data_root, null, assets.CloudVolume.filePath(buffer, stem))) |file| .{ .file = file } else null;
+    }
     return render.Renderer.init(gpa, device, &luts, .{
         .size = size,
         .mode = config.mode,
@@ -609,7 +702,7 @@ fn initOfflineRenderer(
         .earth_map_cache = if (cache_dir) |dir| .{ .io = io, .dir = dir } else null,
         .network = modeInput(io, data_root, arguments.weights_path, assets.Network.default_path),
         .lut4d = modeInput(io, data_root, arguments.lut_path, assets.Lut4d.default_path),
-        .cloud_volume = modeInput(io, data_root, arguments.cloud_volume_path, assets.CloudVolume.filePath(&cloud_volume_buffer, config.cloud_volume)),
+        .cloud_volumes = cloud_volumes,
         .probe_field = probe_field,
         .tile_files = tile_files,
         .tiles = config.tiles,

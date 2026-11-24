@@ -21,7 +21,7 @@
     .sun = .{ .angle_degrees = 324.375, .path_rotation_degrees = -70.47041737132086 },
     .bench_sun = .{ .cos_zenith = 0.766083, .azimuth_degrees = 64.9907 },
     .mode = .cloud_bench,
-    .cloud_volume = "wdas_cloud_half",
+    .cloud_volumes = .{ "wdas_cloud_half", "", "", "" },
     .preset = .symmetric,
     .texture_quality = .q2,
     .exposure = 3,

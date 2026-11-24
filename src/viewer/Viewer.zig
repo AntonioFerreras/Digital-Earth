@@ -8,6 +8,7 @@ const c = @import("c");
 const gpu = @import("../gpu.zig");
 const DataRoot = @import("../assets/DataRoot.zig");
 const CloudVolume = @import("../assets/CloudVolume.zig");
+const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const Network = @import("../assets/Network.zig");
 const Image = @import("../assets/Image.zig");
 const Luts = @import("../assets/Luts.zig");
@@ -15,11 +16,13 @@ const GpuEarthMaps = @import("../render/GpuEarthMaps.zig");
 const TilePool = @import("../render/TilePool.zig");
 const Renderer = @import("../render/Renderer.zig");
 const Post = @import("../render/Post.zig");
+const scene = @import("../render/scene.zig");
 const View = @import("../render/View.zig");
 const Window = @import("../platform/Window.zig");
 const Config = @import("Config.zig");
 const Camera = @import("Camera.zig");
 const Controls = @import("Controls.zig");
+const CloudEditor = @import("CloudEditor.zig");
 const Panel = @import("Panel.zig");
 const InputList = @import("InputList.zig");
 const PresetList = @import("PresetList.zig");
@@ -37,9 +40,11 @@ renderer: Renderer,
 panel: Panel,
 config: Config,
 networks: InputList,
-clouds: InputList,
+/// A cloud bench volume picker per slot.
+clouds: [volume_count]InputList,
 presets: PresetList,
 controls: Controls,
+editor: CloudEditor,
 /// The sun as rendered, easing towards the config's: its direction, and its elevation
 /// and azimuth at the camera with their velocities, radians and radians per second. The
 /// azimuths are unwrapped: the goal follows the config's the shorter way each frame, and
@@ -61,6 +66,7 @@ sun_drag_pending: [2]f64,
 data_root: DataRoot,
 
 const log = std.log.scoped(.viewer);
+const volume_count = scene.CloudBench.volume_count;
 
 pub const Options = struct {
     backend: gpu.Device.Backend,
@@ -75,9 +81,9 @@ pub const Options = struct {
     network: ?Renderer.InputFile,
     /// The bruneton mode's table; the path is copied.
     lut4d: ?Renderer.InputFile,
-    /// The cloud bench's volume from the command line, which outranks the config's; the
-    /// path is copied.
-    cloud_volume: ?Renderer.InputFile,
+    /// The cloud bench's volumes from the command line, per slot, which outrank the
+    /// config's; the paths are copied.
+    cloud_volumes: [volume_count]?Renderer.InputFile,
     /// Must outlive the viewer.
     tile_files: ?*const TilePool.Files,
 };
@@ -86,8 +92,10 @@ pub const Error = Window.Error || gpu.Error || Luts.LoadError || Renderer.InitEr
     error{UnknownCameraResponse};
 
 const window_size_default = [2]u32{ 1920, 1080 };
-/// The cloud bench's cloud spans a few kilometres, seen from about as high.
+/// The cloud bench's clouds span a few kilometres, seen from about as high, and its
+/// camera flies as if at least this high, past the slowdown near the surface.
 const cloud_bench_speed_scale = 0.16;
+const cloud_bench_speed_altitude_min_m = 3500;
 /// The eased sun moves its elevation and azimuth at the camera apart: each speeds up at
 /// `sun_acceleration` to `sun_speed` and brakes at the same rate to stop on the config's,
 /// so that rising and setting cross each height alike. The elevation moves
@@ -146,19 +154,23 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
     defer luts.deinit(gpa);
     var panel: Panel = .{ .camera_response_names = try Panel.joinLabels(gpa, luts.crf_names) };
     errdefer panel.deinit(gpa);
-    var networks: InputList = try .init(gpa, io, options.data_root, Network.directory_path, Network.file_extension, options.network);
+    var networks: InputList = try .init(gpa, io, options.data_root, Network.directory_path, Network.file_extension, options.network, false, null);
     errdefer networks.deinit(gpa);
-    var clouds: InputList = try .init(gpa, io, options.data_root, CloudVolume.directory_path, CloudVolume.file_extension, options.cloud_volume);
-    errdefer clouds.deinit(gpa);
-    // The command line's volume outranks the config's, which then names it.
-    const cloud_volume: ?Renderer.InputFile = if (options.cloud_volume != null or clouds.select(config.cloud_volume)) volume: {
-        clouds.active = clouds.selected;
-        try config.setCloudVolume(gpa, clouds.label(clouds.active));
-        break :volume clouds.files[clouds.active];
-    } else none: {
-        log.err("no cloud volume {s} in {s}", .{ config.cloud_volume, CloudVolume.directory_path });
-        break :none null;
-    };
+    var clouds: [volume_count]InputList = undefined;
+    var listed: usize = 0;
+    errdefer for (clouds[0..listed]) |*list| list.deinit(gpa);
+    var cloud_volumes: Renderer.CloudVolumes = @splat(null);
+    for (&clouds, &cloud_volumes, options.cloud_volumes, 0..) |*list, *volume, startup, slot| {
+        list.* = try .init(gpa, io, options.data_root, CloudVolume.directory_path, CloudVolume.file_extension, startup, true, ProceduralCloud.stem);
+        listed += 1;
+        // The command line's volume outranks the config's, which then names it; an
+        // unlisted one leaves the slot empty.
+        const stem = config.cloud_volumes[slot];
+        if (startup == null and !list.select(stem)) log.err("no cloud volume {s} in {s}", .{ stem, CloudVolume.directory_path });
+        list.active = list.selected;
+        try config.setCloudVolume(gpa, @intCast(slot), list.stem(list.active));
+        volume.* = cloudSource(io, options.data_root, list, list.active, config.cloud_seeds[slot], config.cloud_billows[slot], config.cloud_noise, config.cloud_gap);
+    }
     var presets: PresetList = try .init(gpa, io, options.data_root);
     errdefer presets.deinit(gpa);
     var renderer_options: Renderer.Options = .{
@@ -178,7 +190,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .earth_map_cache = options.earth_map_cache,
         .network = options.network,
         .lut4d = options.lut4d,
-        .cloud_volume = cloud_volume,
+        .cloud_volumes = cloud_volumes,
     };
     // A mode whose input is missing or broken must not keep the viewer from starting.
     var renderer: Renderer = Renderer.init(gpa, device, &luts, renderer_options) catch |err| fallback: {
@@ -205,6 +217,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .clouds = clouds,
         .presets = presets,
         .controls = .{},
+        .editor = .{},
         .sun_shown = config.sunDirection(),
         .sun_elevation = sun_at_camera[0],
         .sun_azimuth = sun_at_camera[1],
@@ -222,7 +235,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
 pub fn deinit(viewer: *Viewer) void {
     viewer.device.waitIdle() catch {};
     viewer.presets.deinit(viewer.gpa);
-    viewer.clouds.deinit(viewer.gpa);
+    for (&viewer.clouds) |*list| list.deinit(viewer.gpa);
     viewer.networks.deinit(viewer.gpa);
     viewer.panel.deinit(viewer.gpa);
     viewer.config.deinit(viewer.gpa);
@@ -237,7 +250,8 @@ pub fn deinit(viewer: *Viewer) void {
 pub fn run(viewer: *Viewer) Post.RecordError!void {
     var frame_start = Io.Timestamp.now(viewer.io, .awake);
     while (true) {
-        const input = viewer.window.pump();
+        const editing = viewer.config.mode == .cloud_bench and viewer.editor.active;
+        const input = viewer.window.pump(if (editing) .right else .left);
         if (input.quit) return;
         const size = viewer.window.pixelSize();
         if (size[0] == 0 or size[1] == 0) {
@@ -256,27 +270,32 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         frame_start = now;
         const dt_s = @min(frame_ns / std.time.ns_per_s, frame_seconds_max);
 
-        const intent = viewer.controls.map(input);
+        const intent = viewer.controls.map(input, editing);
         var motion = intent.motion;
         viewer.easeMotion(&motion, dt_s);
-        if (viewer.config.mode == .cloud_bench) motion.speed_scale = cloud_bench_speed_scale;
+        if (viewer.config.mode == .cloud_bench) {
+            motion.speed_scale = cloud_bench_speed_scale;
+            motion.speed_altitude_min_m = cloud_bench_speed_altitude_min_m;
+        }
         _ = viewer.config.camera.update(motion, dt_s);
         if (intent.toggle_gui) viewer.config.gui_visible = !viewer.config.gui_visible;
+        if (intent.toggle_edit) viewer.editor.active = !viewer.editor.active;
         if (viewer.config.mode == .cloud_bench) viewer.dragSun(intent.sun_drag, intent.sun_drag_held);
 
         // A hidden panel still needs ImGui frames, or its input capture flags go stale.
         c.en_ui_new_frame();
         const actions: Panel.Actions = if (viewer.config.gui_visible)
-            viewer.panel.draw(viewer.gpa, &viewer.config, &viewer.networks, &viewer.clouds, &viewer.presets, &viewer.renderer)
+            viewer.panel.draw(viewer.gpa, &viewer.config, &viewer.networks, &viewer.clouds, &viewer.presets, &viewer.renderer, &viewer.editor.active)
         else
             .{};
         Panel.drawBakeProgress(&viewer.renderer);
+        if (editing) viewer.editClouds(input, intent.edit);
         if (intent.save_config) viewer.saveConfig(DataRoot.config_path);
         if (intent.load_config) viewer.loadConfig(DataRoot.config_path);
         if (actions.save_preset) viewer.savePreset();
         if (actions.load_preset) viewer.loadPreset();
-        if (actions.rescan_networks) viewer.rescan(&viewer.networks, Network.directory_path, Network.file_extension, viewer.renderer.shared.network);
-        if (actions.rescan_clouds) viewer.rescan(&viewer.clouds, CloudVolume.directory_path, CloudVolume.file_extension, viewer.renderer.shared.cloud_volume);
+        if (actions.rescan_networks) viewer.rescan(&viewer.networks, Network.directory_path, Network.file_extension, viewer.renderer.shared.network, false, null);
+        if (actions.rescan_clouds) |slot| viewer.rescanClouds(slot);
         viewer.applySelections();
         if (actions.restart) viewer.renderer.restart();
         if (actions.reset_probes) switch (viewer.renderer.mode) {
@@ -292,6 +311,25 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
             else => return err,
         };
     }
+}
+
+/// Hands the frame's input to the cloud editor, which edits the config's placements,
+/// and draws its boxes and handles.
+fn editClouds(viewer: *Viewer, input: Window.Input, keys: CloudEditor.Keys) void {
+    const display = c.ImGui_GetIO().*.DisplaySize;
+    var frame: CloudEditor.Frame = .{
+        .view = viewer.config.camera.view(viewer.sun_shown),
+        .display = .{ display.x, display.y },
+        .grids = @splat(null),
+    };
+    switch (viewer.renderer.mode) {
+        .cloud_bench => |*mode| for (&frame.grids, 0..) |*grid, slot| {
+            grid.* = mode.volumeGrid(@intCast(slot));
+        },
+        else => return,
+    }
+    viewer.editor.update(input, keys, &viewer.config.cloud_bench.volumes, frame);
+    viewer.editor.draw(&viewer.config.cloud_bench.volumes, frame, input.cursor);
 }
 
 /// Moves the rendered sun towards the config's along the sphere.
@@ -380,11 +418,8 @@ fn approach(value: f64, target: f64, velocity: *f64, max_speed: f64, acceleratio
 /// A mode or input that fails to load or build (e.g. a broken file or a shader
 /// compile error, already logged) leaves the previous one running and selected.
 fn applySelections(viewer: *Viewer) void {
-    _ = viewer.applyInput(&viewer.networks, "network", Renderer.setNetwork);
-    if (viewer.applyInput(&viewer.clouds, "cloud volume", Renderer.setCloudVolume)) {
-        const stem = viewer.clouds.label(viewer.clouds.active);
-        viewer.config.setCloudVolume(viewer.gpa, stem) catch log.err("out of memory naming the cloud volume {s}", .{stem});
-    }
+    _ = viewer.applyInput(&viewer.networks, "network", Renderer.setNetwork, .{});
+    for (&viewer.clouds, 0..) |*list, index| viewer.applyCloud(list, @intCast(index));
     viewer.renderer.setMode(viewer.config.mode) catch |err| {
         log.err("switching to {t} failed: {t}", .{ viewer.config.mode, err });
         viewer.config.mode = viewer.renderer.mode;
@@ -397,6 +432,8 @@ fn applySelections(viewer: *Viewer) void {
     viewer.renderer.setWater(viewer.config.water);
     viewer.renderer.setCloudScattering(viewer.config.cloud_scattering);
     viewer.renderer.cloud_bench = viewer.config.cloud_bench;
+    // The editor shows the preview while it places the clouds, so that nothing bakes.
+    if (viewer.editor.active) viewer.renderer.cloud_bench.view = .preview;
     viewer.renderer.setCloudsOnly(viewer.config.clouds_only);
     viewer.renderer.setCloudShadowMap(viewer.config.cloud_shadow_map);
     viewer.renderer.setBounceLimit(viewer.config.bounce_limit);
@@ -408,9 +445,14 @@ fn applySelections(viewer: *Viewer) void {
 }
 
 /// Hands `list`'s selection to the renderer through `set`; returns whether it changed.
-fn applyInput(viewer: *Viewer, list: *InputList, what: []const u8, comptime set: anytype) bool {
+/// `set` takes `args` before the file, optional from a list with none.
+fn applyInput(viewer: *Viewer, list: *InputList, what: []const u8, comptime set: anytype, args: anytype) bool {
     if (list.selected == list.active) return false;
-    if (set(&viewer.renderer, list.files[list.selected])) {
+    const param_types = @typeInfo(@TypeOf(set)).@"fn".param_types;
+    const takes_optional = comptime param_types[param_types.len - 1].? == ?Renderer.InputFile;
+    const file = list.entry(list.selected);
+    const result = if (takes_optional) @call(.auto, set, .{&viewer.renderer} ++ args ++ .{file}) else @call(.auto, set, .{&viewer.renderer} ++ args ++ .{file.?});
+    if (result) {
         list.active = list.selected;
         return true;
     } else |err| {
@@ -420,9 +462,54 @@ fn applyInput(viewer: *Viewer, list: *InputList, what: []const u8, comptime set:
     }
 }
 
+/// What entry `index` of a cloud picker names: for its generated entry, the procedural
+/// cloud of `seed`, with its billows of `noise` where `billowy`.
+fn cloudSource(io: Io, data_root: DataRoot, list: *const InputList, index: usize, seed: u32, billowy: bool, noise: ProceduralCloud.Noise, gap: f32) ?Renderer.CloudSource {
+    if (list.isGenerated(index)) return .{ .procedural = .{ .io = io, .dir = data_root.dir, .seed = seed, .billowy = billowy, .noise = noise, .gap = gap } };
+    return if (list.entry(index)) |file| .{ .file = file } else null;
+}
+
+/// Hands the picker's selection for `slot` to the renderer when it or the procedural
+/// cloud's seed, billows, noise or gap have changed; a failure leaves the previous volume
+/// selected.
+fn applyCloud(viewer: *Viewer, list: *InputList, slot: u32) void {
+    const seed = viewer.config.cloud_seeds[slot];
+    const billowy = viewer.config.cloud_billows[slot];
+    const noise = viewer.config.cloud_noise;
+    const gap = viewer.config.cloud_gap;
+    const remade = if (viewer.renderer.shared.cloud_volumes[slot]) |active|
+        active == .procedural and (active.procedural.seed != seed or active.procedural.billowy != billowy or active.procedural.noise != noise or active.procedural.gap != gap)
+    else
+        false;
+    if (list.selected == list.active and !(remade and list.isGenerated(list.active))) return;
+    viewer.renderer.setCloudVolume(slot, cloudSource(viewer.io, viewer.data_root, list, list.selected, seed, billowy, noise, gap)) catch |err| {
+        log.err("switching to the cloud volume {s} failed: {t}", .{ list.label(list.selected), err });
+        list.selected = list.active;
+        return;
+    };
+    list.active = list.selected;
+    const stem = list.stem(list.active);
+    viewer.config.setCloudVolume(viewer.gpa, slot, stem) catch log.err("out of memory naming the cloud volume {s}", .{stem});
+}
+
+/// Lists the cloud volumes afresh, after the renderer's for `slot`.
+fn rescanClouds(viewer: *Viewer, slot: u32) void {
+    const list = &viewer.clouds[slot];
+    const active = viewer.renderer.shared.cloud_volumes[slot];
+    const file: ?Renderer.InputFile = if (active) |source| switch (source) {
+        .file => |file| file,
+        .procedural => null,
+    } else null;
+    viewer.rescan(list, CloudVolume.directory_path, CloudVolume.file_extension, file, true, ProceduralCloud.stem);
+    if (active != null and file == null) {
+        _ = list.select(ProceduralCloud.stem);
+        list.active = list.selected;
+    }
+}
+
 /// Lists `directory_path` afresh, after the renderer's `active` file.
-fn rescan(viewer: *Viewer, list: *InputList, directory_path: []const u8, file_extension: []const u8, active: ?Renderer.InputFile) void {
-    const fresh = InputList.init(viewer.gpa, viewer.io, viewer.data_root, directory_path, file_extension, active) catch {
+fn rescan(viewer: *Viewer, list: *InputList, directory_path: []const u8, file_extension: []const u8, active: ?Renderer.InputFile, optional: bool, generated: ?[]const u8) void {
+    const fresh = InputList.init(viewer.gpa, viewer.io, viewer.data_root, directory_path, file_extension, active, optional, generated) catch {
         log.err("out of memory listing {s}", .{directory_path});
         return;
     };
@@ -475,11 +562,12 @@ fn loadConfig(viewer: *Viewer, path: []const u8) void {
     viewer.config.deinit(viewer.gpa);
     viewer.config = config;
     log.info("loaded {s}", .{path});
-    // An unlisted cloud leaves the active one, which the config then names.
-    if (!viewer.clouds.select(config.cloud_volume)) {
-        log.err("no cloud volume {s} in {s}", .{ config.cloud_volume, CloudVolume.directory_path });
-        const stem = viewer.clouds.label(viewer.clouds.active);
-        viewer.config.setCloudVolume(viewer.gpa, stem) catch log.err("out of memory naming the cloud volume {s}", .{stem});
+    // An unlisted cloud leaves the slot's active one, which the config then names.
+    for (&viewer.clouds, viewer.config.cloud_volumes, 0..) |*list, wanted, slot| {
+        if (list.select(wanted)) continue;
+        log.err("no cloud volume {s} in {s}", .{ wanted, CloudVolume.directory_path });
+        const stem = list.stem(list.active);
+        viewer.config.setCloudVolume(viewer.gpa, @intCast(slot), stem) catch log.err("out of memory naming the cloud volume {s}", .{stem});
     }
 }
 

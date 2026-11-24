@@ -1,7 +1,7 @@
 // The cloud bench's transfer probes: at the corners of src/render/ProbeLayout.zig's
-// leaves over the volume, how the cloud carries
-// distant light to each probe, independent of the light, so that only the density
-// restarts their bake. A probe holds the fluence phi and the flux F of the light
+// leaves over every volume, how the clouds carry distant light to each probe,
+// independent of the light, so that only the media and the volumes' placements restart
+// their bake. A probe holds the fluence phi and the flux F of the light
 // arriving at it, the radiance of the diffusion approximation's P1 form,
 // (phi + 3 F . w) / 4 pi along w, as functions of the light's direction.
 //
@@ -21,10 +21,12 @@
 // fits the sun's transfer from the walks' direction bins and contracts the sky's from
 // the sums and the bins, `light_probes` lights the probes with the present sun and sky
 // from the fits alone, and `fill_probe_atlas` copies their light to their leaves'
-// corners for the approximation (modes/cloud_bench.slang).
+// corners for the approximation (modes/cloud_bench.slang). The kernels that track
+// through the volumes are compiled for their count, N.
 
 import atmosphere.phase;
 import clouds.bench_volume;
+import clouds.probe_field;
 import common.constants;
 import common.octahedral;
 import common.rng;
@@ -33,6 +35,7 @@ import common.spherical_harmonics;
 import shared.bindings;
 import shared.uniforms;
 
+// In the first volume's frame, which its shift puts in the bench frame.
 StructuredBuffer<float4> bench_probe_positions;
 // Element probe * SH3_COUNT + j: the probe's sums over its walks of the sky's transfer
 // for harmonic j, x: phi_j, yzw: F_j.
@@ -54,10 +57,6 @@ RWStructuredBuffer<float4> bench_probe_light_values;
 // Element leaf * 8 + corner: the probe at the leaf's corner, x in bit 0 of the
 // corner, y in bit 1, z in bit 2.
 StructuredBuffer<uint> bench_probe_corners;
-// modes/cloud_bench.slang's per finest cell leaves.
-StructuredBuffer<uint> bench_probe_cells;
-static const uint LEAF_SLOT_BITS = 27;
-static const uint NO_LEAF = 0xffffffff;
 // Per probe, the integral of its trilinear weight over its leaves: an eighth of each
 // leaf's volume.
 StructuredBuffer<float> bench_probe_volumes;
@@ -68,12 +67,14 @@ StructuredBuffer<float> bench_probe_volumes;
 RWTexture3D<float4> bench_probe_light_target;
 // modes/cloud_bench_sky.slang's.
 Texture2D<float4> bench_sun;
-// Per cell of SUN_DEPTH_STRIDE voxels, the least optical depth from its centre towards
-// any bin's centre, a little past SUN_DEPTH_BAKED where it exceeds it.
+// Per cell of SUN_DEPTH_STRIDE voxels of a volume, the least optical depth through
+// every volume from its centre towards any bin's centre, a little past SUN_DEPTH_BAKED
+// where it exceeds it; the volumes' cells are stacked along z, each from its
+// `firsts.w`.
 [format("r16f")]
 RWTexture3D<float> bench_sun_least;
-// Per cell, the least of `bench_sun_least` there and in the cells around it, so that it
-// bounds the depth from anywhere within the cell.
+// Per cell, the least of `bench_sun_least` there and in the volume's cells around it,
+// so that it bounds the depth from anywhere within the cell.
 [format("r16f")]
 RWTexture3D<float> bench_sun_reach;
 
@@ -160,7 +161,6 @@ static const float SUN_DEPTH_BAKED = 16.0;
 static const float SUN_REACH_SKIP = 12.0;
 static const uint SUN_DEPTH_STRIDE = 8;
 
-
 uint sun_bin(float3 dir)
 {
     uint2 cell = min(uint2(equal_area_sphere_to_square(dir) * float(SUN_BIN_SIDE)), SUN_BIN_SIDE - 1);
@@ -173,45 +173,60 @@ float3 bin_direction(uint b, float2 offset)
     return equal_area_square_to_sphere((float2(b % SUN_BIN_SIDE, b / SUN_BIN_SIDE) + offset) / float(SUN_BIN_SIDE));
 }
 
-float sun_reach(BenchVolume volume, float3 pos)
+// A volume's cells of the sun's depths per axis.
+uint3 sun_depth_cells(BenchVolume volume)
 {
-    uint3 cells;
-    bench_sun_reach.GetDimensions(cells.x, cells.y, cells.z);
-    int3 cell = int3(floor((pos - volume.grid_min) / (float(SUN_DEPTH_STRIDE) * volume.voxel)));
-    return bench_sun_reach[clamp(cell, int3(0), int3(cells) - 1)];
+    return (volume.size + SUN_DEPTH_STRIDE - 1) / SUN_DEPTH_STRIDE;
 }
 
+// The sun's reach at `pos`, from the first volume that holds it.
+float sun_reach<let N : uint>(float3 pos)
+{
+    for (uint index = 0; index < N; index++)
+    {
+        BenchVolume volume = BenchVolume(index);
+        float3 q = volume.local(pos);
+        if (!volume.contains(q))
+            continue;
+        int3 cell = int3(floor((q - volume.grid_min) / (float(SUN_DEPTH_STRIDE) * volume.voxel)));
+        cell = clamp(cell, int3(0), int3(sun_depth_cells(volume)) - 1);
+        return bench_sun_reach[uint3(cell.xy, bench.volumes[index].firsts.w + cell.z)];
+    }
+    return 0.0;
+}
+
+// Of the volume `bench.probes.z`.
 [shader("compute")]
 [numthreads(4, 4, 4)]
-void bake_sun_least(uint3 thread: SV_DispatchThreadID)
+void bake_sun_least<let N : uint>(uint3 thread: SV_DispatchThreadID)
 {
-    uint3 cells;
-    bench_sun_least.GetDimensions(cells.x, cells.y, cells.z);
-    if (any(thread >= cells))
+    BenchVolume volume = BenchVolume(bench.probes.z);
+    if (any(thread >= sun_depth_cells(volume)))
         return;
-    BenchVolume volume = BenchVolume();
-    float3 pos = volume.grid_min + (float3(thread) + 0.5) * float(SUN_DEPTH_STRIDE) * volume.voxel;
+    float3 pos = volume.bench_position(volume.grid_min + (float3(thread) + 0.5) * float(SUN_DEPTH_STRIDE) * volume.voxel);
     float least = FLOAT_MAX;
     for (uint b = 0; b < SUN_BIN_COUNT; b++)
-        least = min(least, optical_depth(volume, pos, bin_direction(b, 0.5), volume.voxel, SUN_DEPTH_BAKED, 0));
-    bench_sun_least[thread] = least;
+        least = min(least, optical_depth_volumes(pos, bin_direction(b, 0.5), FLOAT_MAX, 1.0, SUN_DEPTH_BAKED, 0, N, STEP_MIDPOINT));
+    bench_sun_least[uint3(thread.xy, bench.volumes[bench.probes.z].firsts.w + thread.z)] = least;
 }
 
+// Of the volume `bench.probes.z`.
 [shader("compute")]
 [numthreads(4, 4, 4)]
 void bake_sun_reach(uint3 thread: SV_DispatchThreadID)
 {
-    uint3 cells;
-    bench_sun_reach.GetDimensions(cells.x, cells.y, cells.z);
+    BenchVolume volume = BenchVolume(bench.probes.z);
+    uint3 cells = sun_depth_cells(volume);
     if (any(thread >= cells))
         return;
+    uint first = bench.volumes[bench.probes.z].firsts.w;
     float least = FLOAT_MAX;
     for (uint i = 0; i < 27; i++)
     {
         int3 neighbour = clamp(int3(thread) + int3(i % 3, i / 3 % 3, i / 9) - 1, int3(0), int3(cells) - 1);
-        least = min(least, bench_sun_least[neighbour]);
+        least = min(least, bench_sun_least[uint3(neighbour.xy, first + neighbour.z)]);
     }
-    bench_sun_reach[thread] = least;
+    bench_sun_reach[uint3(thread.xy, first + thread.z)] = least;
 }
 
 [shader("compute")]
@@ -264,7 +279,7 @@ void deposit_points(float3 pos, float3 dir, float length, inout float next, floa
         if (any(lattice < 0.0) || any(lattice >= float3(cells)))
             continue;
         uint3 cell = uint3(lattice);
-        uint leaf = bench_probe_cells[cell.x + cells.x * (cell.y + cells.y * cell.z)];
+        uint leaf = probe_leaf(cell);
         if (leaf == NO_LEAF)
             continue;
         uint level = leaf >> LEAF_SLOT_BITS;
@@ -331,7 +346,7 @@ void deposit_path(float3 pos, float3 dir, float length, float weight, bool colli
     {
         float3 here = start + t * lattice_dir;
         uint3 cell = uint3(clamp(floor(here + nudge * lattice_dir), 0.0, float3(cells - 1)));
-        uint leaf = bench_probe_cells[cell.x + cells.x * (cell.y + cells.y * cell.z)];
+        uint leaf = probe_leaf(cell);
         uint level = leaf == NO_LEAF ? 0 : leaf >> LEAF_SLOT_BITS;
         float size = float(1u << level);
         float3 low = float3((cell >> level) << level);
@@ -364,38 +379,55 @@ void deposit_path(float3 pos, float3 dir, float length, float weight, bool colli
     }
 }
 
-// The adjoint of `bake_probes`: light enters the grid's box from a uniform direction,
+// The adjoint of `bake_probes`: light enters a volume's box from a uniform direction,
 // at a uniform point of the box's area seen from there, and `deposit_path`, with
 // CLOUD_BENCH_LEAF_LENGTHS, or `deposit_points` adds its path past its first collision
 // to the sun's bin of its entry direction; `light_probes` takes the sky's scattered light
-// from the bins, and `bake_sky_transfer` its single scattering. A round adds as much as
-// one walk per probe.
-void trace_photon(uint photon, uint round)
+// from the bins, and `bake_sky_transfer` its single scattering. A round's photons are
+// shared among the boxes as their probes are, and a photon counts only if its line
+// enters no other box first: every line through the volumes then comes from the first
+// box it enters, weighted by that box's projected area over its photons. A round adds
+// as much as one walk per probe.
+void trace_photon<let N : uint>(uint photon, uint round)
 {
-    uint photon_count = bench.probe_counts.x;
-    BenchVolume volume = BenchVolume();
+    uint index = 0;
+    for (uint other = 1; other < N; other++)
+    {
+        if (photon >= bench.volumes[other].photons.x)
+            index = other;
+    }
+    BenchVolume volume = BenchVolume(index);
     Rng rng = Rng(uint2(photon, 1), round);
     float3 from = sample_sphere_uniform(rng.next4().xy);
     float3 dir = -from;
     float3 extent = volume.grid_extent;
-    float3 areas = abs(dir) * extent.yzx * extent.zxy;
+    float3 local_dir = volume.local_direction(dir);
+    float3 areas = abs(local_dir) * extent.yzx * extent.zxy;
     float area = areas.x + areas.y + areas.z;
     float4 u = rng.next4();
     uint axis = u.x * area < areas.x ? 0 : (u.x * area < areas.x + areas.y ? 1 : 2);
-    float3 pos = volume.grid_min + u.yzw * extent;
-    pos[axis] = volume.grid_min[axis] + (dir[axis] > 0.0 ? 0.0 : extent[axis]);
+    float3 entry = volume.grid_min + u.yzw * extent;
+    entry[axis] = volume.grid_min[axis] + (local_dir[axis] > 0.0 ? 0.0 : extent[axis]);
+    float3 pos = volume.bench_position(entry);
+    for (uint other = 0; other < N; other++)
+    {
+        BenchVolume blocker = BenchVolume(other);
+        float2 range = blocker.box_range(blocker.local(pos), blocker.local_direction(dir));
+        if (other != index && range.x < range.y && range.x < 0.0)
+            return;
+    }
     uint bin = sun_bin(from);
-    float weight = area / float(photon_count);
+    float weight = area / float(bench.volumes[index].photons.y);
     bool leaf_lengths = (bench.options.z & CLOUD_BENCH_LEAF_LENGTHS) != 0;
     float next = rng.next4().x * min(bench.probe_spacing.x, min(bench.probe_spacing.y, bench.probe_spacing.z));
     bool collided = false;
     for (uint bounce = 0; bounce <= bench.options.y; bounce++)
     {
-        float t = sample_collision(volume, pos, dir, FLOAT_MAX, rng);
+        float t = sample_collision_volumes(pos, dir, FLOAT_MAX, N, rng).x;
         if (leaf_lengths)
             deposit_path(pos, dir, t >= 0.0 ? t : FLOAT_MAX, weight, collided, bin, rng);
         else
-            deposit_points(pos, dir, t >= 0.0 ? t : grid_span(volume, pos, dir, FLOAT_MAX).y, next, weight, collided, bin);
+            deposit_points(pos, dir, t >= 0.0 ? t : boxes_exit<N>(pos, dir), next, weight, collided, bin);
         if (t < 0.0)
             break;
         pos += t * dir;
@@ -405,6 +437,20 @@ void trace_photon(uint photon, uint round)
     flush_splat(bin);
 }
 
+// Where the ray leaves the last of the volumes' boxes it crosses.
+float boxes_exit<let N : uint>(float3 pos, float3 dir)
+{
+    float exit = 0.0;
+    for (uint index = 0; index < N; index++)
+    {
+        BenchVolume volume = BenchVolume(index);
+        float2 range = volume.box_range(volume.local(pos), volume.local_direction(dir));
+        if (range.x < range.y)
+            exit = max(exit, range.y);
+    }
+    return exit;
+}
+
 // A dispatch traces `bench.samples.w` rounds from `bench.samples.z` on. Each thread takes
 // their photons one after another from the counter, so that a warp stays full while its
 // longest paths finish, and the rounds' tails overlap.
@@ -412,7 +458,7 @@ RWByteAddressBuffer bench_photon_counter;
 
 [shader("compute")]
 [numthreads(PROBE_GROUP_SIZE, 1, 1)]
-void trace_photons(uint3 thread: SV_DispatchThreadID)
+void trace_photons<let N : uint>(uint3 thread: SV_DispatchThreadID)
 {
     uint photon_count = bench.probe_counts.x;
     for (;;)
@@ -421,7 +467,7 @@ void trace_photons(uint3 thread: SV_DispatchThreadID)
         bench_photon_counter.InterlockedAdd(0, 1, index);
         if (index >= photon_count * bench.samples.w)
             return;
-        trace_photon(index % photon_count, bench.samples.z + index / photon_count);
+        trace_photon<N>(index % photon_count, bench.samples.z + index / photon_count);
     }
 }
 
@@ -443,13 +489,12 @@ static const uint SKY_RAY_STRIDE = 571;
 
 [shader("compute")]
 [numthreads(PROBE_GROUP_SIZE, 1, 1)]
-void bake_sky_transfer(uint3 thread: SV_DispatchThreadID)
+void bake_sky_transfer<let N : uint>(uint3 thread: SV_DispatchThreadID)
 {
     uint probe = thread.x;
     if (probe >= bench.probe_counts.x)
         return;
-    BenchVolume volume = BenchVolume();
-    float3 pos = bench_probe_positions[probe].xyz;
+    float3 pos = bench_probe_positions[probe].xyz + bench.volumes[0].shift.xyz;
     float4 sums[SH3_COUNT];
     for (uint j = 0; j < SH3_COUNT; j++)
         sums[j] = bench_probe_transfer[probe * SH3_COUNT + j];
@@ -467,7 +512,7 @@ void bake_sky_transfer(uint3 thread: SV_DispatchThreadID)
         float angle = float(i) * PI * (3.0 - sqrt(5.0));
         float3 point = float3(radius * cos(angle), z, radius * sin(angle));
         float3 look = point + 2.0 * cross(q.xyz, cross(q.xyz, point) + q.w * point);
-        float seen = transmittance(volume, pos, look, rng);
+        float seen = transmittance_volumes(pos, look, N, rng);
         float basis[SH3_COUNT] = sh_basis<3>(look);
         for (uint j = 0; j < SH3_COUNT; j++)
             sums[j] += 4.0 * PI * seen * basis[j] * float4(1.0, -look);
@@ -478,7 +523,7 @@ void bake_sky_transfer(uint3 thread: SV_DispatchThreadID)
 
 // A walk starts at the probe looking along a uniform direction and follows the light
 // arriving from it backwards, scattering by the droplets' phase, which is symmetric,
-// until it leaves the grid. The sky's light it then meets from its last direction
+// until it leaves the volumes. The sky's light it then meets from its last direction
 // reaches the probe, estimated over all directions as 4 pi times that radiance. At
 // every collision the walk also looks for a sun it does not know: towards a direction
 // drawn from the phase, so that the phase cancels, it adds the transmittance to that
@@ -488,7 +533,7 @@ void bake_sky_transfer(uint3 thread: SV_DispatchThreadID)
 // past the bounce limit are dropped, as in the reference.
 [shader("compute")]
 [numthreads(PROBE_GROUP_SIZE, 1, 1)]
-void bake_probes(uint3 thread: SV_DispatchThreadID)
+void bake_probes<let N : uint>(uint3 thread: SV_DispatchThreadID)
 {
     uint probe = thread.x;
     if (probe >= bench.probe_counts.x)
@@ -499,35 +544,34 @@ void bake_probes(uint3 thread: SV_DispatchThreadID)
         for (uint b = 0; b < SUN_BIN_COUNT; b++)
             bench_probe_sun_bins[b * probes + probe] = 0.0;
     }
-    BenchVolume volume = BenchVolume();
     bool ratio_tracking = (bench.options.z & CLOUD_BENCH_RATIO_TRACKING) != 0;
     Rng rng = Rng(uint2(probe, 0), bench.samples.z);
-    float3 pos = bench_probe_positions[probe].xyz;
+    float3 pos = bench_probe_positions[probe].xyz + bench.volumes[0].shift.xyz;
     float3 look = sample_sphere_uniform(rng.next4().xy);
     // The light travels opposite to the look.
     float4 arrival = float4(1.0, -look);
     float3 dir = look;
-    float t = sample_collision(volume, pos, dir, FLOAT_MAX, rng);
+    float t = sample_collision_volumes(pos, dir, FLOAT_MAX, N, rng).x;
     for (uint bounce = 0; t >= 0.0 && bounce < bench.options.y; bounce++)
     {
         pos += t * dir;
         // Every walk's scatter follows the approximation's own towards the viewer.
-        if (sun_reach(volume, pos) < SUN_REACH_SKIP)
+        if (sun_reach<N>(pos) < SUN_REACH_SKIP)
         {
             float3 towards_sun = sample_cloud_phase(rng.next4().xyz, dir, true);
             float sunlit;
             if (ratio_tracking)
-                sunlit = transmittance(volume, pos, towards_sun, rng);
+                sunlit = transmittance_volumes(pos, towards_sun, N, rng);
             else
             {
-                float sun_depth = optical_depth(volume, pos, towards_sun, volume.voxel, SUN_DEPTH_MAX, 0);
+                float sun_depth = optical_depth_volumes(pos, towards_sun, FLOAT_MAX, 1.0, SUN_DEPTH_MAX, 0, N, STEP_MIDPOINT);
                 sunlit = sun_depth > SUN_DEPTH_MAX ? 0.0 : exp(-sun_depth);
             }
             if (sunlit > 0.0)
                 bench_probe_sun_bins[sun_bin(towards_sun) * probes + probe] += sunlit * arrival;
         }
         dir = sample_cloud_phase(rng.next4().xyz, dir, true);
-        t = sample_collision(volume, pos, dir, FLOAT_MAX, rng);
+        t = sample_collision_volumes(pos, dir, FLOAT_MAX, N, rng).x;
     }
     float weight = t < 0.0 ? 4.0 * PI : 0.0;
     float basis[SH3_COUNT] = sh_basis<3>(dir);
@@ -708,7 +752,7 @@ void light_probes(uint3 thread: SV_DispatchThreadID)
     float4 sunlight = 0.0;
     if (transfer.dc > SUN_DARK_LOG && any(sun > 0.0))
     {
-        float sun_basis[SH5_COUNT] = sh_basis<5>(frame.sun_direction.xyz);
+        float sun_basis[SH5_COUNT] = sh_basis<5>(bench_sun_direction());
         float fitted = transfer.dc * sun_basis[0];
         for (uint j = 1; j < SH5_COUNT; j++)
             fitted += transfer.coefficient(j - 1) * sun_basis[j];

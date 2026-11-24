@@ -12,6 +12,7 @@ pub const MapBounds = @import("assets/MapBounds.zig");
 pub const Network = @import("assets/Network.zig");
 pub const Lut4d = @import("assets/Lut4d.zig");
 pub const CloudVolume = @import("assets/CloudVolume.zig");
+pub const ProceduralCloud = @import("assets/ProceduralCloud.zig");
 pub const TilePlan = @import("assets/TilePlan.zig");
 pub const TileSet = @import("assets/TileSet.zig");
 pub const WindMap = @import("assets/WindMap.zig");

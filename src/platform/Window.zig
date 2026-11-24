@@ -25,13 +25,22 @@ pub const Input = struct {
     held: KeySet = .empty,
     /// Pressed since the previous pump, auto-repeat excluded.
     pressed: KeySet = .empty,
-    /// Cursor travel while the left button is held, as a fraction of the window size
+    /// Cursor travel while the look button is held, as a fraction of the window size
     /// (x right, y down).
     drag: [2]f64 = .{ 0, 0 },
     /// Cursor travel while the right button is held, in pixels (x right, y down).
     right_drag: [2]f64 = .{ 0, 0 },
     right_held: bool = false,
+    /// The cursor, in window coordinates, which ImGui's are.
+    cursor: [2]f64 = .{ 0, 0 },
+    /// The left button went down off ImGui's windows, or up anywhere.
+    left_pressed: bool = false,
+    left_released: bool = false,
 };
+
+/// The mouse button that looks around: the cursor hides while it is held, and comes
+/// back where it was.
+pub const LookButton = enum { left, right };
 
 /// Upper bound on events handled per pump; the rest wait for the next frame.
 const events_per_pump_max = 1024;
@@ -96,7 +105,15 @@ pub fn nativeHandle(window: Window) Error!c.en_window_handle {
 /// Drains pending events, forwarding each to ImGui, and returns the input the
 /// application may act on: keyboard and mouse input ImGui claims is withheld.
 /// Requires the ImGui context from `en_ui_init`.
-pub fn pump(window: Window) Input {
+pub fn pump(window: Window, look: LookButton) Input {
+    const look_button: u8 = switch (look) {
+        .left => c.SDL_BUTTON_LEFT,
+        .right => c.SDL_BUTTON_RIGHT,
+    };
+    const look_mask: c.SDL_MouseButtonFlags = switch (look) {
+        .left => c.SDL_BUTTON_LMASK,
+        .right => c.SDL_BUTTON_RMASK,
+    };
     var input: Input = .{};
     var window_width: c_int = 0;
     var window_height: c_int = 0;
@@ -112,15 +129,16 @@ pub fn pump(window: Window) Input {
             c.SDL_EVENT_KEY_DOWN => if (!event.key.repeat and !imgui_io.*.WantCaptureKeyboard) {
                 input.pressed.set(event.key.scancode);
             },
-            // The cursor hides while the left button looks around, and comes back where it was.
-            c.SDL_EVENT_MOUSE_BUTTON_DOWN => if (event.button.button == c.SDL_BUTTON_LEFT and !imgui_io.*.WantCaptureMouse) {
-                _ = c.SDL_SetWindowRelativeMouseMode(window.sdl_window, true);
+            c.SDL_EVENT_MOUSE_BUTTON_DOWN => if (!imgui_io.*.WantCaptureMouse) {
+                if (event.button.button == look_button) _ = c.SDL_SetWindowRelativeMouseMode(window.sdl_window, true);
+                if (event.button.button == c.SDL_BUTTON_LEFT) input.left_pressed = true;
             },
-            c.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == c.SDL_BUTTON_LEFT) {
-                _ = c.SDL_SetWindowRelativeMouseMode(window.sdl_window, false);
+            c.SDL_EVENT_MOUSE_BUTTON_UP => {
+                if (event.button.button == look_button) _ = c.SDL_SetWindowRelativeMouseMode(window.sdl_window, false);
+                if (event.button.button == c.SDL_BUTTON_LEFT) input.left_released = true;
             },
             c.SDL_EVENT_MOUSE_MOTION => if (!imgui_io.*.WantCaptureMouse) {
-                if ((event.motion.state & c.SDL_BUTTON_LMASK) != 0 and window_width > 0 and window_height > 0) {
+                if ((event.motion.state & look_mask) != 0 and window_width > 0 and window_height > 0) {
                     input.drag[0] += event.motion.xrel / @as(f64, @floatFromInt(window_width));
                     input.drag[1] += event.motion.yrel / @as(f64, @floatFromInt(window_height));
                 }
@@ -138,6 +156,8 @@ pub fn pump(window: Window) Input {
         assert(keys.len <= KeySet.bit_length);
         for (keys, 0..) |down, scancode| input.held.setValue(scancode, down);
     }
-    input.right_held = (c.SDL_GetMouseState(null, null) & c.SDL_BUTTON_RMASK) != 0;
+    var cursor: [2]f32 = undefined;
+    input.right_held = (c.SDL_GetMouseState(&cursor[0], &cursor[1]) & c.SDL_BUTTON_RMASK) != 0;
+    input.cursor = .{ cursor[0], cursor[1] };
     return input;
 }

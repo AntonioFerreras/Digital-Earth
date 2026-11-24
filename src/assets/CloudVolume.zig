@@ -33,7 +33,7 @@ distance: []const f16,
 /// Owned: the whole file.
 file: []align(@alignOf(f16)) const u8,
 
-/// Where the volumes lie under the data root, named by the config's `cloud_volume`.
+/// Where the volumes lie under the data root, named by the config's `cloud_volumes`.
 pub const directory_path = "cache/clouds";
 pub const file_extension = ".ecld";
 /// The Walt Disney Animation Studios cloud at half resolution.
@@ -45,6 +45,8 @@ const file_size_max = 1 << 32;
 const magic = "ECLOUD02";
 /// DISTANCE_DOWNSAMPLE in python/clouds/convert_vdb.py.
 pub const distance_downsample = 2;
+/// CELL there.
+pub const majorant_cell = 8;
 
 const Header = extern struct {
     magic: [8]u8,
@@ -104,6 +106,40 @@ pub fn parse(file: []align(@alignOf(f16)) const u8) ParseError!CloudVolume {
         .majorant = values[@intCast(voxel_count)..][0..@intCast(cell_count)],
         .distance = values[@intCast(voxel_count + cell_count)..],
         .file = file,
+    };
+}
+
+/// A volume's file in memory, its header written and its values left to fill, which
+/// `parse` then takes: for a volume made here instead of read.
+pub const Image = struct {
+    file: []align(@alignOf(f16)) u8,
+    density: []f16,
+    majorant: []f16,
+    distance: []f16,
+    cells: [3]u32,
+    distance_size: [3]u32,
+};
+
+pub fn allocImage(gpa: Allocator, size: [3]u32, voxel: f32, min_corner: [3]f32) Allocator.Error!Image {
+    var header: Header = .{ .magic = magic.*, .size = size, .cell = majorant_cell, .cells = undefined, .voxel = voxel, .min_corner = min_corner, .distance_size = undefined };
+    var counts: [3]usize = @splat(1);
+    for (size, &header.cells, &header.distance_size) |voxels, *cells, *distance_size| {
+        cells.* = std.math.divCeil(u32, voxels, majorant_cell) catch unreachable;
+        distance_size.* = std.math.divCeil(u32, voxels, distance_downsample) catch unreachable;
+        counts[0] *= voxels;
+        counts[1] *= cells.*;
+        counts[2] *= distance_size.*;
+    }
+    const file = try gpa.alignedAlloc(u8, .of(f16), @sizeOf(Header) + 2 * (counts[0] + counts[1] + counts[2]));
+    @memcpy(file[0..@sizeOf(Header)], std.mem.asBytes(&header));
+    const values: []f16 = @ptrCast(file[@sizeOf(Header)..]);
+    return .{
+        .file = file,
+        .density = values[0..counts[0]],
+        .majorant = values[counts[0]..][0..counts[1]],
+        .distance = values[counts[0] + counts[1] ..],
+        .cells = header.cells,
+        .distance_size = header.distance_size,
     };
 }
 

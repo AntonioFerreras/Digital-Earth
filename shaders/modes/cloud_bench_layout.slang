@@ -11,9 +11,13 @@ struct LayoutUniforms
     uint4 texels;
     // xyz: the layout's finest cells per axis.
     uint4 cells;
+    // xyz: the volume's first texel in `layout_density`.
+    uint4 origin;
 };
 
 ConstantBuffer<LayoutUniforms> layout;
+// The volumes' encoded density (src/render/DensityAtlas.zig), zero where they hold
+// none.
 Texture3D<float> layout_density;
 // The volume's distance inside the cloud per texel, which `mark_occupancy` turns into
 // the occupancy: the distance where any density the march's trilinear filter reads
@@ -40,7 +44,7 @@ void mark_occupancy(uint3 texel: SV_DispatchThreadID)
     for (uint z = first.z; z < last.z; z++)
         for (uint y = first.y; y < last.y; y++)
             for (uint x = first.x; x < last.x; x++)
-                if (layout_density.Load(int4(x, y, z, 0)) > 0.0)
+                if (layout_density.Load(int4(layout.origin.xyz + uint3(x, y, z), 0)) > 0.0)
                     return;
     layout_occupancy[texel] = -1.0;
 }
