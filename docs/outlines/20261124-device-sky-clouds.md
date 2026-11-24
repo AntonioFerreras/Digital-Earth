@@ -294,7 +294,9 @@ Changed from the plan above:
   spheres. The kernel is written and compiles, and is not yet in the tree's build.
 - **The sphere lists' bricks are 32 m, not the density's 16 m:** a list as fine as the
   voxels' bricks costs eight times the entries for a read no faster.
-- **Exchanges are not packed yet, and a sweep still runs a thread to a row.**
+- **A sweep stays a thread to a row.** A thread to a cell over packed exchanges was
+  measured twice as slow (`docs/research/20261124-sphere-light-scaling.md`), so the
+  exchanges keep their 112 B for now.
 
 Known to be weak:
 

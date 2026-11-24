@@ -145,3 +145,19 @@ ran once; the sun's chords, the deposits and the sweeps every frame.
   replace.
 - For one cloud the bricks cost more than testing every sphere did: the fans 52 ms
   against 33, the chords 0.11 ms against 0.07.
+
+## A sweep a thread to a cell: slower
+
+Tried with the exchanges packed to 17 floats (68 B for 112): one thread sweeps all
+seven rows of a cell and reads each exchange and face once, where a thread to a row
+reads them seven times over. It read the same solution and was slower at every size,
+so it is not in the tree:
+
+| one sweep, ms | 123 cells | 17,712 | 125,952 |
+| --- | --- | --- | --- |
+| a thread to a row, exchanges of 7 float4 | 0.017 | 0.24 | 1.7 |
+| a thread to a cell, exchanges of 17 floats | 0.074 | 0.39 | 3.6 |
+
+Seven short threads that each load whole float4s beat one long thread that loads
+single floats. Packing that keeps a row to one float4 a load is the form left to try.
+
