@@ -263,6 +263,51 @@ on.
 Phases 0 to 2 change nothing you see. The light's experiments come before phase 3,
 whose kernels they shape. Phase 4 needs decision 1.
 
+## Where it stands
+
+As of 2026-11-25, on `zig-slang`, every step a commit:
+
+- **Removed:** the probes, MRPNN, the `.ecld` volumes, the analytic shapes, the march
+  through sphere density, the sun depth map and the host's voxel bake. All of it is
+  on the branch `cloud-probes`. `remeasured` is among what went and comes back in
+  phase 4 as a way to fill bricks.
+- **Phase 0, done:** indirect dispatch and timestamp timers in the shim;
+  `src/render/GpuLaps.zig` times each part of a frame on the GPU, in the offline
+  render's last line and in the panel.
+- **Phase 2, done:** `src/render/clouds/Cascades.zig` and
+  `shaders/modes/cloud_cascades.slang`: seven cascades of 128 bricks an axis, 32 m
+  the first's, each brick a list of any length, sorted so that a read stops early. A
+  list holds every sphere that reaches its brick, flagged where it has no cell.
+- **The sun's deposit along lines, done:** 64 lines a sphere, the setting
+  `graph_lines`; no deposit points are stored.
+- **Phase 3, done:** `shaders/modes/cloud_cells.slang` measures the cells on the GPU,
+  a thread to a cell; neighbours, the fans' rays and the sun's chords go through the
+  bricks; the host's cell build is gone. Deposits and sweeps run only once the light
+  or the cells change.
+- **Measured** to 126,000 spheres
+  (`docs/research/20261124-sphere-light-scaling.md`).
+
+Changed from the plan above:
+
+- **The spheres' growth on the device comes after phase 4**, not first: while a cloud's
+  voxels are a dense box, the host must know the box's size, so it must know the
+  spheres. The kernel is written and compiles, and is not yet in the tree's build.
+- **The sphere lists' bricks are 32 m, not the density's 16 m:** a list as fine as the
+  voxels' bricks costs eight times the entries for a read no faster.
+- **Exchanges are not packed yet, and a sweep still runs a thread to a row.**
+
+Known to be weak:
+
+- **A far cascade's list holds whole clouds.** 19 km from a cloud the march is a
+  quarter slower than before the cascades, and the sun's chords grow faster than the
+  spheres past 18,000. This is what the tree's nodes are for, and their first
+  experiment was not clean (8 to 26% rms at the coarse levels).
+- **The sphere lists take 181 ms to build for 126,000 spheres**, every cascade at
+  once; a step of the camera rebuilds only the cascades that moved, which is not
+  timed yet.
+- **`python/clouds/sphere_graph_solve.py` still sums the deposit over points**, so it
+  no longer checks the device's deposits closely.
+
 ## Targets
 
 Proposed, on the 4090 at 1080p, for you to change:
