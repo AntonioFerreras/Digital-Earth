@@ -3,15 +3,17 @@
 //! which shaders/modes/cloud_cells.slang's kernels measure as the spheres move; what
 //! each frame's solve (shaders/modes/cloud_bench_spheres.slang) writes for them, whose
 //! unknowns are kept from frame to frame; and the method's two tables, the sun's
-//! correction and the forward series. CloudBench.zig runs the kernels.
+//! correction and the forward series. `solve` runs a frame's share of it.
 
 const SphereGraph = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
-const gpu = @import("../gpu.zig");
-const uniforms = @import("uniforms.zig");
-const scene = @import("scene.zig");
+const gpu = @import("../../gpu.zig");
+const uniforms = @import("../uniforms.zig");
+const scene = @import("../scene.zig");
+const CloudBench = @import("../CloudBench.zig");
+const Cascades = @import("Cascades.zig");
 
 spheres: gpu.Buffer,
 /// The cells as the shaders name them: per sphere its cells and its neighbours, the
@@ -48,6 +50,10 @@ cold: bool,
 built: ?CellKey,
 /// Counts the times the spheres or their cells have changed.
 generation: u64,
+/// What the deposits were last gathered for, and the frames the sweeps still run for.
+solved: ?SolveKey,
+settling: u32,
+kernels: Kernels,
 /// The sun's correction for the `walls` exchange, then for `through`.
 sun_tables: [2]gpu.Texture,
 series: gpu.Texture,
@@ -92,14 +98,14 @@ const exchange_values = basis + 2;
 const argument_size = 3 * @sizeOf(u32);
 /// Where `arguments` holds the group counts of a dispatch a thread to a cell, and of
 /// one a thread to a row of a cell's unknowns.
-pub const cell_arguments = 0;
-pub const row_arguments = argument_size;
+const cell_arguments = 0;
+const row_arguments = argument_size;
 /// TABLE_NODES in shaders/clouds/sphere_light.slang.
 const table_nodes = 24;
 /// The sun's correction per exchange, written by python/clouds/sphere_graph_table.py:
 /// f16, the transport depth towards the sun fastest, then the depth past the point,
 /// the solve's value, and its slope.
-const tables = [2][]const u8{ @embedFile("sphere_graph_sun_table_walls.f16"), @embedFile("sphere_graph_sun_table_through.f16") };
+const tables = [2][]const u8{ @embedFile("../sphere_graph_sun_table_walls.f16"), @embedFile("../sphere_graph_sun_table_through.f16") };
 /// The forward series' texels over the optical depth and the angle.
 pub const series_size = [2]u32{ 256, 128 };
 
@@ -119,7 +125,7 @@ pub const Cluster = struct {
 /// meets a sphere.
 const CellKey = struct { spheres: u64, transport: f32, depth_cap: f32, exchange_through: bool };
 
-pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
+pub fn init(device: gpu.Device) gpu.Kernel.LayoutError!SphereGraph {
     const written: gpu.Buffer.Usage = .{ .shader_resource = true, .unordered_access = true };
     // Read back by `save`.
     const saved: gpu.Buffer.Usage = .{ .shader_resource = true, .unordered_access = true, .copy_source = true };
@@ -166,6 +172,8 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
         .usage = .{ .shader_resource = true, .unordered_access = true },
         .label = "sphere graph series",
     });
+    errdefer series.deinit();
+    const kernels: Kernels = try .init(device);
     return .{
         .spheres = buffers.spheres,
         .sphere_cells = buffers.sphere_cells,
@@ -188,6 +196,9 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
         .cold = true,
         .built = null,
         .generation = 0,
+        .solved = null,
+        .settling = 0,
+        .kernels = kernels,
         .sun_tables = sun_tables,
         .series = series,
         .series_baked = false,
@@ -223,6 +234,7 @@ const Buffers = struct {
 };
 
 pub fn deinit(graph: *SphereGraph) void {
+    graph.kernels.deinit();
     graph.series.deinit();
     for (graph.sun_tables) |table| table.deinit();
     for (graph.solution) |solution| solution.deinit();
@@ -267,12 +279,216 @@ fn benchPosition(volume: *const uniforms.CloudBenchVolumeUniforms, scale: f32, q
     };
 }
 
+/// The globals of shaders/clouds/sphere_graph.slang, clouds/sphere_light.slang and the
+/// light's kernels, named as declared there.
+pub const Global = enum {
+    graph,
+    graph_spheres,
+    graph_sphere_cells,
+    graph_sphere_cells_target,
+    graph_cells,
+    graph_cells_target,
+    graph_ranges,
+    graph_ranges_target,
+    graph_faces,
+    graph_faces_target,
+    graph_exchange,
+    graph_exchange_target,
+    graph_neighbours,
+    graph_neighbours_target,
+    graph_counters,
+    graph_counters_target,
+    graph_arguments,
+    graph_blocks,
+    graph_sums,
+    graph_solves,
+    graph_couplings,
+    graph_exchanged,
+    graph_chords,
+    graph_chords_target,
+    graph_deposits,
+    graph_deposits_target,
+    graph_solution,
+    graph_solution_target,
+    graph_sun_table,
+    graph_series,
+    graph_series_target,
+};
+pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
+
+/// The light's globals that `kernel` declares.
+pub fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
+    var params: Params = undefined;
+    inline for (comptime std.enums.values(Global)) |global| params.set(global, try kernel.paramOptional(@tagName(global)));
+    if (params.get(.graph) != null) try kernel.checkLayout(uniforms.SphereGraphUniforms, "graph");
+    return params;
+}
+
+/// What `global` binds.
+pub fn resource(graph: *const SphereGraph, global: Global) gpu.CommandList.Binding.Resource {
+    return switch (global) {
+        .graph => .{ .data = std.mem.asBytes(&graph.shared) },
+        .graph_spheres => .{ .buffer = graph.spheres },
+        .graph_sphere_cells, .graph_sphere_cells_target => .{ .buffer = graph.sphere_cells },
+        .graph_cells, .graph_cells_target => .{ .buffer = graph.cells },
+        .graph_ranges, .graph_ranges_target => .{ .buffer = graph.ranges },
+        .graph_faces, .graph_faces_target => .{ .buffer = graph.faces },
+        .graph_exchange, .graph_exchange_target => .{ .buffer = graph.exchange },
+        .graph_neighbours, .graph_neighbours_target => .{ .buffer = graph.neighbours },
+        .graph_counters, .graph_counters_target => .{ .buffer = graph.counters },
+        .graph_arguments => .{ .buffer = graph.arguments },
+        .graph_blocks => .{ .buffer = graph.blocks },
+        .graph_sums => .{ .buffer = graph.sums },
+        .graph_solves => .{ .buffer = graph.solves },
+        .graph_couplings => .{ .buffer = graph.couplings },
+        .graph_exchanged => .{ .buffer = graph.exchanged },
+        .graph_chords, .graph_chords_target => .{ .buffer = graph.chords },
+        .graph_deposits, .graph_deposits_target => .{ .buffer = graph.deposits },
+        .graph_solution => .{ .buffer = graph.solution[graph.latest] },
+        .graph_solution_target => .{ .buffer = graph.solution[graph.latest ^ 1] },
+        // Bound before the first build to whichever: nothing reads it by then.
+        .graph_sun_table => .{ .texture = graph.sun_tables[@intFromBool(if (graph.built) |built| built.exchange_through else false)] },
+        .graph_series, .graph_series_target => .{ .texture = graph.series },
+    };
+}
+
+/// A build of the cells: shaders/modes/cloud_cells.slang's entries in the order they
+/// run, each one thread or a thread to a sphere or to a cell.
+const cell_steps = [_]struct { entry: [*:0]const u8, over: enum { once, spheres, cells }, lap: []const u8 }{
+    .{ .entry = "place_cells", .over = .once, .lap = "cells: sites" },
+    .{ .entry = "list_neighbours", .over = .spheres, .lap = "cells: neighbours" },
+    .{ .entry = "measure_volumes", .over = .cells, .lap = "cells: volumes" },
+    .{ .entry = "measure_faces", .over = .cells, .lap = "cells: faces" },
+    .{ .entry = "measure_fans", .over = .cells, .lap = "cells: fans" },
+    .{ .entry = "solve_cells", .over = .cells, .lap = "cells: inverses" },
+    .{ .entry = "fold_faces", .over = .cells, .lap = "cells: fold faces" },
+    .{ .entry = "fold_exchanges", .over = .cells, .lap = "cells: fold exchanges" },
+};
+
+/// The light's kernels: those that measure its cells, in `cell_steps`' order, and those
+/// of a frame's solve (shaders/modes/cloud_bench_spheres.slang).
+const Kernels = struct {
+    cells: [cell_steps.len]CloudBench.Kernel,
+    chords: CloudBench.Kernel,
+    deposits: CloudBench.Kernel,
+    sweep: CloudBench.Kernel,
+    series: CloudBench.Kernel,
+
+    const solve_entries = .{ .chords = "measure_chords", .deposits = "gather_deposits", .sweep = "sweep", .series = "bake_series" };
+
+    fn init(device: gpu.Device) gpu.Kernel.LayoutError!Kernels {
+        var kernels: Kernels = undefined;
+        var measured: usize = 0;
+        errdefer for (kernels.cells[0..measured]) |kernel| kernel.deinit();
+        for (&kernels.cells, cell_steps) |*kernel, step| {
+            kernel.* = try .init(device, "modes/cloud_cells", step.entry, &.{});
+            measured += 1;
+        }
+        var solved: usize = 0;
+        errdefer inline for (@typeInfo(@TypeOf(solve_entries)).@"struct".field_names, 0..) |name, index| {
+            if (index < solved) @field(kernels, name).deinit();
+        };
+        inline for (@typeInfo(@TypeOf(solve_entries)).@"struct".field_names) |name| {
+            @field(kernels, name) = try .init(device, "modes/cloud_bench_spheres", @field(solve_entries, name), &.{});
+            solved += 1;
+        }
+        return kernels;
+    }
+
+    fn deinit(kernels: Kernels) void {
+        inline for (@typeInfo(@TypeOf(solve_entries)).@"struct".field_names) |name| @field(kernels, name).deinit();
+        for (kernels.cells) |kernel| kernel.deinit();
+    }
+};
+
+/// What a frame's deposits are made of: the light, which of the sun and the sky are on,
+/// the sun's lines a sphere, and the cells, by the count of their builds.
+const SolveKey = struct { light: CloudBench.LightKey, sun: bool, sky: bool, lines: u32, cells: u64 };
+
+/// The frames that sweep once the deposits have changed: two frames' sweeps bring the
+/// unknowns of another sun within a thousandth of converged
+/// (docs/research/20261124-sphere-light-scaling.md), and with no change none are due.
+const settle_frames = 2;
+
+/// The sweeps a frame takes whose unknowns start from nothing, as when the cells have
+/// just been built: what the most finely cut cells need to come within a hundredth of
+/// converged (docs/research/20261121-sphere-graph-light.md).
+const cold_sweeps = 256;
+
+/// One minus the mean cosine of the droplets' phase past the first scatter
+/// (shaders/atmosphere/phase.slang's `cloud_phase_mean_cosine(true)`): the share of
+/// the cloud's extinction that is its transport extinction.
+fn transportShare() f64 {
+    const diameter = 8.0;
+    const g_hg = 0.91;
+    const g = @exp(-2.20679 / (diameter + 3.91029) - 0.428934);
+    const alpha = @exp(3.62489 - 8.29288 / (diameter + 5.52825));
+    const draine = g * (1.0 + alpha * (3.0 + 2.0 * g * g) / 5.0) / (1.0 + alpha * (1.0 + 2.0 * g * g) / 3.0);
+    const w_draine = @exp(-0.599085 / (diameter - 0.641583) - 0.665888);
+    return 1.0 - (g_hg + w_draine * (draine - g_hg));
+}
+
+/// The light's share of the frame `run` records: the cells anew where `clusters`'
+/// spheres or the cloud's extinction have changed; the spheres' lists in `cascades`,
+/// about `camera` in the bench frame, the clouds' surfaces within `reach` of their
+/// spheres'; and, where `light`, the cells or the solve's settings have changed, the
+/// sun's deposit, the sky's light and the sweeps that follow, from the unknowns the
+/// last frame left.
+pub fn solve(graph: *SphereGraph, run: CloudBench.Run, cascades: *Cascades, clusters: []const Cluster, light: CloudBench.LightKey, reach: f32, camera: [3]f32) gpu.Error!void {
+    const bench = &run.frame.cloud_bench;
+    const transport: f32 = @floatCast(transportShare() * bench.medium[0] * bench.origin[3]);
+    const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
+    cascades.follow(camera);
+    cascades.uniforms.edge[1] = reach;
+    var source: Cascades.ListKey.Source = .{ .spheres = graph.generation, .measured = true, .transport = transport, .blend_across = flags.graph_blend_across };
+    if (try graph.place(run.mode.device, clusters, transport, @bitCast(bench.graph[2]), flags.graph_exchange_through)) {
+        cascades.uniforms.bounds_low[0..3].* = graph.bounds[0];
+        cascades.uniforms.bounds_high[0..3].* = graph.bounds[1];
+        // The cells' kernels find a sphere's neighbours by the lists.
+        source.measured = false;
+        try cascades.list(run, graph.shared.counts[0], source);
+        for (graph.kernels.cells, cell_steps) |kernel, step| {
+            switch (step.over) {
+                .once => try run.dispatch(kernel, .{ 1, 1, 1 }),
+                .spheres => try run.dispatch(kernel, kernel.groups(.{ graph.shared.counts[0], 1, 1 })),
+                .cells => try run.dispatchIndirect(kernel, graph.arguments, cell_arguments),
+            }
+            try run.lap(step.lap);
+        }
+        graph.cellsBuilt();
+        source = .{ .spheres = graph.generation, .measured = true, .transport = transport, .blend_across = flags.graph_blend_across };
+    }
+    try cascades.list(run, graph.shared.counts[0], source);
+    if (!graph.series_baked) {
+        try run.dispatch(graph.kernels.series, graph.kernels.series.groups(.{ series_size[0], series_size[1], 1 }));
+        graph.series_baked = true;
+        try run.lap("light: series");
+    }
+    const solve_key: SolveKey = .{ .light = light, .sun = flags.sun, .sky = flags.sky, .lines = bench.graph[1], .cells = graph.generation };
+    if (graph.solved == null or !std.meta.eql(graph.solved.?, solve_key)) {
+        try run.dispatch(graph.kernels.chords, graph.kernels.chords.groups(.{ graph.shared.counts[0] * bench.graph[1], 1, 1 }));
+        try run.lap("light: sun chords");
+        try run.dispatchIndirect(graph.kernels.deposits, graph.arguments, cell_arguments);
+        try run.lap("light: deposits");
+        graph.solved = solve_key;
+        graph.settling = settle_frames;
+    }
+    if (graph.settling == 0) return;
+    for (0..if (graph.cold) @max(bench.graph[0], cold_sweeps) else bench.graph[0]) |_| {
+        try run.dispatchIndirect(graph.kernels.sweep, graph.arguments, row_arguments);
+        graph.latest ^= 1;
+    }
+    graph.cold = false;
+    graph.settling -= 1;
+    try run.lap("light: sweeps");
+}
+
 /// Places `clusters`' spheres in the bench frame and uploads them where they have
 /// moved; spheres past `sphere_count_max` are left out. Returns whether the cells are
 /// to be built anew, which `cellsBuilt` then records: the spheres have moved, or the
 /// cloud's transport extinction per bench unit, the cells' cap or `exchange_through`
 /// has changed.
-pub fn place(graph: *SphereGraph, device: gpu.Device, clusters: []const Cluster, transport: f32, depth_cap: f32, exchange_through: bool) gpu.Error!bool {
+fn place(graph: *SphereGraph, device: gpu.Device, clusters: []const Cluster, transport: f32, depth_cap: f32, exchange_through: bool) gpu.Error!bool {
     var placed: [sphere_count_max][4]f32 = undefined;
     var count: u32 = 0;
     for (clusters) |cluster| {
@@ -310,7 +526,7 @@ pub fn place(graph: *SphereGraph, device: gpu.Device, clusters: []const Cluster,
 
 /// Records that the cells' kernels have run for what `place` found changed: the
 /// unknowns start from nothing, in the buffer the kernels cleared.
-pub fn cellsBuilt(graph: *SphereGraph) void {
+fn cellsBuilt(graph: *SphereGraph) void {
     graph.latest ^= 1;
     graph.cold = true;
     graph.generation += 1;

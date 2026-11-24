@@ -1,13 +1,15 @@
 //! The clouds' cascades on the GPU (shaders/clouds/cascade_grid.slang): nested cubes of
 //! bricks that follow the camera, and per brick the spheres the light's read blends
-//! there, which shaders/modes/cloud_cascades.slang's kernels list a cascade at a time.
-//! A cascade's lists are built again when it steps or what they are made of changes.
+//! there, which shaders/modes/cloud_cascades.slang's kernels list a cascade at a time
+//! (`list`). A cascade's lists are built again when it steps or what they are made of
+//! changes.
 
 const Cascades = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
 const gpu = @import("../../gpu.zig");
+const CloudBench = @import("../CloudBench.zig");
 
 /// What the shaders' `cascades` holds.
 uniforms: Uniforms,
@@ -17,6 +19,8 @@ bricks: gpu.Buffer,
 lists: gpu.Buffer,
 scratch: gpu.Buffer,
 cursors: gpu.Buffer,
+/// The kernels that list a cascade's spheres, in `list_steps`' order.
+kernels: [list_steps.len]CloudBench.Kernel,
 /// What each cascade's lists were last built of, or null before the first build.
 built: [cascades_max]?ListKey,
 
@@ -25,6 +29,17 @@ pub const cascades_max = 12;
 /// BRICK_VALUES there, and SCRATCH_VALUES in shaders/modes/cloud_cascades.slang.
 const brick_values = 2;
 const scratch_values = 2;
+
+/// A build of a cascade's sphere lists: shaders/modes/cloud_cascades.slang's entries in
+/// the order they run, each a thread to a brick of the cascade or to a sphere.
+const list_steps = [_]struct { entry: [*:0]const u8, over: enum { bricks, spheres } }{
+    .{ .entry = "clear_bricks", .over = .bricks },
+    .{ .entry = "near_spheres", .over = .spheres },
+    .{ .entry = "count_spheres", .over = .spheres },
+    .{ .entry = "claim_lists", .over = .bricks },
+    .{ .entry = "fill_lists", .over = .spheres },
+    .{ .entry = "sort_lists", .over = .bricks },
+};
 
 /// CascadeUniforms in shaders/clouds/cascade_grid.slang.
 pub const Uniforms = extern struct {
@@ -73,8 +88,17 @@ pub const Global = enum {
     cascade_scratch,
     cascade_cursors,
 };
+pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
-pub fn init(device: gpu.Device, settings: Settings) gpu.Error!Cascades {
+/// The cascades' globals that `kernel` declares.
+pub fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
+    var params: Params = undefined;
+    inline for (comptime std.enums.values(Global)) |global| params.set(global, try kernel.paramOptional(@tagName(global)));
+    if (params.get(.cascades) != null) try kernel.checkLayout(Uniforms, "cascades");
+    return params;
+}
+
+pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Cascades {
     assert(std.math.isPowerOfTwo(settings.bricks));
     assert(settings.count > 0 and settings.count <= cascades_max);
     const bricks_each = @as(u64, settings.bricks) * settings.bricks * settings.bricks;
@@ -85,6 +109,14 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Error!Cascades {
     const scratch = try initBuffer(device, bricks_each * scratch_values, "cloud cascade scratch");
     errdefer scratch.deinit();
     const cursors = try initBuffer(device, settings.count, "cloud cascade cursors");
+    errdefer cursors.deinit();
+    var kernels: [list_steps.len]CloudBench.Kernel = undefined;
+    var compiled: usize = 0;
+    errdefer for (kernels[0..compiled]) |kernel| kernel.deinit();
+    for (&kernels, list_steps) |*kernel, step| {
+        kernel.* = try .init(device, "modes/cloud_cascades", step.entry, &.{});
+        compiled += 1;
+    }
     return .{
         .uniforms = .{
             .size = .{ settings.bricks, settings.count, settings.list_capacity, 0 },
@@ -98,6 +130,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Error!Cascades {
         .lists = lists,
         .scratch = scratch,
         .cursors = cursors,
+        .kernels = kernels,
         .built = @splat(null),
     };
 }
@@ -113,6 +146,7 @@ fn initBuffer(device: gpu.Device, elements: u64, label: [*:0]const u8) gpu.Error
 }
 
 pub fn deinit(cascades: Cascades) void {
+    for (cascades.kernels) |kernel| kernel.deinit();
     cascades.cursors.deinit();
     cascades.scratch.deinit();
     cascades.lists.deinit();
@@ -134,10 +168,25 @@ pub fn follow(cascades: *Cascades, camera: [3]f32) void {
     }
 }
 
-/// `cascade`'s key were its lists built now, of spheres whose clouds' surfaces lie
-/// within `reach` of their own.
-pub fn listKey(cascades: *const Cascades, cascade: u32, reach: f32, source: ListKey.Source) ListKey {
-    return .{ .first = cascades.uniforms.firsts[cascade], .reach = reach, .source = source };
+/// Lists the `sphere_count` spheres in every cascade whose lists were built of
+/// something else than it holds now and `source`.
+pub fn list(cascades: *Cascades, run: CloudBench.Run, sphere_count: u32, source: ListKey.Source) gpu.Error!void {
+    const bricks = cascades.uniforms.size[0];
+    for (0..cascades.count()) |cascade| {
+        const key: ListKey = .{ .first = cascades.uniforms.firsts[cascade], .reach = cascades.uniforms.edge[1], .source = source };
+        if (cascades.built[cascade]) |built| {
+            if (std.meta.eql(built, key)) continue;
+        }
+        cascades.building = .{ @intCast(cascade), @intFromBool(source.measured), 0, 0 };
+        for (cascades.kernels, list_steps) |kernel, step| {
+            try run.dispatch(kernel, kernel.groups(switch (step.over) {
+                .bricks => .{ bricks, bricks, bricks },
+                .spheres => .{ sphere_count, 1, 1 },
+            }));
+        }
+        cascades.built[cascade] = key;
+        try run.lap("light: sphere lists");
+    }
 }
 
 /// What `global` binds.

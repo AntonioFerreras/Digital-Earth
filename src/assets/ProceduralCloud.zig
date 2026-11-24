@@ -1,6 +1,6 @@
 //! A procedural cumulus for the `cloud_bench` render mode: a cluster of overlapping
 //! spheres grown from a seed, whose union's surface a billowy noise displaces
-//! (src/render/CloudShape.zig), as the sphere-graph light
+//! (src/render/clouds/CloudShape.zig), as the sphere-graph light
 //! (shaders/clouds/sphere_graph.slang) takes its clouds: it solves the light on the
 //! spheres and reads the cloud's depths from the displaced density. The cluster and
 //! the displacement are those the method was measured on

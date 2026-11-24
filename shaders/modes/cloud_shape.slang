@@ -1,4 +1,4 @@
-// A procedural cloud's voxels made on the GPU by src/render/CloudShape.zig, a kernel
+// A procedural cloud's voxels made on the GPU by src/render/clouds/CloudShape.zig, a kernel
 // to each step: the spheres' union with its creases rounded, then per pass of the
 // billows the distance to the surface the pass before left, the pass's noise about it,
 // the noise's stretch and mean, and the surface moved by it.

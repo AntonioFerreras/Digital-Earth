@@ -16,10 +16,10 @@ const CloudShape = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
-const gpu = @import("../gpu.zig");
-const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
-const Laps = @import("../Laps.zig");
-const CloudBench = @import("CloudBench.zig");
+const gpu = @import("../../gpu.zig");
+const ProceduralCloud = @import("../../assets/ProceduralCloud.zig");
+const Laps = @import("../../Laps.zig");
+const CloudBench = @import("../CloudBench.zig");
 
 device: gpu.Device,
 kernels: *const Kernels,
