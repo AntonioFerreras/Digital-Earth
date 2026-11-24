@@ -61,6 +61,10 @@ graph: SphereGraph,
 /// in `list_steps`' order.
 cascades: Cascades,
 list_kernels: [list_steps.len]BenchKernel,
+/// What the sphere-graph light's deposits were last gathered for, and the frames its
+/// sweeps still run for.
+graph_solved: ?SolveKey,
+graph_settling: u32,
 sky: gpu.Texture,
 /// The sky as the droplets' scatters blur it, a slice per count, as of
 /// `sky_scatters_key`: baked only while the sphere-graph light's view reads it.
@@ -529,6 +533,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .graph = graph,
         .cascades = cascades,
         .list_kernels = list_kernels,
+        .graph_solved = null,
+        .graph_settling = 0,
         .sky = sky,
         .sky_scatters = sky_scatters_texture,
         .sky_scatters_key = null,
@@ -639,7 +645,7 @@ pub fn record(
     const bounce_limit = frame.cloud_bench.options[1];
     const diffuse_on = bounce_limit > 1 and view != .reference;
     const graph_on = diffuse_on and flags.sphere_graph and mode.volumes.len > 0;
-    if (graph_on) try mode.solveGraph(command_list, shared, &bench_frame);
+    if (graph_on) try mode.solveGraph(command_list, shared, &bench_frame, light_key);
     if (graph_on and flags.graph_sky_scatters and !flags.graph_closure and (mode.sky_scatters_key == null or !std.meta.eql(mode.sky_scatters_key.?, light_key))) {
         var scatter_frame = bench_frame;
         const sky_groups = mode.sky_scatters_bake.mode_kernel.kernel.groupCount(.{ sky_size[0], sky_size[1], 1 });
@@ -680,6 +686,15 @@ pub fn record(
     try laps.end(command_list, "resolve");
 }
 
+/// What a frame's deposits are made of: the light, which of the sun and the sky are on,
+/// the sun's lines a sphere, and the cells, by the count of their builds.
+const SolveKey = struct { light: LightKey, sun: bool, sky: bool, lines: u32, cells: u64 };
+
+/// The frames that sweep once the deposits have changed: two frames' sweeps bring the
+/// unknowns of another sun within a thousandth of converged
+/// (docs/research/20261124-sphere-light-scaling.md), and with no change none are due.
+const graph_settle_frames = 2;
+
 /// The sweeps a frame takes whose unknowns start from nothing, as when the cells have
 /// just been built: what the most finely cut cells need to come within a hundredth of
 /// converged (docs/research/20261121-sphere-graph-light.md).
@@ -701,7 +716,7 @@ fn transportShare() f64 {
 /// The sphere-graph light's solve for this frame: the cells anew where the spheres or
 /// the cloud's extinction have changed, the sun's deposit and the sky's light for the
 /// frame's sun, and the frame's sweeps from the unknowns the last frame left.
-fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const Renderer.Shared, frame: *const Renderer.Frame) gpu.Error!void {
+fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const Renderer.Shared, frame: *const Renderer.Frame, light_key: LightKey) gpu.Error!void {
     const graph = &mode.graph;
     var clusters: [volume_count]SphereGraph.Cluster = undefined;
     for (mode.volumes, clusters[0..mode.volumes.len]) |volume, *cluster| {
@@ -739,16 +754,23 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
         graph.series_baked = true;
         try laps.end(command_list, "light: series");
     }
-    const counts = graph.shared.counts;
-    try mode.dispatch(mode.graph_chords, command_list, shared, frame, mode.graph_chords.mode_kernel.kernel.groupCount(.{ counts[0] * bench.graph[1], 1, 1 }));
-    try laps.end(command_list, "light: sun chords");
-    try mode.dispatchIndirect(mode.graph_deposits, command_list, shared, frame, SphereGraph.cell_arguments);
-    try laps.end(command_list, "light: deposits");
+    const solve_key: SolveKey = .{ .light = light_key, .sun = flags.sun, .sky = flags.sky, .lines = bench.graph[1], .cells = graph.generation };
+    if (mode.graph_solved == null or !std.meta.eql(mode.graph_solved.?, solve_key)) {
+        const counts = graph.shared.counts;
+        try mode.dispatch(mode.graph_chords, command_list, shared, frame, mode.graph_chords.mode_kernel.kernel.groupCount(.{ counts[0] * bench.graph[1], 1, 1 }));
+        try laps.end(command_list, "light: sun chords");
+        try mode.dispatchIndirect(mode.graph_deposits, command_list, shared, frame, SphereGraph.cell_arguments);
+        try laps.end(command_list, "light: deposits");
+        mode.graph_solved = solve_key;
+        mode.graph_settling = graph_settle_frames;
+    }
+    if (mode.graph_settling == 0) return;
     for (0..if (graph.cold) @max(bench.graph[0], graph_cold_sweeps) else bench.graph[0]) |_| {
         try mode.dispatchIndirect(mode.graph_sweep, command_list, shared, frame, SphereGraph.row_arguments);
         graph.latest ^= 1;
     }
     graph.cold = false;
+    mode.graph_settling -= 1;
     try laps.end(command_list, "light: sweeps");
 }
 
