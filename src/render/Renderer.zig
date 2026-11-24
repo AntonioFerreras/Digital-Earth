@@ -128,8 +128,8 @@ pub const Shared = struct {
     network: ?InputFile,
     /// For the `bruneton` mode, which reads it when it starts. The renderer owns the path.
     lut4d: ?InputFile,
-    /// For the `cloud_bench` mode, which reads them when it starts and on
-    /// `setCloudVolume`. The renderer owns the paths.
+    /// For the `cloud_bench` mode, which makes them when it starts and on
+    /// `setCloudVolume`.
     cloud_volumes: CloudVolumes,
     /// The `cloud_bench` mode's probes. The renderer owns the path.
     probe_field: ProbeField,
@@ -162,16 +162,10 @@ pub const InputFile = struct {
     path: []const u8,
 };
 
-/// A `cloud_bench` volume: a file's, or assets/ProceduralCloud.zig's for a seed, with
-/// its billows, of either noise, or without.
-pub const CloudSource = union(enum) {
-    file: InputFile,
-    procedural: Procedural,
-
-    /// `dir` is the data root, where ProbeCache keeps the bakes.
-    /// `gap` is ProceduralCloud.Cluster's, recipe units.
-    pub const Procedural = struct { io: std.Io, dir: std.Io.Dir, seed: u32, billowy: bool, noise: ProceduralCloud.Noise, gap: f32 };
-};
+/// A `cloud_bench` volume: assets/ProceduralCloud.zig's for a seed, with its billows of
+/// `noise` or without. `dir` is the data root, where ProbeCache keeps the bakes, and
+/// `gap` ProceduralCloud.Cluster's, recipe units.
+pub const CloudSource = struct { io: std.Io, dir: std.Io.Dir, seed: u32, billowy: bool, noise: ProceduralCloud.Noise, gap: f32 };
 
 /// The `cloud_bench` mode's volumes, each slot holding one or none.
 pub const CloudVolumes = [scene.CloudBench.volume_count]?CloudSource;
@@ -254,7 +248,7 @@ pub const Options = struct {
     network: ?InputFile = null,
     /// For the `bruneton` mode, which fails to start without it; the path is copied.
     lut4d: ?InputFile = null,
-    /// For the `cloud_bench` mode; the paths are copied.
+    /// For the `cloud_bench` mode.
     cloud_volumes: CloudVolumes = @splat(null),
     /// The path is copied.
     probe_field: ProbeField = .cache,
@@ -278,9 +272,6 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
     errdefer freeInputFile(gpa, network);
     const lut4d = try copyInputFile(gpa, options.lut4d);
     errdefer freeInputFile(gpa, lut4d);
-    var cloud_volumes: CloudVolumes = @splat(null);
-    errdefer for (cloud_volumes) |source| freeCloudSource(gpa, source);
-    for (&cloud_volumes, options.cloud_volumes) |*copy, source| copy.* = try copyCloudSource(gpa, source);
     const probe_field: ProbeField = switch (options.probe_field) {
         .cache => .cache,
         .file => |file| .{ .file = try copyInputFile(gpa, file) },
@@ -291,7 +282,7 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
         .luts = gpu_luts,
         .network = network,
         .lut4d = lut4d,
-        .cloud_volumes = cloud_volumes,
+        .cloud_volumes = options.cloud_volumes,
         .probe_field = probe_field,
         .earth_maps = undefined,
         .tiles = undefined,
@@ -346,7 +337,6 @@ pub fn deinit(renderer: *Renderer) void {
     if (renderer.tile_streamer) |*streamer| streamer.deinit(renderer.gpa);
     renderer.shared.tiles.deinit(renderer.gpa);
     renderer.shared.earth_maps.deinit();
-    for (renderer.shared.cloud_volumes) |source| freeCloudSource(renderer.gpa, source);
     if (renderer.shared.probe_field == .file) freeInputFile(renderer.gpa, renderer.shared.probe_field.file);
     freeInputFile(renderer.gpa, renderer.shared.lut4d);
     freeInputFile(renderer.gpa, renderer.shared.network);
@@ -434,21 +424,17 @@ fn replaceMode(renderer: *Renderer, mode: Mode) gpu.Error!void {
     renderer.restart();
 }
 
-/// Makes `source`, or none, the `cloud_bench` mode's volume in `slot`, reading or
-/// making it now if that mode is active; on failure the previous volume stays.
+/// Makes `source`, or none, the `cloud_bench` mode's volume in `slot`, making it now
+/// if that mode is active; on failure the previous volume stays.
 pub fn setCloudVolume(renderer: *Renderer, slot: u32, source: ?CloudSource) !void {
-    const copy = try copyCloudSource(renderer.gpa, source);
     const previous = renderer.shared.cloud_volumes[slot];
-    renderer.shared.cloud_volumes[slot] = copy;
-    if (renderer.mode == .cloud_bench) {
-        const mode = Mode.init(.cloud_bench, renderer.gpa, &renderer.shared, renderer.preset) catch |err| {
-            renderer.shared.cloud_volumes[slot] = previous;
-            freeCloudSource(renderer.gpa, copy);
-            return err;
-        };
-        try renderer.replaceMode(mode);
-    }
-    freeCloudSource(renderer.gpa, previous);
+    renderer.shared.cloud_volumes[slot] = source;
+    if (renderer.mode != .cloud_bench) return;
+    const mode = Mode.init(.cloud_bench, renderer.gpa, &renderer.shared, renderer.preset) catch |err| {
+        renderer.shared.cloud_volumes[slot] = previous;
+        return err;
+    };
+    try renderer.replaceMode(mode);
 }
 
 /// Makes `file` the `neural` mode's network, reading it now if that mode is active; on
@@ -604,20 +590,6 @@ fn copyInputFile(gpa: std.mem.Allocator, file: ?InputFile) error{OutOfMemory}!?I
 
 fn freeInputFile(gpa: std.mem.Allocator, file: ?InputFile) void {
     if (file) |owned| gpa.free(owned.path);
-}
-
-fn copyCloudSource(gpa: std.mem.Allocator, source: ?CloudSource) error{OutOfMemory}!?CloudSource {
-    return switch (source orelse return null) {
-        .file => |file| .{ .file = (try copyInputFile(gpa, file)).? },
-        .procedural => source,
-    };
-}
-
-fn freeCloudSource(gpa: std.mem.Allocator, source: ?CloudSource) void {
-    switch (source orelse return) {
-        .file => |file| gpa.free(file.path),
-        .procedural => {},
-    }
 }
 
 /// A preset that samples the Earth maps needs a cache to load them from, whether or

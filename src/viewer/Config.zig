@@ -7,7 +7,6 @@
 const std = @import("std");
 const Io = std.Io;
 const Camera = @import("Camera.zig");
-const CloudVolume = @import("../assets/CloudVolume.zig");
 const ProceduralCloud = @import("../assets/ProceduralCloud.zig");
 const EarthMaps = @import("../assets/EarthMaps.zig");
 const Renderer = @import("../render/Renderer.zig");
@@ -38,10 +37,9 @@ gamma: f64 = 1,
 /// The camera response's .rf file stem in LUT/camera_response_functions; a name, not
 /// a position, because directory order differs between platforms.
 camera_response: []const u8 = "Neutral",
-/// The cloud bench's volumes: file stems in <data>/cache/clouds, where the viewer's
-/// pickers list them, assets/ProceduralCloud.zig's stem for a cloud made from the
-/// slot's seed, or empty for none; `cloud_bench.volumes` places them.
-cloud_volumes: CloudVolumes = .{ CloudVolume.default_stem, "", "", "" },
+/// The cloud bench's volumes: assets/ProceduralCloud.zig's stem for a cloud made from
+/// the slot's seed, or empty for none; `cloud_bench.volumes` places them.
+cloud_volumes: CloudVolumes = .{ ProceduralCloud.stem, "", "", "" },
 /// Per slot, the seed of its cloud where `cloud_volumes` names
 /// assets/ProceduralCloud.zig's.
 cloud_seeds: [scene.CloudBench.volume_count]u32 = @splat(42),
@@ -128,6 +126,12 @@ pub fn setCloudVolume(config: *Config, gpa: std.mem.Allocator, slot: u32, stem: 
     config.cloud_volumes[slot] = copy;
 }
 
+/// The cloud `cloud_volumes` names for `slot`, or none; `dir` is the data root.
+pub fn cloudSource(config: Config, io: Io, dir: Io.Dir, slot: usize) ?Renderer.CloudSource {
+    if (config.cloud_volumes[slot].len == 0) return null;
+    return .{ .io = io, .dir = dir, .seed = config.cloud_seeds[slot], .billowy = config.cloud_billows[slot], .noise = config.cloud_noise, .gap = config.cloud_gap };
+}
+
 /// Far above any real config; guards against loading an unrelated file.
 const file_size_max = 64 * 1024;
 
@@ -187,9 +191,15 @@ pub fn save(config: Config, gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: [
     try dir.writeFile(io, .{ .sub_path = path, .data = text.written() });
 }
 
-/// Rejects values the camera cannot represent and renormalizes hand-edited directions.
-/// Checks are written as `!(valid)` so NaN fails them.
+/// Rejects values the camera cannot represent, renormalizes hand-edited directions and
+/// empties the slots of clouds there are none of. Checks are written as `!(valid)` so
+/// NaN fails them.
 fn validate(config: *Config, path: []const u8) error{InvalidConfig}!void {
+    for (&config.cloud_volumes) |*stem| {
+        if (stem.len == 0 or std.mem.eql(u8, stem.*, ProceduralCloud.stem)) continue;
+        log.err("{s}: no cloud volume {s}", .{ path, stem.* });
+        stem.* = "";
+    }
     const camera = &config.camera;
     const radius_m = @sqrt(@reduce(.Add, camera.position * camera.position));
     if (!(radius_m >= Camera.planet_radius_m)) {
@@ -242,7 +252,7 @@ test "save then load round-trips every field" {
         .tonescale = .aces_2,
         .gamma = 2.2,
         .camera_response = "FP2900ZG",
-        .cloud_volumes = .{ "wdas_cloud_half", "altocumulus_7", "", "" },
+        .cloud_volumes = .{ "procedural", "", "procedural", "" },
         .gui_visible = false,
     };
     try saved.save(testing.allocator, testing.io, tmp.dir, "viewer.zon");
@@ -301,7 +311,7 @@ test "shipped presets load, name their camera response, and survive a save" {
         .{ "apollo-11.zon", "FP2900ZG" },
         .{ "florida.zon", "Neutral" },
         .{ "sunset-hurricane.zon", "Neutral" },
-        .{ "wdas-cloud.zon", "Neutral" },
+        .{ "procedural-cloud.zon", "Neutral" },
     });
     for (camera_responses.keys(), camera_responses.values()) |name, camera_response| {
         var preset = try load(testing.allocator, testing.io, presets, name);

@@ -19,7 +19,7 @@
 //! settings, and are stored there, read back from the GPU, when the bake stops, its
 //! settings change, or the bench closes.
 //! The sphere-graph light (shaders/clouds/sphere_graph.slang, SphereGraph.zig) takes
-//! the approximation's place where every volume is a procedural cloud: a solve over
+//! the approximation's place when asked: a solve over
 //! the cells of the clouds' spheres, which the host measures as they move
 //! (SphereCells.zig) and each frame sweeps on from where the last left its unknowns
 //! (shaders/modes/cloud_bench_spheres.slang).
@@ -96,7 +96,7 @@ blue_noise: gpu.Texture,
 placeholders: Placeholders,
 /// The named volumes, in the order of their slots.
 volumes: []Volume,
-/// Those of them that ProceduralCloud made, as ProbeCache keys them.
+/// How ProceduralCloud made each, as ProbeCache keys them.
 procedural: []ProbeCache.Procedural,
 field: Field,
 /// Where the walks may skip the sun: per cell of each volume, the least optical depth
@@ -121,8 +121,8 @@ cloud_shadow_placeholder: gpu.Texture,
 accumulations: ?Accumulations,
 /// What the light was baked for.
 light_key: ?LightKey,
-/// ProbeCache's data root, where the volumes' files lie, and the device to read the
-/// sums back from when the bench closes; null without a volume.
+/// ProbeCache's data root, and the device to read the sums back from when the bench
+/// closes; null without a volume.
 data: ?struct { io: std.Io, dir: std.Io.Dir },
 /// Owned by the renderer.
 probe_field: Renderer.ProbeField,
@@ -573,10 +573,9 @@ const Volume = struct {
     /// them; the grid, the shift and the turn follow the placement, and the photons the
     /// layout, each frame.
     uniforms: uniforms.CloudBenchVolumeUniforms,
-    /// A procedural cloud's spheres in its own frame, unscaled; none for a file's
-    /// volume.
+    /// The cloud's spheres in its own frame, unscaled.
     spheres: [][4]f32,
-    /// ProceduralCloud's, of a procedural cloud.
+    /// ProceduralCloud's.
     analytic: bool,
     erosion: ?[3]f32,
     billows: [ProceduralCloud.pass_count]ProceduralCloud.Billow,
@@ -587,10 +586,9 @@ const Volume = struct {
 
     const Shaped = struct { io: std.Io, seed: u32, billowy: bool };
 
-    /// Reads or makes the volume of `slot` from `source`, its encoded density into
-    /// `density` and its majorant grids, which bound the decoded density, into
-    /// `majorants`; where its data starts is the bench's to set, as it packs every
-    /// volume's.
+    /// Makes the volume of `slot` from `source`, its encoded density into `density` and
+    /// its majorant grids, which bound the decoded density, into `majorants`; where its
+    /// data starts is the bench's to set, as it packs every volume's.
     fn init(
         gpa: std.mem.Allocator,
         device: gpu.Device,
@@ -601,42 +599,17 @@ const Volume = struct {
         density: *DensityAtlas.Volume,
         majorants: *[walk_levels]CellGrid,
     ) InitError!Volume {
-        switch (source) {
-            .file => {},
-            .procedural => |procedural| if (procedural.noise == .passes or !procedural.billowy) return initShaped(gpa, device, slot, procedural, density, majorants),
-        }
-        var spheres: [][4]f32 = &.{};
-        errdefer gpa.free(spheres);
-        var analytic = false;
-        var erosion: ?[3]f32 = null;
-        var billows: [ProceduralCloud.pass_count]ProceduralCloud.Billow = undefined;
-        var billow_count: u32 = 0;
-        var bands: [][2]f32 = &.{};
-        errdefer gpa.free(bands);
-        var laps: Laps = .start(switch (source) {
-            inline else => |from| from.io,
-        });
-        var volume = switch (source) {
-            .file => |file| CloudVolume.load(gpa, file.io, file.dir, file.path) catch |err| {
-                log.err("{s}: {t}", .{ file.path, err });
-                return err;
-            },
-            .procedural => |procedural| made: {
-                const cloud = ProceduralCloud.generate(gpa, procedural.io, procedural.seed, procedural.billowy, procedural.noise, procedural.gap, billow_tables, erosion_tables) catch |err| switch (err) {
-                    // The renderer's thread is never canceled.
-                    error.Canceled => unreachable,
-                    error.OutOfMemory => |other| return other,
-                };
-                spheres = cloud.spheres;
-                analytic = cloud.analytic;
-                erosion = cloud.erosion;
-                billows = cloud.scales;
-                billow_count = cloud.scale_count;
-                bands = cloud.bands;
-                break :made cloud.volume;
-            },
+        if (source.noise == .passes or !source.billowy) return initShaped(gpa, device, slot, source, density, majorants);
+        var laps: Laps = .start(source.io);
+        var cloud = ProceduralCloud.generate(gpa, source.io, source.seed, source.billowy, source.noise, source.gap, billow_tables, erosion_tables) catch |err| switch (err) {
+            // The renderer's thread is never canceled.
+            error.Canceled => unreachable,
+            error.OutOfMemory => |other| return other,
         };
-        defer volume.deinit(gpa);
+        errdefer gpa.free(cloud.spheres);
+        errdefer gpa.free(cloud.bands);
+        defer cloud.volume.deinit(gpa);
+        const volume = &cloud.volume;
         laps.end("density");
         const encoded: DensityAtlas.Volume = try .init(gpa, volume.size, volume.density);
         errdefer encoded.deinit(gpa);
@@ -655,10 +628,7 @@ const Volume = struct {
         laps.end("layout depths");
         density.* = encoded;
         var text: [Laps.text_len]u8 = undefined;
-        switch (source) {
-            .file => |file| log.info("volume {d}: {s}: {s}", .{ slot, file.path, laps.write(&text) }),
-            .procedural => |procedural| log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}: {s}", .{ slot, procedural.seed, laps.write(&text) }),
-        }
+        log.info("volume {d}: " ++ ProceduralCloud.stem ++ ", seed {d}: {s}", .{ slot, source.seed, laps.write(&text) });
         return .{
             .slot = slot,
             .grid = .{ .min_corner = volume.min_corner, .voxel = volume.voxel, .size = volume.size },
@@ -673,12 +643,12 @@ const Volume = struct {
                 .firsts = @splat(0),
                 .photons = @splat(0),
             },
-            .spheres = spheres,
-            .analytic = analytic,
-            .erosion = erosion,
-            .billows = billows,
-            .billow_count = billow_count,
-            .bands = bands,
+            .spheres = cloud.spheres,
+            .analytic = cloud.analytic,
+            .erosion = cloud.erosion,
+            .billows = cloud.scales,
+            .billow_count = cloud.scale_count,
+            .bands = cloud.bands,
             .shaped = null,
         };
     }
@@ -689,7 +659,7 @@ const Volume = struct {
         gpa: std.mem.Allocator,
         device: gpu.Device,
         slot: u32,
-        procedural: Renderer.CloudSource.Procedural,
+        procedural: Renderer.CloudSource,
         density: *DensityAtlas.Volume,
         majorants: *[walk_levels]CellGrid,
     ) InitError!Volume {
@@ -1013,7 +983,7 @@ fn requestLayout(mode: *CloudBench, key: LayoutKey) gpu.Error!void {
     field.light_key = null;
 }
 
-pub const InitError = gpu.Kernel.LayoutError || CloudVolume.LoadError || std.mem.Allocator.Error;
+pub const InitError = gpu.Kernel.LayoutError || std.mem.Allocator.Error;
 
 const log = std.log.scoped(.cloud_bench);
 
@@ -1172,14 +1142,10 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     for (shared.cloud_volumes, 0..) |maybe_source, slot| {
         const source = maybe_source orelse continue;
         volumes[loaded] = try .init(gpa, device, @intCast(slot), source, &billow_tables, &erosion_tables, &encoded[loaded], &majorant_grids[loaded]);
-        switch (source) {
-            .file => {},
-            .procedural => |made| try procedural.append(gpa, .{ .volume = loaded, .recipe = ProceduralCloud.recipe_version, .seed = made.seed, .billowy = if (made.billowy) 1 + @backingInt(made.noise) else 0, .gap = @bitCast(made.gap) }),
-        }
+        try procedural.append(gpa, .{ .volume = loaded, .recipe = ProceduralCloud.recipe_version, .seed = source.seed, .billowy = if (source.billowy) 1 + @backingInt(source.noise) else 0, .gap = @bitCast(source.gap) });
         loaded += 1;
     }
-    if (named == 0) log.warn("no cloud volume: the bench shows the sky alone; convert a volume into " ++
-        CloudVolume.directory_path ++ " with python/clouds/convert_vdb.py and name it in the config's cloud_volumes", .{});
+    if (named == 0) log.warn("no cloud volume: the bench shows the sky alone; name " ++ ProceduralCloud.stem ++ " in the config's cloud_volumes", .{});
     // Without a volume the shared resources hold an empty one, which nothing reads.
     var empty_texel = [_]u8{0};
     const empty: DensityAtlas.Volume = .{ .size = .{ 1, 1, 1 }, .scale = 1, .texels = &empty_texel };
@@ -1235,11 +1201,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer sun_least.deinit();
     const sun_reach = try initDepthCells(device, sun_size, "cloud bench sun reach");
     errdefer sun_reach.deinit();
-    // Any volume's file lies under the data root, where ProbeCache's directory is.
     const data: @FieldType(CloudBench, "data") = for (shared.cloud_volumes) |source| {
-        if (source) |found| break switch (found) {
-            inline else => |from| .{ .io = from.io, .dir = from.dir },
-        };
+        if (source) |found| break .{ .io = found.io, .dir = found.dir };
     } else null;
     const procedural_list = try procedural.toOwnedSlice(gpa);
     errdefer gpa.free(procedural_list);
@@ -1405,9 +1368,7 @@ pub fn record(
     const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     const bounce_limit = frame.cloud_bench.options[1];
     const diffuse_on = bounce_limit > 1 and view != .reference;
-    // The sphere-graph light has spheres for procedural clouds alone; with any other
-    // volume the probes stand in.
-    const graph_on = diffuse_on and flags.sphere_graph and mode.volumes.len > 0 and mode.procedural.len == mode.volumes.len;
+    const graph_on = diffuse_on and flags.sphere_graph and mode.volumes.len > 0;
     const probes_on = diffuse_on and !flags.octaves and !graph_on;
     var layout_key: LayoutKey = if (flags.adaptive_probes)
         .{ .adaptive = true, .budget = frame.cloud_bench.probes[0], .depth_ratio = frame.cloud_bench.medium[1], .arrangement = undefined }

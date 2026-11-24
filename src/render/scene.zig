@@ -130,8 +130,7 @@ pub const CloudBench = struct {
     /// Where the approximation takes the diffuse light, all but the sun's beam, that its
     /// view scatters: the transfer probes, baked for the cloud. `sphere_graph`
     /// takes all its light, the sun's beam too, from a diffusion solve over the spheres
-    /// of the procedural clouds, swept on each frame
-    /// (shaders/clouds/sphere_graph.slang); with any other volume the probes stand in.
+    /// of the clouds, swept on each frame (shaders/clouds/sphere_graph.slang).
     /// `octaves` takes it from Wrenninge, Kulla and Lundqvist 2013's octaves ("Oz: The
     /// Great and Volumetric"), which bake and solve nothing.
     diffuse_light: DiffuseLight = .probes,
@@ -315,7 +314,7 @@ pub const CloudBench = struct {
         scale: f64 = 1,
         /// The most density it holds, past which its own is clipped: deep cores many
         /// times denser than the rest add little to the look, but the marches pace their
-        /// steps by them. The WDAS cloud's reaches 1.
+        /// steps by them.
         density_max: f64 = 1,
 
         pub fn yaw(placement: Placement) f64 {
@@ -366,8 +365,7 @@ pub const CloudBench = struct {
         return .{ c * xz[0] + s * xz[1], c * xz[1] - s * xz[0] };
     }
 
-    /// Metres per volume unit, so that the data set's cloud is a cumulus a few
-    /// kilometres across.
+    /// Metres per volume unit.
     const metres_per_unit = 10;
     /// PLANET_RADIUS in common/constants.slang.
     const planet_radius_m = 6371e3;
@@ -376,7 +374,7 @@ pub const CloudBench = struct {
     /// metres, and its metres per unit, the volumes' own.
     pub const origin = [4]f32{ 0, planet_radius_m, 0, metres_per_unit };
 
-    /// Everything but the volumes, which their files and placements set, and the
+    /// Everything but the volumes, which their clouds and placements set, and the
     /// sample counts.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
         const flags: uniforms.CloudBenchFlags = .{

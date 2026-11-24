@@ -1,18 +1,17 @@
-//! A dense cloud density grid for the `cloud_bench` render mode: the `.ecld` file that
-//! python/clouds/convert_vdb.py writes from an OpenVDB grid.
+//! A dense cloud density grid for the `cloud_bench` render mode, as ProceduralCloud.zig
+//! makes one on the host.
 //!
 //! Layout, little-endian: a 64-byte header (`Header`), then the density as f16 per
 //! voxel, x fastest, then the majorant of every cell of `cell` voxels per axis, then
 //! the distance from inside the cloud to its edge per cell of `distance_downsample`
-//! voxels per axis, both f16 in the same order. Positions and distances are in the
-//! source's world units.
+//! voxels per axis, both f16 in the same order. Positions and distances are in cloud
+//! units.
 
 const CloudVolume = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 /// Voxels per axis, x first.
 size: [3]u32,
@@ -33,19 +32,9 @@ distance: []const f16,
 /// Owned: the whole file.
 file: []align(@alignOf(f16)) const u8,
 
-/// Where the volumes lie under the data root, named by the config's `cloud_volumes`.
-pub const directory_path = "cache/clouds";
-pub const file_extension = ".ecld";
-/// The Walt Disney Animation Studios cloud at half resolution.
-pub const default_stem = "wdas_cloud_half";
-pub const PathBuffer = [directory_path.len + 1 + Io.Dir.max_name_bytes]u8;
-/// The half-resolution WDAS cloud is 1.6 GB and the widest altocumulus field 2.3 GB;
-/// the full WDAS cloud, 8 GB, does not fit in a 3D texture.
-const file_size_max = 1 << 32;
 const magic = "ECLOUD02";
-/// DISTANCE_DOWNSAMPLE in python/clouds/convert_vdb.py.
+/// Voxels per axis of a distance's cell, and of a majorant's.
 pub const distance_downsample = 2;
-/// CELL there.
 pub const majorant_cell = 8;
 
 const Header = extern struct {
@@ -62,20 +51,7 @@ comptime {
     assert(@sizeOf(Header) == 64);
 }
 
-/// The file of the volume `stem`, relative to the data root.
-pub fn filePath(buffer: *PathBuffer, stem: []const u8) []const u8 {
-    assert(stem.len + file_extension.len <= Io.Dir.max_name_bytes);
-    return std.fmt.bufPrint(buffer, "{s}/{s}{s}", .{ directory_path, stem, file_extension }) catch unreachable;
-}
-
 pub const ParseError = error{InvalidCloudVolume};
-pub const LoadError = Io.Dir.ReadFileAllocError || ParseError;
-
-pub fn load(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) LoadError!CloudVolume {
-    const file = try dir.readFileAllocOptions(io, path, gpa, .limited(file_size_max), .of(f16), null);
-    errdefer gpa.free(file);
-    return parse(file);
-}
 
 /// Validates `file` and takes ownership of it on success.
 pub fn parse(file: []align(@alignOf(f16)) const u8) ParseError!CloudVolume {

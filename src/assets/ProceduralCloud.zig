@@ -83,8 +83,7 @@ const crease_blend = presmooth * 0.5449521 / @log(2.0);
 pub const reach_max = amplitude * (1 - amplitude_falloff * amplitude_falloff * amplitude_falloff) / (1 - amplitude_falloff);
 /// With the voxels past the surface that the gradient and the majorants read.
 pub const margin = reach_max + 4 * voxel;
-/// CloudVolume's distances take the cloud as where the density exceeds this
-/// (python/clouds/convert_vdb.py's --surface-density).
+/// CloudVolume's distances take the cloud as where the density exceeds this.
 pub const surface_density = 0.1;
 /// Squared distance from a voxel with no member of the set on its line.
 const far = 1e20;

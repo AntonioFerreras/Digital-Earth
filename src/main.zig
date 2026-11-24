@@ -37,9 +37,6 @@ const usage =
     \\  --lut <file.edgn>              scattering table of the bruneton mode, from
     \\                                 `datagen --sampling grid` (default: <data>/
 ++ assets.Lut4d.default_path ++ ", if present)\n" ++
-    \\  --cloud-volume <file.ecld>     the cloud_bench mode's first volume, from python/clouds/convert_vdb.py
-    \\                                 (default: the config's cloud_volumes in <data>/
-++ assets.CloudVolume.directory_path ++ ", if present)\n" ++
     \\  --texture-quality q1|q2        Earth map set to render or bake (default: the config's)
     \\  --help                         this text
     \\
@@ -100,7 +97,6 @@ const Arguments = struct {
     config_path: ?[]const u8 = null,
     weights_path: ?[]const u8 = null,
     lut_path: ?[]const u8 = null,
-    cloud_volume_path: ?[]const u8 = null,
     /// `--probes`, for both render and bake-probes.
     probes_path: ?[]const u8 = null,
     /// `--half`, for bake-probes.
@@ -223,8 +219,6 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.weights_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--lut")) {
             arguments.lut_path = try nextValue(args, &index);
-        } else if (std.mem.eql(u8, arg, "--cloud-volume")) {
-            arguments.cloud_volume_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--probes")) {
             arguments.probes_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--jobs")) {
@@ -402,11 +396,6 @@ fn view(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         .earth_map_cache = if (cache_dir) |dir| .{ .io = io, .dir = dir } else null,
         .network = modeInput(io, data_root, arguments.weights_path, assets.Network.default_path),
         .lut4d = modeInput(io, data_root, arguments.lut_path, assets.Lut4d.default_path),
-        .cloud_volumes = volumes: {
-            var volumes: [render.scene.CloudBench.volume_count]?render.Renderer.InputFile = @splat(null);
-            if (arguments.cloud_volume_path) |path| volumes[0] = .{ .io = io, .dir = .cwd(), .path = path };
-            break :volumes volumes;
-        },
         .tile_files = if (tile_files) |*files| files else null,
     });
     defer earth_viewer.deinit();
@@ -609,17 +598,8 @@ fn initOfflineRenderer(
     const scene_flags: render.uniforms.SceneFlags = @bitCast(config.preset.sceneUniforms().config[0]);
     var cache_dir: ?Io.Dir = if (scene_flags.earth_maps) try openCacheDir(io, data_root) else null;
     defer if (cache_dir) |*dir| dir.close(io);
-    // The command line's volume takes the first slot.
-    var cloud_volumes: render.Renderer.CloudVolumes = @splat(null);
-    var path_buffers: [render.scene.CloudBench.volume_count]assets.CloudVolume.PathBuffer = undefined;
-    for (&cloud_volumes, config.cloud_volumes, config.cloud_seeds, config.cloud_billows, &path_buffers, 0..) |*volume, stem, seed, billowy, *buffer, slot| {
-        if (slot == 0 and arguments.cloud_volume_path != null)
-            volume.* = .{ .file = .{ .io = io, .dir = .cwd(), .path = arguments.cloud_volume_path.? } }
-        else if (std.mem.eql(u8, stem, assets.ProceduralCloud.stem))
-            volume.* = .{ .procedural = .{ .io = io, .dir = data_root.dir, .seed = seed, .billowy = billowy, .noise = config.cloud_noise, .gap = config.cloud_gap } }
-        else if (stem.len > 0)
-            volume.* = if (modeInput(io, data_root, null, assets.CloudVolume.filePath(buffer, stem))) |file| .{ .file = file } else null;
-    }
+    var cloud_volumes: render.Renderer.CloudVolumes = undefined;
+    for (&cloud_volumes, 0..) |*volume, slot| volume.* = config.cloudSource(io, data_root.dir, slot);
     return render.Renderer.init(gpa, device, &luts, .{
         .size = size,
         .mode = config.mode,

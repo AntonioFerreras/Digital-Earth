@@ -87,8 +87,6 @@ pub const Actions = struct {
     load_preset: bool = false,
     screenshot: bool = false,
     rescan_networks: bool = false,
-    /// The cloud bench's volume slot whose picker's rescan was pressed.
-    rescan_clouds: ?u32 = null,
     /// The cloud bench's probes, for their present settings.
     reset_probes: bool = false,
 };
@@ -128,10 +126,10 @@ pub fn deinit(panel: *Panel, gpa: std.mem.Allocator) void {
     panel.* = undefined;
 }
 
-/// `config.camera_response` must name a loaded camera response; `gpa` owns it. The
-/// network and cloud pickers edit their lists' `selected`, the preset picker and save
-/// field `presets`, and the cloud bench's checkbox `editing`.
-pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *InputList, clouds: []InputList, presets: *PresetList, renderer: *const Renderer, editing: *bool) Actions {
+/// `config.camera_response` must name a loaded camera response; `gpa` owns it and the
+/// config's cloud volumes' names. The network picker edits its list's `selected`, the
+/// preset picker and save field `presets`, and the cloud bench's checkbox `editing`.
+pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *InputList, presets: *PresetList, renderer: *const Renderer, editing: *bool) Actions {
     var actions: Actions = .{};
     c.ImGui_SetNextWindowPos(.{ .x = 24, .y = 24 }, c.ImGuiCond_FirstUseEver);
     defer c.ImGui_End();
@@ -148,7 +146,7 @@ pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *In
     }
     // The cloud bench has a world of its own, which uses none of the Earth's settings.
     if (config.mode == .cloud_bench) {
-        drawCloudBench(config, clouds, renderer, editing, &text, &actions);
+        drawCloudBench(gpa, config, renderer, editing, &text, &actions);
     } else {
         drawEarth(config, networks, renderer, &text, &actions);
     }
@@ -267,7 +265,7 @@ fn drawEarth(config: *Config, networks: *InputList, renderer: *const Renderer, t
 /// A picker over `list` with a rescan button; returns whether that was pressed.
 fn inputCombo(label: [*:0]const u8, list: *InputList) bool {
     var selected: c_int = @intCast(list.selected);
-    if (list.len() > 0 and c.ImGui_Combo(label, &selected, list.labels)) list.selected = @intCast(selected);
+    if (list.files.len > 0 and c.ImGui_Combo(label, &selected, list.labels)) list.selected = @intCast(selected);
     c.ImGui_SameLine();
     return c.ImGui_Button("rescan");
 }
@@ -291,28 +289,29 @@ pub fn drawBakeProgress(renderer: *const Renderer) void {
     c.ImDrawList_AddTextImFontPtr(draw_list, c.ImGui_GetFont(), font_size, origin, 0xffffffff, label.ptr);
 }
 
-fn drawCloudBench(config: *Config, clouds: []InputList, renderer: *const Renderer, editing: *bool, text: *[96]u8, actions: *Actions) void {
+fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Renderer, editing: *bool, text: *[96]u8, actions: *Actions) void {
     if (!c.ImGui_CollapsingHeader("cloud bench", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
     const bench = &config.cloud_bench;
     _ = c.ImGui_Checkbox("edit clouds (Tab)", editing);
-    for (clouds, &bench.volumes, 0..) |*list, *placement, slot| {
+    for (&bench.volumes, 0..) |*placement, slot| {
         // Each slot's widgets need an identity of their own.
         c.ImGui_PushIDInt(@intCast(slot));
         defer c.ImGui_PopID();
         var label: [32]u8 = undefined;
         const picker = std.mem.printSentinel(&label, "volume {d}", .{slot}, 0) catch unreachable;
-        if (inputCombo(picker.ptr, list)) actions.rescan_clouds = @intCast(slot);
-        if (list.stem(list.active).len == 0) continue;
-        if (list.isGenerated(list.active)) {
-            // Taken on Enter, as every seed's cloud takes seconds to make.
-            var seed = config.cloud_seeds[slot];
-            if (c.ImGui_InputScalarEx("seed", c.ImGuiDataType_U32, &seed, null, null, "%u", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_seeds[slot] = seed;
-            _ = c.ImGui_Checkbox("billowy noise", &config.cloud_billows[slot]);
-            if (config.cloud_billows[slot]) enumCombo(ProceduralCloud.Noise, "noise shape (every cloud's)", &config.cloud_noise);
-            // Taken on Enter, as the seed is.
-            var gap = config.cloud_gap;
-            if (c.ImGui_InputScalarEx("gap, 100 m (every cloud's)", c.ImGuiDataType_Float, &gap, null, null, "%.2f", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_gap = @max(gap, 0);
+        var picked: c_int = @intFromBool(config.cloud_volumes[slot].len > 0);
+        if (c.ImGui_Combo(picker.ptr, &picked, "none\x00" ++ ProceduralCloud.stem ++ "\x00")) {
+            config.setCloudVolume(gpa, @intCast(slot), if (picked != 0) ProceduralCloud.stem else "") catch std.log.scoped(.viewer).err("out of memory naming the cloud volume {d}", .{slot});
         }
+        if (config.cloud_volumes[slot].len == 0) continue;
+        // Taken on Enter, as every seed's cloud takes seconds to make.
+        var seed = config.cloud_seeds[slot];
+        if (c.ImGui_InputScalarEx("seed", c.ImGuiDataType_U32, &seed, null, null, "%u", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_seeds[slot] = seed;
+        _ = c.ImGui_Checkbox("billowy noise", &config.cloud_billows[slot]);
+        if (config.cloud_billows[slot]) enumCombo(ProceduralCloud.Noise, "noise shape (every cloud's)", &config.cloud_noise);
+        // Taken on Enter, as the seed is.
+        var gap = config.cloud_gap;
+        if (c.ImGui_InputScalarEx("gap, 100 m (every cloud's)", c.ImGuiDataType_Float, &gap, null, null, "%.2f", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_gap = @max(gap, 0);
         slider("base altitude m", &placement.base_altitude_m, ranges.bench_volume_base_altitude_m);
         slider("x m", &placement.x_m, ranges.bench_volume_offset_m);
         slider("z m", &placement.z_m, ranges.bench_volume_offset_m);
@@ -364,7 +363,6 @@ fn drawCloudBench(config: *Config, clouds: []InputList, renderer: *const Rendere
         enumCombo(scene.CloudBench.GraphExchange, "sphere graph exchange", &bench.graph_exchange);
         enumCombo(scene.CloudBench.GraphView, "sphere graph view", &bench.graph_view);
         if (bench.graph_view == .closure) c.ImGui_TextDisabled("closure: by 'probe closure', its peak by 'first scatter'");
-        c.ImGui_TextDisabled("needs every volume procedural");
     }
     if (bench.diffuse_light == .octaves) {
         const octaves_min: u32 = @intFromFloat(ranges.bench_octaves.min);
