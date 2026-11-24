@@ -62,9 +62,8 @@ What does not survive a sky of thousands of clouds:
 - **Addressed toroidally,** so that a step of the camera rebuilds the bricks that
   entered and leaves the rest where they are.
 - **A read that finds nothing falls through** to the next cascade out: a brick not
-  yet made, or one the pool had no room for, shows as its coarser self. The same
-  rule hides a bake spread over frames, and it is the only overflow path; the host
-  never learns of it except as a count in the panel.
+  yet made, or one the pool had no room for, shows as its coarser self. It is the
+  only overflow path; the host never learns of it except as a count in the panel.
 
 ### Spheres
 
@@ -113,8 +112,8 @@ What does not survive a sky of thousands of clouds:
   every sphere and of the sun depth map, which both go.
 - **Nothing runs while nothing changes.** Cells are built for the spheres that
   entered a cascade and their neighbours. Deposits and sweeps run when the sun or
-  the spheres change, a share of the cells a frame, nearest cascades first; the
-  unknowns are already kept between frames.
+  the spheres change, for every cell they touch, in that frame; the unknowns are
+  already kept between frames.
 - **Solved at full detail, read coarser with distance** (proposed, see The light at
   sky scale below).
 
@@ -172,8 +171,9 @@ A cell today, from the default cloud's 123 cells, 456 faces, 6,183 exchanges and
   horizon as at the camera.
 - **Dirty only.** Cells are built when their spheres come into the outermost
   cascade and then stand. Deposits and sweeps run for the cells the sun's move or
-  a cloud's change touched, a share a frame from the camera out. With nothing
-  changing the light costs the march's reads and no more.
+  a cloud's change touched, all of them in that frame. With nothing changing the
+  light costs the march's reads and no more. Spreading a change over frames is
+  left until a measurement asks for it.
 - **Storage that streams.** Faces and exchanges live in pages of a fixed size
   claimed from a stack of free pages, so that clouds come and go without the
   buffers fragmenting.
@@ -253,9 +253,8 @@ on.
    in cascade 0 matches the dense bake voxel for voxel apart from the calibration,
    a sheet shows the same cloud in each cascade, and the pool's sizes are set from
    measured brick counts.
-5. **A sky.** The tile kernel that places clouds; toroidal stepping; what is dirty
-   and a budget per frame for windows, lists and cells; the light's levels, its
-   deposit and sweeps a share a frame. Done when a flight
+5. **A sky.** The tile kernel that places clouds; toroidal stepping; what is dirty;
+   the light's tree nodes for the far cascades' reads. Done when a flight
    through 5,000 clouds holds the targets below.
 6. **In the viewer's sky.** The cascades' frame following the planet's curve, the
    atmosphere over and through the clouds, the mode in the viewer.
@@ -269,8 +268,8 @@ whose kernels they shape. Phase 4 needs decision 1.
 Proposed, on the 4090 at 1080p, for you to change:
 
 - **Still camera, still sun:** no shape or light kernel runs; the frame is the march.
-- **Flying at 200 m/s:** windows, lists and cells together within 2 ms a frame.
-- **The sun turning:** the light caught up within a second at 2 ms a frame.
+- **Flying, or the sun turning:** each part's time per frame reported; no work is
+  spread over frames until those times ask for it.
 - **Memory:** cascades, pools and light within 4 GB for 5,000 clouds.
 - **Start:** the first frame within a second, cascades filling from the coarsest in.
 
@@ -281,8 +280,7 @@ Proposed, on the 4090 at 1080p, for you to change:
 - **Seams between cascades:** a cloud's fine billows end where the next cascade
   begins. A blend over a band of bricks is the first answer; you judge it.
 - **The window's waste when stepping:** a step one brick deep bakes a slab a brick
-  and two halos thick. Stepping several bricks at once and spreading the window
-  over frames bound it; phase 5 measures it.
+  and two halos thick. Stepping several bricks at once bounds it; phase 5 measures it.
 - **The curve of the planet:** past cascade 4 the ground falls away by more than a
   voxel, so the far cascades' frame must follow altitude, and a straight ray bends
   in it. Phase 6 works out the walk.
