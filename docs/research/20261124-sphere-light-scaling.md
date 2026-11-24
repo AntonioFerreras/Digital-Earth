@@ -108,3 +108,40 @@ The bench's 32 sweeps a frame are 5 to 10 times what a moving sun needs.
   at distance.
 - **Sweeps** follow what changed: a few after a small move of the sun, 20 to 34 from
   nothing.
+
+## The light on the device, by sphere count
+
+With the cells measured on the GPU (`shaders/modes/cloud_cells.slang`) and every
+search through the cascades' bricks, the default cloud was repeated on a grid 3 km
+apart: 1, 16, 144, 576 and 1,024 clouds. A throwaway build per count; 480 x 270,
+sun D, no cuts, each part by GPU timestamps, RTX 4090. The cells' parts and the lists
+ran once; the sun's chords, the deposits and the sweeps every frame.
+
+| part, ms | 123 spheres | 1,968 | 17,712 | 70,848 | 125,952 |
+| --- | --- | --- | --- | --- | --- |
+| sphere lists, every cascade, built twice | 11 | 59 | 129 | 165 | 181 |
+| cells: sites | 0.03 | 0.3 | 3.1 | 12 | 21 |
+| cells: neighbours | 2.0 | 2.0 | 1.9 | 2.2 | 2.3 |
+| cells: volumes | 0.8 | 0.8 | 0.8 | 1.4 | 2.1 |
+| cells: faces | 9.4 | 9.4 | 15 | 175 | 338 |
+| cells: fans | 52 | 68 | 78 | 165 | 264 |
+| cells: inverses | 0.08 | 0.08 | 0.3 | 1.6 | 3.9 |
+| cells: fold faces | 0.2 | 0.2 | 0.5 | 5.8 | 12 |
+| cells: fold exchanges | 0.2 | 0.2 | 1.0 | 3.1 | 12 |
+| the cells, all parts | 64 | 80 | 101 | 366 | 656 |
+| sun chords, 64 lines a sphere | 0.11 | 0.19 | 1.1 | 7.7 | 29 |
+| deposits | 0.12 | 0.12 | 0.14 | 0.27 | 0.47 |
+| one sweep | 0.017 | 0.019 | 0.24 | 0.93 | 1.7 |
+
+- **The cells' build is flat to about 18,000 spheres**, where the GPU still runs
+  every thread at once, and linear past it, about 5 microseconds a sphere: 0.66 s for
+  126,000. The host took 31 ms for one cloud and grew with the square.
+- **A sweep is linear**, 13 microseconds per thousand cells: 1.7 ms for 126,000, and
+  the bench's 32 a frame 53 ms. Sweeps have to follow what changed.
+- **The sun's chords grow faster than the spheres** past 18,000: a far cascade's
+  brick holds whole clouds, so its list is long, and the walk passes over it once per
+  sphere the ray hits there.
+- **The sites run in one thread**, which the spheres' own growth on the device will
+  replace.
+- For one cloud the bricks cost more than testing every sphere did: the fans 52 ms
+  against 33, the chords 0.11 ms against 0.07.
