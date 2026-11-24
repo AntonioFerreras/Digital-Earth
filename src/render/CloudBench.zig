@@ -305,7 +305,7 @@ const log = std.log.scoped(.cloud_bench);
 pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!CloudBench {
     const device = shared.device;
     var named: u32 = 0;
-    for (shared.cloud_volumes) |file| named += @intFromBool(file != null);
+    for (shared.cloud_volumes) |source| named += @intFromBool(source != null);
     // The reference is compiled for the volumes' count.
     var count_text: [16]u8 = undefined;
     const volume_args = [_][*:0]const u8{(std.mem.printSentinel(&count_text, "{d}", .{named}, 0) catch unreachable).ptr};
