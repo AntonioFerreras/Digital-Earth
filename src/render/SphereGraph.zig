@@ -11,6 +11,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const gpu = @import("../gpu.zig");
 const uniforms = @import("uniforms.zig");
+const scene = @import("scene.zig");
 const SphereCells = @import("SphereCells.zig");
 const Laps = @import("../Laps.zig");
 
@@ -23,10 +24,10 @@ cells: gpu.Buffer,
 ranges: gpu.Buffer,
 faces: gpu.Buffer,
 exchange: gpu.Buffer,
-points: gpu.Buffer,
-/// Per deposit point, the sun's deposit rate there, and per cell what the frame gives
-/// its equations: both written each frame.
-rates: gpu.Buffer,
+neighbours: gpu.Buffer,
+/// Per sphere and line of its disc towards the sun, the clouds' chord past the
+/// sphere, and per cell what the frame gives its equations: both written each frame.
+chords: gpu.Buffer,
 deposits: gpu.Buffer,
 /// The unknowns: a sweep reads `solution[latest]` and writes the other.
 solution: [2]gpu.Buffer,
@@ -55,7 +56,6 @@ const sphere_count_max = 1024;
 /// coarser.
 const faces_per_cell = 48;
 const exchanges_per_cell = 96;
-const points_per_sphere = 3072;
 pub const unknowns = SphereCells.unknown_rows;
 /// TABLE_NODES in shaders/clouds/sphere_light.slang.
 const table_nodes = 24;
@@ -89,17 +89,17 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
     errdefer sphere_cells.deinit();
     const cells = try initBuffer(device, cell_count * SphereCells.cell_values, [4]f32, .{ .shader_resource = true, .copy_source = true, .copy_destination = true }, "sphere graph cells");
     errdefer cells.deinit();
-    const ranges = try initBuffer(device, cell_count * 8, u32, uploaded, "sphere graph ranges");
+    const ranges = try initBuffer(device, cell_count * SphereCells.range_values, u32, uploaded, "sphere graph ranges");
     errdefer ranges.deinit();
-    // Both grow as the cells need (`place`).
+    // These grow as the cells need (`place`).
     const faces = try initBuffer(device, SphereCells.face_values, [4]f32, uploaded, "sphere graph faces");
     errdefer faces.deinit();
     const exchange = try initBuffer(device, unknowns, [4]f32, uploaded, "sphere graph exchange");
     errdefer exchange.deinit();
-    const points = try initBuffer(device, sphere_count_max * points_per_sphere, [4]f32, uploaded, "sphere graph points");
-    errdefer points.deinit();
-    const rates = try initBuffer(device, sphere_count_max * points_per_sphere, f32, written, "sphere graph rates");
-    errdefer rates.deinit();
+    const neighbours = try initBuffer(device, 1, u32, uploaded, "sphere graph neighbours");
+    errdefer neighbours.deinit();
+    const chords = try initBuffer(device, sphere_count_max * scene.CloudBench.graph_lines_max, f32, written, "sphere graph chords");
+    errdefer chords.deinit();
     const deposits = try initBuffer(device, cell_count * unknowns, [4]f32, solved, "sphere graph deposits");
     errdefer deposits.deinit();
     const solution_a = try initBuffer(device, cell_count * unknowns, [4]f32, solved, "sphere graph solution");
@@ -129,8 +129,8 @@ pub fn init(device: gpu.Device) gpu.Error!SphereGraph {
         .ranges = ranges,
         .faces = faces,
         .exchange = exchange,
-        .points = points,
-        .rates = rates,
+        .neighbours = neighbours,
+        .chords = chords,
         .deposits = deposits,
         .solution = .{ solution_a, solution_b },
         .latest = 0,
@@ -152,8 +152,8 @@ pub fn deinit(graph: *SphereGraph) void {
     for (graph.sun_tables) |table| table.deinit();
     for (graph.solution) |solution| solution.deinit();
     graph.deposits.deinit();
-    graph.rates.deinit();
-    graph.points.deinit();
+    graph.chords.deinit();
+    graph.neighbours.deinit();
     graph.exchange.deinit();
     graph.faces.deinit();
     graph.ranges.deinit();
@@ -229,7 +229,6 @@ pub fn place(
     const moved = count != graph.shared.counts[0] or !std.mem.eql(u8, std.mem.sliceAsBytes(placed[0..count]), std.mem.sliceAsBytes(graph.placed[0..count]));
     const rebuilt = moved or transport != graph.transport or depth_cap != graph.depth_cap or exchange_through != graph.exchange_through;
     var cell_count = graph.shared.counts[1];
-    var point_count = graph.shared.counts[3];
     if (rebuilt) {
         // Frames in flight may still read what the upload replaces.
         try device.waitIdle();
@@ -243,16 +242,18 @@ pub fn place(
         defer cells.deinit(gpa);
         laps.end("cells");
         try graph.spheres.upload(device, 0, std.mem.sliceAsBytes(placed[0..count]));
-        inline for (.{ "faces", "exchange" }) |name| {
+        inline for (.{ "faces", "exchange", "neighbours" }) |name| {
             const buffer = &@field(graph, name);
+            const Element = @typeInfo(@TypeOf(@field(cells, name))).pointer.child;
+            const Scalar = if (Element == u32) u32 else [4]f32;
             const size = std.mem.sliceAsBytes(@field(cells, name)).len;
             if (size > buffer.size) {
-                const grown = try initBuffer(device, size / @sizeOf([4]f32), [4]f32, .{ .shader_resource = true, .copy_destination = true }, "sphere graph " ++ name);
+                const grown = try initBuffer(device, size / @sizeOf(Scalar), Scalar, .{ .shader_resource = true, .copy_destination = true }, "sphere graph " ++ name);
                 buffer.deinit();
                 buffer.* = grown;
             }
         }
-        inline for (.{ "sphere_cells", "cells", "ranges", "faces", "exchange", "points" }) |name| {
+        inline for (.{ "sphere_cells", "cells", "ranges", "faces", "exchange", "neighbours" }) |name| {
             const bytes = std.mem.sliceAsBytes(@field(cells, name));
             if (bytes.len > 0) try @field(graph, name).upload(device, 0, bytes);
         }
@@ -267,12 +268,11 @@ pub fn place(
         graph.depth_cap = depth_cap;
         graph.exchange_through = exchange_through;
         cell_count = @intCast(cells.cells.len);
-        point_count = @intCast(cells.points.len);
         laps.end("upload");
         var text: [Laps.text_len]u8 = undefined;
-        log.info("{d} cells of {d} spheres, {d} faces, {d} exchanges, {d} deposit points: {s}", .{ cells.cells.len, count, cells.faces.len, cells.exchange.len, cells.points.len, laps.write(&text) });
+        log.info("{d} cells of {d} spheres, {d} faces, {d} exchanges, {d} neighbours: {s}", .{ cells.cells.len, count, cells.faces.len, cells.exchange.len, cells.neighbours.len, laps.write(&text) });
     }
-    graph.shared = .{ .counts = .{ count, cell_count, 0, point_count } };
+    graph.shared = .{ .counts = .{ count, cell_count, 0, 0 } };
 }
 
 /// Writes the solve as the last frame left it to `path`, for validation

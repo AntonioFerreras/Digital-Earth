@@ -49,7 +49,7 @@ sky_scatters_bake: BenchKernel,
 sun_bake: BenchKernel,
 /// The sphere-graph light's kernels, in the order a frame runs them, and the march
 /// that reads their solve.
-graph_rates: BenchKernel,
+graph_chords: BenchKernel,
 graph_deposits: BenchKernel,
 graph_sweep: BenchKernel,
 graph_series: BenchKernel,
@@ -124,9 +124,9 @@ const Global = enum {
     graph_ranges,
     graph_faces,
     graph_exchange,
-    graph_points,
-    graph_rates,
-    graph_rates_target,
+    graph_neighbours,
+    graph_chords,
+    graph_chords_target,
     graph_deposits,
     graph_deposits_target,
     graph_solution,
@@ -350,8 +350,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer sky_scatters_bake.mode_kernel.deinit();
     const sun_bake: BenchKernel = try .init(device, "modes/cloud_bench_sky", "bake_sun", &.{});
     errdefer sun_bake.mode_kernel.deinit();
-    const graph_rates: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "measure_rates", &.{});
-    errdefer graph_rates.mode_kernel.deinit();
+    const graph_chords: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "measure_chords", &.{});
+    errdefer graph_chords.mode_kernel.deinit();
     const graph_deposits: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "gather_deposits", &.{});
     errdefer graph_deposits.mode_kernel.deinit();
     const graph_sweep: BenchKernel = try .init(device, "modes/cloud_bench_spheres", "sweep", &.{});
@@ -484,7 +484,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .sky_view_bake = sky_view_bake,
         .sky_scatters_bake = sky_scatters_bake,
         .sun_bake = sun_bake,
-        .graph_rates = graph_rates,
+        .graph_chords = graph_chords,
         .graph_deposits = graph_deposits,
         .graph_sweep = graph_sweep,
         .graph_series = graph_series,
@@ -528,7 +528,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     for (mode.list_kernels) |list_kernel| list_kernel.mode_kernel.deinit();
     mode.cascades.deinit();
     mode.graph.deinit();
-    inline for (.{ "graph_march", "graph_series", "graph_sweep", "graph_deposits", "graph_rates" }) |name| @field(mode, name).mode_kernel.deinit();
+    inline for (.{ "graph_march", "graph_series", "graph_sweep", "graph_deposits", "graph_chords" }) |name| @field(mode, name).mode_kernel.deinit();
     mode.sun_bake.mode_kernel.deinit();
     mode.sky_scatters_bake.mode_kernel.deinit();
     mode.sky_view_bake.mode_kernel.deinit();
@@ -680,8 +680,8 @@ fn solveGraph(mode: *CloudBench, command_list: gpu.CommandList, shared: *const R
     }
     const laps = &mode.laps;
     const counts = graph.shared.counts;
-    try mode.dispatch(mode.graph_rates, command_list, shared, frame, mode.graph_rates.mode_kernel.kernel.groupCount(.{ counts[3], 1, 1 }));
-    try laps.end(command_list, "light: sun rates");
+    try mode.dispatch(mode.graph_chords, command_list, shared, frame, mode.graph_chords.mode_kernel.kernel.groupCount(.{ counts[0] * bench.graph[1], 1, 1 }));
+    try laps.end(command_list, "light: sun chords");
     try mode.dispatch(mode.graph_deposits, command_list, shared, frame, mode.graph_deposits.mode_kernel.kernel.groupCount(.{ counts[1], 1, 1 }));
     try laps.end(command_list, "light: deposits");
     const per_unknown = mode.graph_sweep.mode_kernel.kernel.groupCount(.{ counts[1] * SphereGraph.unknowns, 1, 1 });
@@ -788,8 +788,8 @@ fn dispatch(
                 .graph_ranges => .{ .buffer = mode.graph.ranges },
                 .graph_faces => .{ .buffer = mode.graph.faces },
                 .graph_exchange => .{ .buffer = mode.graph.exchange },
-                .graph_points => .{ .buffer = mode.graph.points },
-                .graph_rates, .graph_rates_target => .{ .buffer = mode.graph.rates },
+                .graph_neighbours => .{ .buffer = mode.graph.neighbours },
+                .graph_chords, .graph_chords_target => .{ .buffer = mode.graph.chords },
                 .graph_deposits, .graph_deposits_target => .{ .buffer = mode.graph.deposits },
                 .graph_solution => .{ .buffer = mode.graph.solution[mode.graph.latest] },
                 .graph_solution_target => .{ .buffer = mode.graph.solution[mode.graph.latest ^ 1] },

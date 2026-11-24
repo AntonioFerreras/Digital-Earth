@@ -29,13 +29,16 @@ const Laps = @import("../Laps.zig");
 
 const log = std.log.scoped(.sphere_cells);
 
-/// Per sphere: its first cell, and how many it has.
+/// Per sphere: its first cell and how many it has, then its first neighbour and how
+/// many.
 sphere_cells: [][4]u32,
+/// The spheres whose balls overlap a sphere's own, each sphere's together.
+neighbours: []u32,
 /// Per cell, GRAPH_CELL_STATICS in shaders/clouds/sphere_graph.slang.
 cells: [][cell_values][4]f32,
-/// Per cell: its first face and their count, its first exchange and their count, its
-/// first deposit point and their count, and its sphere.
-ranges: [][8]u32,
+/// Per cell: its first face and their count, its first exchange and their count, and
+/// its sphere.
+ranges: [][range_values]u32,
 /// Per face of a cell: in x's bits the cell beyond; then what the sun's unknowns there
 /// give each of this cell's `sun_rows`, a row of `row_values` each; then what the
 /// sky's give each of its `sky_rows`, an element each.
@@ -44,10 +47,10 @@ faces: [][face_values][4]f32,
 /// what the light leaving that cell gives the row: up to `leaving` x the sun's and y
 /// the sky's, past it xyz the sun's. In w's bits the cell the light leaves.
 exchange: [][unknown_rows][4]f32,
-/// The points the sun's deposit is measured at, each cell's together: xyz, bench frame.
-points: [][4]f32,
 
 pub const cell_count_max = 4096;
+/// RANGE_VALUES in shaders/modes/cloud_bench_spheres.slang.
+pub const range_values = 5;
 /// A field's monomials to the second order, and to the first.
 const basis = 10;
 const linear = 4;
@@ -74,11 +77,9 @@ const row_sky = row_solve + sun_rows * row_values;
 const cell_counts = [_]u32{ 1, 7, 15, 27 };
 const sites_max = cell_counts[cell_counts.len - 1];
 /// Points per cell of a sphere's ball that measure its cells, and per sphere, by its
-/// cells' count, those the sun's deposit is summed over each frame and those of its
-/// surface. One cell a sphere takes the counts the method was measured at; more take
-/// more of each, the surface's so that an outer cell keeps a dozen or more.
+/// cells' count, those of its surface. One cell a sphere takes the counts the method
+/// was measured at; more take more, so that an outer cell keeps a dozen or more.
 const measure_points = 512;
-const deposit_points = [_]u32{ 512, 1024, 2048, 3072 };
 const surface_points = [_]u32{ 48, 192, 384, 576 };
 const fan_rays = 16;
 /// Samples per face: of the disc where two spheres' surfaces meet, and, where either
@@ -545,21 +546,7 @@ pub fn build(gpa: Allocator, io: std.Io, spheres: []const [4]f32, transport: f64
 
     laps.end("volumes");
 
-    // The points the sun's deposit is summed over, fewer than measure the cells.
-    const Point = struct { cell: u32, pos: Vec };
-    var deposits: std.ArrayList(Point) = .empty;
-    for (0..count) |sphere| {
-        const points = deposit_points[split[sphere]];
-        for (0..points) |k| {
-            const pos = centres[sphere] + scaled(ballPoint(@intCast(k), points), radii[sphere]);
-            if (!builder.noneNearer(sphere, sphere, pos, builder.power(sphere, pos), false)) continue;
-            const cell = builder.cellAt(sphere, pos);
-            if (volumes[cell] > 0) try deposits.append(arena, .{ .cell = cell, .pos = pos });
-        }
-    }
-
-    laps.end("deposit points");
-
+    var neighbours: std.ArrayList(u32) = .empty;
     var faces: std.ArrayList(Face) = .empty;
     const tallied = try arena.alloc(u32, sites_max * sites_max);
     var kept: [split_samples]struct { pair: u32, pos: Vec } = undefined;
@@ -693,19 +680,29 @@ pub fn build(gpa: Allocator, io: std.Io, spheres: []const [4]f32, transport: f64
 
     laps.end("fans");
 
-    var result: SphereCells = .{ .sphere_cells = &.{}, .cells = &.{}, .ranges = &.{}, .faces = &.{}, .exchange = &.{}, .points = &.{} };
+    var result: SphereCells = .{ .sphere_cells = &.{}, .neighbours = &.{}, .cells = &.{}, .ranges = &.{}, .faces = &.{}, .exchange = &.{} };
     errdefer result.deinit(gpa);
     result.sphere_cells = try gpa.alloc([4]u32, count);
-    for (result.sphere_cells, first, split) |*out, start, index| out.* = .{ start, cell_counts[index], 0, 0 };
-    result.ranges = try gpa.alloc([8]u32, total);
-    for (result.ranges, sphere_of) |*range, sphere| range.* = .{ 0, 0, 0, 0, 0, 0, sphere, 0 };
+    for (result.sphere_cells, first, split, 0..) |*out, start, index, sphere| {
+        out.* = .{ start, cell_counts[index], @intCast(neighbours.items.len), 0 };
+        for (0..count) |other| {
+            if (other == sphere) continue;
+            const between = centres[other] - centres[sphere];
+            const reach = radii[sphere] + radii[other];
+            if (dot(between, between) >= reach * reach) continue;
+            try neighbours.append(arena, @intCast(other));
+            out[3] += 1;
+        }
+    }
+    result.neighbours = try gpa.dupe(u32, neighbours.items);
+    result.ranges = try gpa.alloc([range_values]u32, total);
+    for (result.ranges, sphere_of) |*range, sphere| range.* = .{ 0, 0, 0, 0, sphere };
     for (faces.items) |face| result.ranges[face.cell][1] += 1;
     var exchanged = exchanges.iterator();
     while (exchanged.next()) |entry| result.ranges[@intCast(entry.key_ptr.* >> 32)][3] += 1;
-    for (deposits.items) |point| result.ranges[point.cell][5] += 1;
-    var starts = [3]u32{ 0, 0, 0 };
+    var starts = [2]u32{ 0, 0 };
     for (result.ranges) |*range| {
-        inline for (0..3) |list| {
+        inline for (0..2) |list| {
             range[2 * list] = starts[list];
             starts[list] += range[2 * list + 1];
             // Refilled as the list's elements are placed.
@@ -754,17 +751,12 @@ pub fn build(gpa: Allocator, io: std.Io, spheres: []const [4]f32, transport: f64
         }
         range[3] += 1;
     }
-    result.points = try gpa.alloc([4]f32, deposits.items.len);
-    for (deposits.items) |point| {
-        const range = &result.ranges[point.cell];
-        result.points[range[4] + range[5]] = .{ @floatCast(point.pos[0]), @floatCast(point.pos[1]), @floatCast(point.pos[2]), 0 };
-        range[5] += 1;
-    }
     result.cells = try gpa.alloc([cell_values][4]f32, total);
     for (result.cells, sites, volumes, sums, solves) |*cell, site, volume, sum, solve| {
         cell.* = @splat(@splat(0));
-        if (!(volume > 0)) continue;
+        // A cell left out keeps its site, which bounds the cells about it.
         cell[row_site] = .{ @floatCast(site[0]), @floatCast(site[1]), @floatCast(site[2]), @floatCast(volume) };
+        if (!(volume > 0)) continue;
         for (solve.sun, 0..) |row, index| {
             for (row, 0..) |entry, column| {
                 const at = if (column < linear + 3) column else column + 1;
@@ -789,7 +781,7 @@ pub fn build(gpa: Allocator, io: std.Io, spheres: []const [4]f32, transport: f64
 }
 
 pub fn deinit(cells: *SphereCells, gpa: Allocator) void {
-    gpa.free(cells.points);
+    gpa.free(cells.neighbours);
     gpa.free(cells.exchange);
     gpa.free(cells.faces);
     gpa.free(cells.ranges);
@@ -805,7 +797,7 @@ test "a lone sphere is one cell, all of it exposed to the sky" {
     try std.testing.expectEqual(1, cells.cells.len);
     try std.testing.expectEqual(0, cells.faces.len);
     try std.testing.expectEqual(0, cells.exchange.len);
-    try std.testing.expectEqual(deposit_points[0], cells.points.len);
+    try std.testing.expectEqual(0, cells.neighbours.len);
     try std.testing.expectApproxEqRel(4.0 / 3.0 * std.math.pi * 8.0, cells.cells[0][row_site][3], 1e-6);
     // Every ray sees the sky: a uniform one fills the sphere with 4 pi times its radiance.
     try std.testing.expectApproxEqRel(4.0 * std.math.pi * 0.2820948, cells.cells[0][row_sky][0], 1e-3);

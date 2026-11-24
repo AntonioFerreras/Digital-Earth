@@ -166,10 +166,11 @@ public struct CloudBenchUniforms {
     // x: the volumes, the first of `volumes`; y: the scatter a dispatch of the sky's
     // scatters' bake works on; zw: unused.
     public uint4 volume_count;
-    // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; z: the
-    // bits of the float its cells are at most across, in transport mean free paths,
-    // infinity where no sphere is cut, which the host alone reads
-    // (src/render/SphereCells.zig); yw: unused.
+    // The sphere-graph light (clouds/sphere_graph.slang). x: its sweeps a frame; y: the
+    // lines over a sphere's disc that the sun's deposit is summed along; z: the bits of
+    // the float its cells are at most across, in transport mean free paths, infinity
+    // where no sphere is cut, which the host alone reads (src/render/SphereCells.zig);
+    // w: unused.
     public uint4 graph;
     // The octaves (modes/cloud_bench.slang's `Octaves`). x: their count; y, z, w: the
     // attenuation, contribution and eccentricity attenuation each octave multiplies in.
@@ -181,8 +182,7 @@ public struct CloudBenchUniforms {
 
 // What the sphere-graph light's kernels share (clouds/sphere_graph.slang), each frame.
 public struct SphereGraphUniforms {
-    // x: the solved spheres; y: their cells; z: unused; w: the points the sun's deposit
-    // is measured at.
+    // x: the spheres; y: their cells.
     public uint4 counts;
 };
 

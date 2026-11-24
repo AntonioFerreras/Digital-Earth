@@ -2,8 +2,8 @@
 // each frame over the cells the host has measured (src/render/SphereCells.zig), in
 // this order:
 //
-//     measure_rates   the sun's deposit at each of the cells' deposit points
-//     gather_deposits each cell's deposit, summed over its points, and the sky's light on it
+//     measure_chords  per line towards the sun through a sphere, the clouds' chord past it
+//     gather_deposits each cell's deposit, summed along its sphere's lines, and the sky's light on it
 //     sweep           one block-Jacobi sweep over the cells, as many times as the frame sweeps
 //
 // A cell's equations, one per monomial of its field, balance the light deposited in it
@@ -27,13 +27,15 @@ import shared.uniforms;
 
 // modes/cloud_bench_sky.slang's: from x 1 on the harmonics of the sky's radiance.
 Texture2D<float4> bench_sun;
-// The points the sun's deposit is measured at, each cell's together: xyz, bench frame.
-StructuredBuffer<float4> graph_points;
-// Per point, the reduced beam's scattering rate there.
-RWStructuredBuffer<float> graph_rates_target;
-StructuredBuffer<float> graph_rates;
+// The spheres whose balls overlap a sphere's own, each sphere's together from its
+// `graph_sphere_cells`' z, w of them.
+StructuredBuffer<uint> graph_neighbours;
+// Per sphere, a float per line of `bench.graph.y`: the length of the spheres' union
+// along the line past the sphere, towards the sun.
+RWStructuredBuffer<float> graph_chords_target;
+StructuredBuffer<float> graph_chords;
 // Per cell, RANGE_VALUES: its first face and their count, its first exchange and their
-// count, its first deposit point and their count.
+// count, and its sphere.
 StructuredBuffer<uint> graph_ranges;
 // Per face of a cell, GRAPH_FACE_VALUES: in the first's x's bits the cell beyond; then
 // a row per number of the sun's in this cell's rows, what the sun's unknowns there
@@ -49,10 +51,10 @@ RWStructuredBuffer<float4> graph_solution_target;
 [format("r32f")]
 RWTexture2D<float> graph_series_target;
 
-static const uint RANGE_VALUES = 8;
+static const uint RANGE_VALUES = 5;
 static const uint RANGE_FACES = 0;
 static const uint RANGE_EXCHANGES = 2;
-static const uint RANGE_POINTS = 4;
+static const uint RANGE_SPHERE = 4;
 static const uint FACE_SKY = 1 + GRAPH_SUN_NUMBERS * GRAPH_ROW_VALUES;
 static const uint GRAPH_FACE_VALUES = FACE_SKY + UNKNOWN_LEAVING + 1;
 static const uint SERIES_MOMENTS = 256;
@@ -90,16 +92,55 @@ float union_chord(float3 pos, float3 dir, uint count)
     return chord;
 }
 
+// A line towards the sun through a sphere: one of the lines that share the sphere's disc
+// as the sun sees it evenly, spread over it by a Fibonacci spiral.
+struct SunLine
+{
+    // Where the line crosses the plane through the sphere's centre square to the sun.
+    float3 foot;
+    // Half its length inside the sphere, which it enters that far before the foot.
+    float half;
+
+    __init(float4 sphere, float3 sun, uint line, uint lines)
+    {
+        float radius = sqrt((float(line) + 0.5) / float(lines));
+        float angle = float(line) * PI * (3.0 - sqrt(5.0));
+        foot = sphere.xyz + sphere.w * local_to_world(float3(radius * cos(angle), radius * sin(angle), 0.0), sun);
+        half = sphere.w * sqrt(max(1.0 - radius * radius, 0.0));
+    }
+};
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void measure_rates(uint3 thread: SV_DispatchThreadID)
+void measure_chords(uint3 thread: SV_DispatchThreadID)
 {
-    if (thread.x >= graph.counts.w)
+    uint lines = bench.graph.y;
+    uint sphere = thread.x / lines;
+    if (sphere >= graph.counts.x)
         return;
-    float transport = graph_transport();
-    graph_rates_target[thread.x] = (bench.options.z & CLOUD_BENCH_SUN) != 0
-        ? transport * exp(-transport * union_chord(graph_points[thread.x].xyz, bench_sun_direction(), graph.counts.x))
-        : 0.0;
+    float3 sun = bench_sun_direction();
+    SunLine line = SunLine(graph_spheres[sphere], sun, thread.x % lines, lines);
+    graph_chords_target[thread.x] = union_chord(line.foot + line.half * sun, sun, graph.counts.x);
+}
+
+// The Gauss-Legendre rule of 8 nodes over [-1, 1]: x a node, y its weight.
+static const uint GAUSS_NODES = 8;
+static const float2 GAUSS[GAUSS_NODES] = {
+    float2(-0.9602898564975363, 0.1012285362903763), float2(-0.7966664774136267, 0.2223810344533745),
+    float2(-0.5255324099163290, 0.3137066458778873), float2(-0.1834346424956498, 0.3626837833783620),
+    float2(0.1834346424956498, 0.3626837833783620),  float2(0.5255324099163290, 0.3137066458778873),
+    float2(0.7966664774136267, 0.2223810344533745),  float2(0.9602898564975363, 0.1012285362903763),
+};
+
+// The part of [low, high] where at_zero + slope t is not below zero.
+void clip(inout float low, inout float high, float at_zero, float slope)
+{
+    if (slope > 0.0)
+        low = max(low, -at_zero / slope);
+    else if (slope < 0.0)
+        high = min(high, -at_zero / slope);
+    else if (at_zero < 0.0)
+        high = low;
 }
 
 // What the matrix whose rows start at `matrix`'s element `first`, one per number of the
@@ -127,18 +168,57 @@ void gather_deposits(uint3 thread: SV_DispatchThreadID)
         return;
     uint statics = GRAPH_CELL_STATICS * cell;
     float4 placed = graph_cells[statics + CELL_SITE];
-    uint first = graph_ranges[RANGE_VALUES * cell + RANGE_POINTS];
-    uint count = graph_ranges[RANGE_VALUES * cell + RANGE_POINTS + 1];
-    // The sun's deposit times each monomial, over the cell.
+    uint index = graph_ranges[RANGE_VALUES * cell + RANGE_SPHERE];
+    float4 sphere = graph_spheres[index];
+    uint4 owned = graph_sphere_cells[index];
+    uint lines = bench.graph.y;
+    float3 sun = bench_sun_direction();
+    float transport = graph_transport();
+    bool lit = (bench.options.z & CLOUD_BENCH_SUN) != 0 && placed.w > 0.0;
+    // The sun's deposit times each monomial, over the cell. Along a line towards the sun
+    // the union's chord is the way to the sphere's far side and the chord past it, so
+    // the deposit is an exponential along the line; and the cell is the part of the
+    // sphere's ball nearer the sphere than any other by the power distance, and nearer
+    // its site than the sphere's others, each bound a plane, which cut an interval of
+    // the line.
     SunNumbers deposit = { float4(0.0), float3(0.0), float3(0.0) };
-    float point_volume = count > 0 ? placed.w / float(count) : 0.0;
-    for (uint k = 0; k < count; k++)
+    for (uint k = 0; k < lines && lit; k++)
     {
-        float rate = point_volume * graph_rates[first + k];
-        float3 d = graph_points[first + k].xyz - placed.xyz;
-        deposit.linear += rate * float4(1.0, d);
-        deposit.square += rate * d * d;
-        deposit.mixed += rate * d * d.yzx;
+        SunLine line = SunLine(sphere, sun, k, lines);
+        float low = -line.half;
+        float high = line.half;
+        float3 from = line.foot - sphere.xyz;
+        float power = dot(from, from) - sphere.w * sphere.w;
+        for (uint n = owned.z; n < owned.z + owned.w; n++)
+        {
+            float4 other = graph_spheres[graph_neighbours[n]];
+            float3 to = line.foot - other.xyz;
+            clip(low, high, dot(to, to) - other.w * other.w - power, 2.0 * dot(sun, sphere.xyz - other.xyz));
+        }
+        float3 own = line.foot - placed.xyz;
+        for (uint other = owned.x; other < owned.x + owned.y; other++)
+        {
+            float3 site = graph_cells[GRAPH_CELL_STATICS * other + CELL_SITE].xyz;
+            float3 to = line.foot - site;
+            if (other != cell)
+                clip(low, high, dot(to, to) - dot(own, own), 2.0 * dot(sun, placed.xyz - site));
+        }
+        if (!(high > low))
+            continue;
+        float middle = 0.5 * (low + high);
+        float reach = 0.5 * (high - low);
+        // The line's share of the disc, times the deposit where the line leaves the
+        // sphere.
+        float leaving = PI * sphere.w * sphere.w / float(lines) * transport * exp(-transport * graph_chords[lines * index + k]);
+        for (uint node = 0; node < GAUSS_NODES; node++)
+        {
+            float t = middle + reach * GAUSS[node].x;
+            float rate = leaving * reach * GAUSS[node].y * exp(-transport * (line.half - t));
+            float3 d = own + t * sun;
+            deposit.linear += rate * float4(1.0, d);
+            deposit.square += rate * d * d;
+            deposit.mixed += rate * d * d.yzx;
+        }
     }
     // The sky's radiance to order 2, zero where it is off.
     float3 sky[SH2_COUNT];

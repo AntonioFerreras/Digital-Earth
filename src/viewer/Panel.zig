@@ -55,6 +55,7 @@ pub const ranges = struct {
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_graph_sweeps: Range = .{ .min = 1, .max = 128 };
+    pub const bench_graph_lines: Range = .{ .min = 8, .max = scene.CloudBench.graph_lines_max };
     pub const bench_graph_cell_depth: Range = .{ .min = 1, .max = 16 };
     /// One octave is each light's single scattering alone; OCTAVES_MAX in
     /// shaders/modes/cloud_bench.slang.
@@ -324,6 +325,9 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         const sweeps_min: u32 = @intFromFloat(ranges.bench_graph_sweeps.min);
         const sweeps_max: u32 = @intFromFloat(ranges.bench_graph_sweeps.max);
         _ = c.ImGui_SliderScalarEx("sphere graph sweeps", c.ImGuiDataType_U32, &bench.graph_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+        const lines_min: u32 = @intFromFloat(ranges.bench_graph_lines.min);
+        const lines_max: u32 = @intFromFloat(ranges.bench_graph_lines.max);
+        _ = c.ImGui_SliderScalarEx("sphere graph sun lines", c.ImGuiDataType_U32, &bench.graph_lines, &lines_min, &lines_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
         _ = c.ImGui_Checkbox("sphere graph cut cells", &bench.graph_cells_cut);
         if (bench.graph_cells_cut) slider("sphere graph cell depth", &bench.graph_cell_depth, ranges.bench_graph_cell_depth);
         enumCombo(scene.CloudBench.GraphExchange, "sphere graph exchange", &bench.graph_exchange);
@@ -412,6 +416,7 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
         .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
         .bench_graph_sweeps = @as(f64, @floatFromInt(defaults.cloud_bench.graph_sweeps)),
+        .bench_graph_lines = @as(f64, @floatFromInt(defaults.cloud_bench.graph_lines)),
         .bench_graph_cell_depth = defaults.cloud_bench.graph_cell_depth,
         .bench_octaves = @as(f64, @floatFromInt(defaults.cloud_bench.octaves)),
         .bench_octave_attenuation = defaults.cloud_bench.octave_attenuation,

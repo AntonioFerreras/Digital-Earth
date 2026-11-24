@@ -150,6 +150,10 @@ pub const CloudBench = struct {
     /// The sphere-graph light's sweeps a frame, from where the frame before left its
     /// unknowns (docs/research/20261121-sphere-graph-light.md).
     graph_sweeps: u32 = 32,
+    /// The lines towards the sun over a sphere's disc that its deposit is summed along:
+    /// 64 are about as accurate as the 512 points a sphere they replace
+    /// (docs/research/20261124-sphere-light-scaling.md).
+    graph_lines: u32 = 64,
     /// Whether its solve cuts the deep spheres into cells; off, each sphere is one cell.
     graph_cells_cut: bool = false,
     /// With `graph_cells_cut`, the transport mean free paths a cell is across at most:
@@ -227,6 +231,8 @@ pub const CloudBench = struct {
     pub const MarchCells = enum(u32) { @"1", @"2", @"4" };
 
     pub const volume_count = uniforms.cloud_bench_volumes;
+    /// `graph_lines` at most.
+    pub const graph_lines_max = 256;
 
     /// A volume's grid with its base at `base_altitude_m`, its own frame moved `x_m`
     /// and `z_m` along the planet-centred frame's, scaled by `scale` and turned by
@@ -328,7 +334,7 @@ pub const CloudBench = struct {
             .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
             .samples = @splat(0),
             .volume_count = @splat(0),
-            .graph = .{ bench.graph_sweeps, 0, @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), 0 },
+            .graph = .{ bench.graph_sweeps, bench.graph_lines, @bitCast(@as(f32, if (bench.graph_cells_cut) @floatCast(bench.graph_cell_depth) else std.math.inf(f32))), 0 },
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
             .atlas_texel = @splat(0),
             .volumes = @splat(std.mem.zeroes(uniforms.CloudBenchVolumeUniforms)),
