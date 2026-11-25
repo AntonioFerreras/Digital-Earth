@@ -1,6 +1,7 @@
 # The sphere light rebuilt every frame: outline
 
-Proposed 2026-11-24, not yet approved. The light of
+Proposed 2026-11-24. The spheres' lists (1 and 2 below) were approved that day and
+are built; the light itself is not yet approved. The light of
 `docs/research/20261121-sphere-graph-light.md`, which the branch `cloud-dense` holds
 as it last ran, made again on the frame's spheres and bricks
 (`20261124_3-brick-sky-clouds.md`) in place of `octaves`.
@@ -52,16 +53,29 @@ which is all that is left of its cloud.
 
 ## Proposal
 
-1. **Bricks list spheres, not clouds.** A brick's voxels are read off the spheres
-   that reach it, listed by count, claim and fill as the bricks' slots are claimed
-   now, a list of any length. The four clouds a brick holds at most, the cloud's
-   block of 128 spheres and the clouds' boxes go.
-2. **A grid by size for the light's questions.** A cell's neighbours, whether a
-   point is another sphere's, and what a ray meets are asked of a second
-   structure, since a brick far from the camera is kilometres wide and lists whole
-   clouds: grids of cells, one a class of radius, a cell about as wide as its class's
-   spheres, each sphere listed in the cells of its own class it touches. A question
-   reads a few cells a class. It is built each frame as the bricks' lists are.
+1. **One structure lists the spheres, on the cascades' own cells.** Each cascade
+   gets cells at four levels, a brick, 2, 4 and 8 bricks an axis, the last a group. A
+   sphere is listed in every cascade it reaches, at one level there: the finest whose
+   cells are as wide as twice its reach, so in eight cells at most, or the coarsest
+   where it is larger still. A list's length then follows how the spheres overlap
+   and not how large they are beside the bricks: near the camera a sphere spans
+   thousands of bricks and is listed in eight cells of groups; far off a brick spans
+   whole clouds and lists what lies in it. A cell's word points into one pool where
+   its list sits, its count and then its spheres. Built by a count a sphere, a place
+   a cell and a fill a sphere, with atomic adds and nothing sorted.
+2. **How it is asked.**
+   - **A brick** (the voxels' fill, and later the fluence written into it): the four
+     cells that hold it, one a level; a sphere is in one of them at most. The four
+     clouds a brick held at most, and the clouds' ids on its slot, go.
+   - **A point** (what a ray met, a point outside a sphere's own ball): the finest
+     cascade that holds it, then the same four cells.
+   - **A sphere's neighbours** (once a sphere, for its cell and faces): in each
+     cascade it reaches, the cells it touches at its own level and the coarser ones,
+     eight a level at most, so the smaller of a pair finds the larger and tells it. A
+     pair listed together in several cells counts in the one that holds the middle
+     of its overlap. Every other point a cell asks about lies in its own ball, and is
+     asked of its neighbours alone.
+   - **A ray** walks the bricks' voxels to what it meets, then asks as a point.
 3. **Fewer spheres carry light far away, sphere by sphere.** A sphere carries light
    where it is large enough on screen; one that does not gives its volume to the
    sphere it grew on. Measured before on one cloud, the solve unchanged and only
@@ -89,17 +103,19 @@ which is all that is left of its cloud.
 
 What this takes back from the first proposal: a cloud's spheres held in a group's
 shared memory would have made every question a loop over 128 spheres with no
-structure at all. The grid by size is the price of having no clouds, and the lists
-that cost 90 ms on `cloud-cascades` are why it must be measured first; the bricks'
-own lists now take 0.5 ms for 126,000 spheres, built by a group of threads a sphere
-into one cascade each.
+structure at all. The lists are the price of having no clouds. What they cost is in
+`docs/research/20261124_3-brick-sky.md`.
+
+Far off the lists are short only where far clouds are grown with fewer spheres, as
+the view can show; until growth does that a far brick lists every sphere in it, as
+its four clouds' did.
 
 ## The frame, as targets
 
 | step | runs over | target, ms |
 | --- | --- | --- |
-| spheres into the bricks' lists and the grid by size | a group a sphere | 1 |
-| cells: neighbours, volumes, faces, exposed points, rays, inverses | a thread a cell, through the grid | 3 |
+| spheres into the cells' lists | a thread a sphere, a thread a cell | 0.5 |
+| cells: neighbours, volumes, faces, exposed points, rays, inverses | a thread a cell, through the lists | 3 |
 | sun's chords through the bricks, deposits | a thread a line | 1 |
 | solve from nothing, level by level | a thread a cell | 2 |
 | fluence into the bricks | a group a brick | 1 |
@@ -116,16 +132,19 @@ body made of many of the recipe's clouds grown into each other:
 
 1. **Rays and face samples.** 768 rays a cell down to 96, 61 samples a face down
    to 7.
-2. **Sweeps from nothing.** Block-Jacobi at the finest alone against level by
-   level, to 1% and 0.1%, on both bodies.
+2. **Sweeps from nothing.** Block-Jacobi at the finest alone, against level by
+   level, and against sweeps mixed every few (alternating Anderson-Jacobi, Pratapa,
+   Suryanarayana and Pask 2016; the reference mixes every sweep at depth 2 and takes
+   10 to 14 sweeps where plain ones take 22 to 26), to 1% and 0.1%, on both bodies.
+   A mix needs sums over a body's unknowns, so it is tried over the whole and over
+   regions of it.
 3. **Fluence on a lattice.** Read from points 8, 16 and 32 m apart, filtered,
    against read exactly, at 0.1, 0.2 and 0.4 per metre.
 4. **The correction's two depths** from the bricks' mean densities in place of the
    full march.
 
-Then, on the device, before the light's kernels: the bricks' lists of spheres in
-place of the clouds' ids, and the grid by size, each timed on the sky and on the
-large body.
+Then, on the device, before the light's kernels: a sphere's neighbours and a point's
+spheres asked of the lists, timed on the sky and on the large body.
 
 ## Decisions asked
 
@@ -141,7 +160,7 @@ large body.
 - **The rays' cost.** They carry the accuracy: dropping the light along a sphere's
   rays moved a ratio from 1.16 to 0.50. They are asked through a structure again,
   which is what took 264 ms before; if 768 a cell cannot come down, or a ray's walk
-  through the grid is slow, the cells will not fit 3 ms.
+  and the point asked at its end are slow, the cells will not fit 3 ms.
 - **Large bodies from nothing.** If level by level does not settle a body
   kilometres across in a few sweeps, the solve must keep the frame before's
   answer, which is the saving put off till later.

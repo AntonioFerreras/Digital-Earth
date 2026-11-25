@@ -150,6 +150,8 @@ public struct BrickMapUniforms {
     // x: the bricks along an axis of a cascade; y: the cascades; z: the bricks the pool
     // has room for; w: the pool's bricks along its x and its y.
     public uint4 size;
+    // x: the words the spheres' lists have room for; yzw: unused.
+    public uint4 lists;
     // x: the edge of the first cascade's bricks, bench units, each further cascade's
     // twice the one before's; yzw: unused.
     public float4 edge;

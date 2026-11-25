@@ -79,6 +79,7 @@ pub const brick_cascades_max = 8;
 
 pub const BrickMapUniforms = extern struct {
     size: [4]u32,
+    lists: [4]u32,
     edge: [4]f32,
     texel: [4]f32,
     corners: [brick_cascades_max][4]f32,

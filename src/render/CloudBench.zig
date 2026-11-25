@@ -91,8 +91,8 @@ const binding_count_max = std.enums.values(Global).len + std.enums.values(Sphere
 
 /// The bricks of voxels: the first cascade's bricks 32 m, so its voxels 4 m, 128
 /// bricks an axis; it reaches 2 km from the camera and the seventh 131 km. The pool
-/// holds 262,144 bricks.
-const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 3.2, .pool_side = 64, .pool_depth = 64 };
+/// holds 262,144 bricks, and the spheres' lists 4,194,304 words.
+const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 3.2, .pool_side = 64, .pool_depth = 64, .list_words = 1 << 22 };
 
 comptime {
     std.debug.assert(scene.CloudBench.sky_side_max * scene.CloudBench.sky_side_max <= Spheres.clouds_max);
@@ -480,9 +480,9 @@ fn toBench(bench: *const uniforms.CloudBenchUniforms, world: [4]f32) [3]f32 {
     return at;
 }
 
-/// The slots of the bricks' pool that the last frame took, and the pool's.
-pub fn brickSlots(mode: *const CloudBench) gpu.Error![2]u32 {
-    return mode.bricks.slotsFilled(mode.device);
+/// What the last frame's bricks and lists took of their pools, and the pools' sizes.
+pub fn brickUsage(mode: *const CloudBench) gpu.Error![2]BrickMap.Usage {
+    return .{ try mode.bricks.usage(mode.device), .{ .slots = mode.bricks.shared.size[2], .list_words = brick_settings.list_words, .brick_spheres = BrickMap.brick_spheres_max } };
 }
 
 /// The accumulations restart on their own keys.
