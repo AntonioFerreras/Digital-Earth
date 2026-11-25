@@ -177,5 +177,6 @@ asked of the lists are timed in `docs/research/20261124_3-brick-sky.md`.
     between.
   - The fluence in the bricks (6) holds the sun's with its correction, whose two
     depths are walked through the voxels at each node, not through the bricks' means.
-- **Not built:** fewer far spheres (point 3), without which the rays take 25 ms and
-  the sweeps 12 on 1,024 clouds.
+- **Not built:** fewer far spheres (point 3), without which the rays take 18 ms and
+  the sweeps 12 on 1,024 clouds. What the rays cost and why is in
+  `docs/research/20261125_2-sphere-light-fans-cost.md`.
