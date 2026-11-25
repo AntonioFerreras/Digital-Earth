@@ -2,13 +2,16 @@
 // (modes/cloud_bench_sky.slang), read from the bricks of voxels each frame makes
 // (clouds/brick_map.slang) and rendered two ways into accumulations of their own,
 // which `resolve_main` shows. The reference path-traces them exactly; the
-// approximation marches them once, its light the sun's single scattering or
-// `Octaves`'. The droplets are grey, so paths carry one throughput.
+// approximation marches them once, its light the sun's single scattering, `Octaves`'
+// or the sphere light's (clouds/sphere_light.slang). The droplets are grey, so paths
+// carry one throughput.
 
 import atmosphere.media;
 import atmosphere.phase;
 import clouds.bench_frame;
 import clouds.brick_map;
+import clouds.sphere_graph;
+import clouds.sphere_light;
 import clouds.sphere_pool;
 import common.constants;
 import common.rng;
@@ -73,6 +76,19 @@ struct Light
     float3 sky_radiance(float3 dir)
     {
         return sky ? bench_sky.SampleLevel(linear_repeat_u, sky_uv(dir), 0.0).rgb : float3(0.0);
+    }
+
+    // The sky's radiance along `dir` as its harmonics to order 3 hold it.
+    float3 sky_smoothed(float3 dir)
+    {
+        float3 radiance = 0.0;
+        if (sky)
+        {
+            float basis[SH3_COUNT] = sh_basis<3>(dir);
+            for (uint j = 0; j < SH3_COUNT; j++)
+                radiance += basis[j] * bench_sun.Load(int3(1 + j, 0, 0)).rgb;
+        }
+        return max(radiance, 0.0);
     }
 
     // The sky behind `pixel`, from the view's texels, a stride of pixels apart, by the
@@ -236,13 +252,25 @@ struct Octaves
 // src/viewer/Panel.zig's `bench_octaves` holds the count below it.
 static const uint OCTAVES_MAX = 16;
 
-// The approximation's march along the view: what it has gathered so far, and what
-// each step adds. The octaves take the sky's light to reach a point along one line,
-// out of the middle of its cloud's box and no farther than the box: in a sky of
-// clouds a line that goes on meets others, which a cloud's own shade is not.
-struct ViewMarch
+// A march along the view: what it has gathered so far, and what each step adds.
+interface IViewMarch
 {
     // The cascade the march is in, which its light's walks start by.
+    [mutating]
+    void enter(uint cascade);
+    bool active();
+    // The optical depth it has attenuated by so far, with which its steps lengthen.
+    float depth();
+    // A step of length `dt` at `position`, of extinction `extinction` > 0.
+    [mutating]
+    void step(float3 position, float extinction, float dt, inout Rng rng);
+};
+
+// The approximation's march. The octaves take the sky's light to reach a point along
+// one line, out of the middle of its cloud's box and no farther than the box: in a sky
+// of clouds a line that goes on meets others, which a cloud's own shade is not.
+struct ViewMarch : IViewMarch
+{
     uint cascade;
     float3 camera;
     Light light;
@@ -266,18 +294,22 @@ struct ViewMarch
         transmittance = 1.0;
     }
 
+    [mutating]
+    void enter(uint cascade)
+    {
+        this.cascade = cascade;
+    }
+
     bool active()
     {
         return transmittance > bench.medium.z;
     }
 
-    // The optical depth it has attenuated by so far, with which its steps lengthen.
     float depth()
     {
         return -log(transmittance);
     }
 
-    // A step of length `dt` at `position`, of extinction `extinction` > 0.
     [mutating]
     void step(float3 position, float extinction, float dt, inout Rng rng)
     {
@@ -313,7 +345,7 @@ struct ViewMarch
 // allows a step: it is then cut to what is allowed, though no shorter than half a
 // voxel of the first cascade, and read again. A far cascade's voxel is many mean
 // free paths, and a step that long would read its light too deep in the cloud.
-void march_bricks(inout ViewMarch march, float3 pos, float3 dir, float phase, inout Rng rng)
+void march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, inout Rng rng)
 {
     float extinction = bench_extinction();
     float shortest = MARCH_STEP_VOXELS * brick_edge(0) / float(BRICK_VOXELS) / bench.march.x;
@@ -321,7 +353,7 @@ void march_bricks(inout ViewMarch march, float3 pos, float3 dir, float phase, in
     {
         if (walk.air())
             continue;
-        march.cascade = walk.cascade;
+        march.enter(walk.cascade);
         float longest = MARCH_STEP_VOXELS * walk.voxel() / bench.march.x;
         float t = walk.start;
         while (t < walk.stop && march.active())
@@ -358,6 +390,107 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
+}
+
+// The sphere light's march along the view (clouds/sphere_graph.slang). The sun's beam
+// through the rescaled medium, whose extinction is `share` of the cloud's, scatters
+// isotropically there and fades through it on its way to the view; the solve's
+// fluence scatters and fades as that beam does; the forward series fades through the
+// whole extinction.
+struct LightMarch : IViewMarch
+{
+    uint cascade;
+    Light light;
+    bool sun_shines;
+    // Of the cosine between the sun's light and the view's: `forward_single` and
+    // `forward_angle`.
+    float single_phase;
+    float series_angle;
+    float share;
+    // The rescaled medium's extinction at unit density.
+    float transport;
+    float3 radiance;
+    // Through the rescaled medium.
+    float transmittance;
+    // The optical depth along the view so far.
+    float view_depth;
+
+    __init(float3 dir)
+    {
+        cascade = 0;
+        light = Light();
+        sun_shines = any(light.sun > 0.0);
+        float cos_theta = dot(dir, light.sun_direction);
+        single_phase = forward_single(cos_theta);
+        series_angle = forward_angle(cos_theta);
+        share = 1.0 - cloud_phase_mean_cosine(true);
+        transport = graph_transport();
+        radiance = 0.0;
+        transmittance = 1.0;
+        view_depth = 0.0;
+    }
+
+    [mutating]
+    void enter(uint cascade)
+    {
+        this.cascade = cascade;
+    }
+
+    bool active()
+    {
+        return transmittance > bench.medium.z;
+    }
+
+    float depth()
+    {
+        return -log(transmittance);
+    }
+
+    [mutating]
+    void step(float3 position, float extinction, float dt, inout Rng rng)
+    {
+        float step_depth = share * extinction * dt;
+        float rescaled = share * extinction * transmittance * step_integral(step_depth) * dt / (4.0 * PI);
+        float4 gradient[3];
+        float4 fluence = graph_fluence(position, cascade, transport, gradient);
+        if (sun_shines)
+        {
+            // The optical depths towards the sun and on past the step, as far as the
+            // series and the correction's table tell depths apart.
+            float2 offsets = rng.next4().xy;
+            float full = bench_extinction();
+            float2 depths = float2(brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.x),
+                                   brick_optical_depth(position, -light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.y));
+            float sun_slope = -dot(float3(gradient[0].x, gradient[1].x, gradient[2].x), light.sun_direction);
+            fluence.x += sun_correction(share * depths.x, share * depths.y, fluence.x, sun_slope / transport);
+            float forward = forward_series(depths.x + view_depth + 0.5 * extinction * dt, single_phase, series_angle);
+            radiance += light.sun * (rescaled * exp(-share * depths.x) + extinction * dt * forward);
+        }
+        fluence = max(fluence, 0.0);
+        radiance += rescaled * (light.sun * fluence.x + fluence.yzw);
+        transmittance *= exp(-step_depth);
+        view_depth += extinction * dt;
+    }
+};
+
+// The approximation by the sphere light. What lies behind the cloud fades through the
+// whole extinction; what the rescaled medium lets through beyond that is the sky the
+// cloud scatters forward, which arrives from about the view's direction, as the sky's
+// harmonics smooth it.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void sphere_light_main(uint3 thread: SV_DispatchThreadID)
+{
+    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    if (!ray.s.valid)
+        return;
+    float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    LightMarch march = LightMarch(ray.dir);
+    march_bricks(march, ray.pos, ray.dir, phase, ray.s.rng);
+    float behind = exp(-march.view_depth);
+    float3 radiance = march.radiance + behind * march.light.sky_background(ray.s.pixel) + (march.transmittance - behind) * march.light.sky_smoothed(ray.dir);
+    float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
+    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - behind);
 }
 
 // The optical depth along the view past which the preview shows the cloud opaque.

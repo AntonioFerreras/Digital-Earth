@@ -93,7 +93,8 @@ public struct SphereGraphUniforms {
     // x: the neighbours the pool of them has room for; yzw: unused.
     public uint4 capacities;
     // x: how far a ray from a cell's exposed point is followed, bench units, past
-    // which it counts as seeing the sky; yzw: unused.
+    // which it counts as seeing the sky; y: the weight of the sweep being run with the
+    // one before it; zw: unused.
     public float4 reach;
 };
 
@@ -112,7 +113,7 @@ public struct CloudBenchUniforms {
     public float4 centre;
     // x: the approximation's view steps, as a multiple of those at MARCH_STEP_VOXELS;
     // y: how far the sphere light follows a ray from a cell's exposed point, bench
-    // units; zw: unused.
+    // units; z: the sweeps of its solve; w: the radius their weights take.
     public float4 march;
     // x: the view (CLOUD_BENCH_VIEW_*), y: bounces per path, z: CLOUD_BENCH_* flags;
     // w: unused.

@@ -7,6 +7,7 @@
 
 module bench_frame;
 
+import atmosphere.phase;
 import common.constants;
 import shared.bindings;
 import shared.uniforms;
@@ -14,6 +15,14 @@ import shared.uniforms;
 public ConstantBuffer<CloudBenchUniforms> bench;
 
 // The bench frame's position of `world`, planet-centred metres.
+// The transport extinction at unit density, per bench unit: the cloud's in a medium
+// rescaled so that a forward scatter counts as none, which the sphere light's solve
+// takes the whole cloud to have.
+public float graph_transport()
+{
+    return (1.0 - cloud_phase_mean_cosine(true)) * bench.medium.x * bench.origin.w;
+}
+
 public float3 to_bench(float3 world)
 {
     return (world - bench.origin.xyz) / bench.origin.w;

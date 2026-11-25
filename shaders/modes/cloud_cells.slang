@@ -68,22 +68,18 @@ static const uint NO_SPHERE = 0xffffffff;
 static const uint GROUP_ROW = 1u << 10;
 
 // Points of a sphere's ball that measure its cell, and of its surface that may be
-// exposed; the rays of each exposed point, taken in turn from a set that spreads over
-// the half of directions out of the surface; and the samples of the disc where two
-// spheres' surfaces meet.
+// exposed; and the rays of each exposed point, taken in turn from a set that spreads
+// over the half of directions out of the surface.
 static const uint MEASURE_POINTS = 128;
 static const uint SURFACE_POINTS = 48;
 static const uint FAN_RAYS = 4;
 static const uint FAN_SET = 16;
-static const uint CUT_SAMPLES = 7;
 // The weight of the fluence's jump across a face next to its mean slope there.
 static const float JUMP_WEIGHT = 2.0;
 static const float FAN_OFFSET = 1e-4;
 // A cell with fewer points than it has equations is left out.
 static const uint CELL_POINTS_MIN = BASIS;
-// The golden angle, and the step of Roberts' sequence, the plastic number's inverse,
-// as a share of 2^32.
-static const float GOLDEN_ANGLE = PI * (3.0 - sqrt(5.0));
+// The step of Roberts' sequence, the plastic number's inverse, as a share of 2^32.
 static const uint R1_STEP = 3242174889;
 
 // Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral,
@@ -103,27 +99,6 @@ float3 ball_point(uint k, uint count)
     float share = float(0x80000000u + k * R1_STEP) / 4294967296.0;
     return pow(share, 1.0 / 3.0) * fibonacci(k, count);
 }
-
-// Point `k` of `count` spread evenly over the unit disc, in the plane square to z.
-float3 disc_point(uint k, uint count)
-{
-    float radius = sqrt((float(k) + 0.5) / float(count));
-    return float3(radius * cos(float(k) * GOLDEN_ANGLE), radius * sin(float(k) * GOLDEN_ANGLE), 0.0);
-}
-
-// The monomials at the offset `d` from a cell's site, and their gradients there.
-struct Monomials
-{
-    float value[BASIS];
-    float3 slope[BASIS];
-
-    __init(float3 d)
-    {
-        value = { 1.0, d.x, d.y, d.z, d.x * d.x, d.y * d.y, d.z * d.z, d.x * d.y, d.y * d.z, d.z * d.x };
-        slope = { float3(0.0), float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, 0.0, 1.0), float3(2.0 * d.x, 0.0, 0.0),
-                  float3(0.0, 2.0 * d.y, 0.0), float3(0.0, 0.0, 2.0 * d.z), float3(d.y, d.x, 0.0), float3(0.0, d.z, d.y), float3(d.z, 0.0, d.x) };
-    }
-};
 
 // A cell's volume, zero where it has none to solve.
 float volume_of(uint cell)
@@ -223,7 +198,7 @@ void sphere_pairs<P : IPairPass>(uint index)
     {
         float3 corner = bricks.corners[cascade].xyz;
         float3 centre = sphere.xyz - corner;
-        uint own = list_level(cascade, sphere_reach(sphere, band, brick_edge(cascade)));
+        uint own = list_level(cascade, list_reach(sphere, band, brick_edge(cascade)));
         int3 covered_low;
         int3 covered_high;
         covered_bricks(cascade, covered_low, covered_high);
@@ -367,37 +342,19 @@ void measure_volumes(uint3 thread: SV_DispatchThreadID)
         graph_sums[SUM_VALUES * cell + value] = 0.0;
 }
 
-// The disc where the surface of a sphere's neighbour meets its own, on the plane of
-// equal power distance, which holds the face the two cells share.
+// The disc a sphere shares with one of its neighbours, as its cell's face is measured.
 struct Disc
 {
     Sphere other;
-    float3 centre;
-    // Out of the cell.
-    float3 normal;
-    // The samples are laid out about the normal out of the first of the two spheres, so
-    // that both sides find the same ones.
-    float3 axis;
-    float radius;
+    FaceDisc face;
     bool found;
 
     __init(Sphere own, uint neighbour)
     {
         other = Sphere(own.neighbour(neighbour));
-        float3 between = other.placed.xyz - own.placed.xyz;
-        float apart = length(between);
-        normal = between / apart;
-        axis = own.index < other.index ? normal : -normal;
-        float plane = (apart * apart + own.placed.w * own.placed.w - other.placed.w * other.placed.w) / (2.0 * apart);
-        centre = own.placed.xyz + plane * normal;
-        radius = sqrt(max(own.placed.w * own.placed.w - plane * plane, 0.0));
+        face = FaceDisc(own.placed, own.index, other.placed, other.index);
         // A sphere wholly inside the other shares no disc with it.
-        found = apart > abs(own.placed.w - other.placed.w) && volume_of(other.index) > 0.0;
-    }
-
-    float3 sample(uint k)
-    {
-        return centre + local_to_world(radius * disc_point(k, CUT_SAMPLES), axis);
+        found = distance(own.placed.xyz, other.placed.xyz) > abs(own.placed.w - other.placed.w) && volume_of(other.index) > 0.0;
     }
 
     // Whether the two cells share a face at the disc's sample `pos`: no third sphere is
@@ -427,20 +384,20 @@ void measure_faces(uint3 thread: SV_DispatchThreadID)
         Disc disc = Disc(own, n);
         uint samples = 0;
         for (uint k = 0; k < CUT_SAMPLES && disc.found; k++)
-            samples |= disc.shared(own, disc.sample(k)) ? 1u << k : 0;
+            samples |= disc.shared(own, disc.face.sample(k)) ? 1u << k : 0;
         // A face needs two samples.
         if (countbits(samples) < 2)
             continue;
-        float weight = PI * disc.radius * disc.radius / float(CUT_SAMPLES);
+        float weight = disc.face.weight();
         float jump = JUMP_WEIGHT * weight * float(countbits(samples)) / min(volume, volume_of(disc.other.index));
         for (uint k = 0; k < CUT_SAMPLES; k++)
         {
             if ((samples >> k & 1) == 0)
                 continue;
-            Monomials tested = Monomials(disc.sample(k) - own.placed.xyz);
+            Monomials tested = Monomials(disc.face.sample(k) - own.placed.xyz);
             for (uint column = 0; column < BASIS; column++)
             {
-                float kept = diffusion * weight * (jump * tested.value[column] - 0.5 * dot(tested.slope[column], disc.normal));
+                float kept = diffusion * weight * (jump * tested.value[column] - 0.5 * dot(tested.slope[column], disc.face.normal));
                 for (uint row = 0; row < BASIS; row++)
                     block[BASIS * row + column] += tested.value[row] * kept;
             }

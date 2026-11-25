@@ -161,10 +161,12 @@ asked of the lists are timed in `docs/research/20261124_3-brick-sky.md`.
 
 ## Where it stands
 
-- **Built and checked against the model:** the lists, and the cells: neighbours,
-  volumes, faces, exposed points and their rays, each cell's equations solved, and
-  what the frame's sun and sky give them (`docs/research/20261124_5-sphere-light-cells.md`).
-  The bench's `sphere_light` makes them each frame; nothing reads them.
+- **Built and checked against the model:** the lists; the cells: neighbours, volumes,
+  faces, exposed points and their rays, each cell's equations solved, and what the
+  frame's sun and sky give them (`docs/research/20261124_5-sphere-light-cells.md`);
+  the solve by weighted sweeps; and a march that reads it, with the sun's correction
+  and the forward series (`docs/research/20261125-sphere-light-on-screen.md`). The
+  bench's `sphere_light` puts it in place of the octaves.
 - **Differs from the proposal:**
   - A face is kept as the samples its two cells share and the weight of the jump, 12
     bytes, for a sweep to sum again, not as a matrix of 400.
@@ -173,5 +175,8 @@ asked of the lists are timed in `docs/research/20261124_3-brick-sky.md`.
   - A ray is followed as far as a setting, 2 km, and sees the sky past it.
   - The sun's deposit walks the voxels from node to node of a line, assuming no cloud
     between.
-- **Not built:** fewer far spheres (point 3), without which the rays alone take 24 ms
-  on 1,024 clouds; the solve (5); the fluence in the bricks (6); the march's read.
+  - The march reads the fluence at each step from the spheres its brick's cells list,
+    and walks the voxels both ways along the sun for the correction: point 6, the
+    fluence in the bricks, is not built, and the march costs twice the octaves'.
+- **Not built:** fewer far spheres (point 3), without which the rays take 25 ms and
+  the sweeps 12 on 1,024 clouds; the fluence in the bricks (6).

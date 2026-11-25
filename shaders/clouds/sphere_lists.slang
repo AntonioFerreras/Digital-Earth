@@ -8,6 +8,7 @@
 
 module sphere_lists;
 
+import clouds.bench_frame;
 import clouds.brick_map;
 import shared.uniforms;
 
@@ -39,6 +40,13 @@ public static const float FADE_HALF = 0.5 / float(BRICK_VOXELS);
 public float sphere_reach(float4 sphere, float2 band, float edge)
 {
     return sphere.w + band.y + FADE_HALF * edge;
+}
+
+// As far from its centre as a sphere is listed: past its cloud, with the sphere light
+// on, by the transport mean free path within which the light's reads blend spheres.
+public float list_reach(float4 sphere, float2 band, float edge)
+{
+    return sphere_reach(sphere, band, edge) + ((bench.options.z & CLOUD_BENCH_SPHERE_LIGHT) != 0 ? 1.0 / graph_transport() : 0.0);
 }
 
 // The bricks of `cascade` that the cascade before covers, from `low` up to `high`:

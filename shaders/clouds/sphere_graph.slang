@@ -29,6 +29,8 @@ module sphere_graph;
 
 import atmosphere.phase;
 import clouds.bench_frame;
+import common.constants;
+import common.geometry;
 import shared.uniforms;
 
 public ConstantBuffer<SphereGraphUniforms> graph;
@@ -92,9 +94,63 @@ public static const uint COUNTER_NEIGHBOUR_SPILLS = 1;
 public static const uint COUNTER_EXCHANGE_SPILLS = 2;
 public static const uint COUNTERS = 3;
 
-// The transport extinction at unit density, per bench unit, which the solve takes the
-// whole cloud to have.
-public float graph_transport()
+// The samples of the disc where two spheres' surfaces meet.
+public static const uint CUT_SAMPLES = 7;
+public static const float GOLDEN_ANGLE = PI * (3.0 - sqrt(5.0));
+
+// Point `k` of `count` spread evenly over the unit disc, in the plane square to z.
+public float3 disc_point(uint k, uint count)
 {
-    return (1.0 - cloud_phase_mean_cosine(true)) * bench.medium.x * bench.origin.w;
+    float radius = sqrt((float(k) + 0.5) / float(count));
+    return float3(radius * cos(float(k) * GOLDEN_ANGLE), radius * sin(float(k) * GOLDEN_ANGLE), 0.0);
 }
+
+// The monomials at the offset `d` from a cell's site, and their gradients there.
+public struct Monomials
+{
+    public float value[GRAPH_BASIS];
+    public float3 slope[GRAPH_BASIS];
+
+    public __init(float3 d)
+    {
+        value = { 1.0, d.x, d.y, d.z, d.x * d.x, d.y * d.y, d.z * d.z, d.x * d.y, d.y * d.z, d.z * d.x };
+        slope = { float3(0.0), float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, 0.0, 1.0), float3(2.0 * d.x, 0.0, 0.0),
+                  float3(0.0, 2.0 * d.y, 0.0), float3(0.0, 0.0, 2.0 * d.z), float3(d.y, d.x, 0.0), float3(0.0, d.z, d.y), float3(d.z, 0.0, d.x) };
+    }
+};
+
+// The disc where the surface of the pool's sphere `other_index` meets that of `index`,
+// on the plane of equal power distance, which holds the face the two cells share.
+public struct FaceDisc
+{
+    public float3 centre;
+    // Out of `index`'s cell.
+    public float3 normal;
+    // The samples are laid out about the normal out of the first of the two spheres, so
+    // that both sides find the same ones.
+    float3 axis;
+    public float radius;
+
+    public __init(float4 own, uint index, float4 other, uint other_index)
+    {
+        float3 between = other.xyz - own.xyz;
+        float apart = length(between);
+        normal = between / apart;
+        axis = index < other_index ? normal : -normal;
+        float plane = (apart * apart + own.w * own.w - other.w * other.w) / (2.0 * apart);
+        centre = own.xyz + plane * normal;
+        radius = sqrt(max(own.w * own.w - plane * plane, 0.0));
+    }
+
+    public float3 sample(uint k)
+    {
+        return centre + local_to_world(radius * disc_point(k, CUT_SAMPLES), axis);
+    }
+
+    // The area of the disc a sample stands for.
+    public float weight()
+    {
+        return PI * radius * radius / float(CUT_SAMPLES);
+    }
+};
+

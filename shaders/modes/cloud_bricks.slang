@@ -105,7 +105,7 @@ void sphere_cells<P : ICellPass>(uint index)
     float2 band = sphere_bands[index];
     for (uint cascade = 0; cascade < bricks.size.y; cascade++)
     {
-        float reach = sphere_reach(sphere, band, brick_edge(cascade));
+        float reach = list_reach(sphere, band, brick_edge(cascade));
         uint level = list_level(cascade, reach);
         float edge = brick_edge(cascade) * float(1u << level);
         float3 centre = sphere.xyz - bricks.corners[cascade].xyz;

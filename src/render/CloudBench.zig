@@ -36,6 +36,8 @@ kernel: ModeKernel,
 resolve_globals: Globals,
 reference: Kernel,
 approximation: Kernel,
+/// The approximation lit by the sphere light.
+sphere_light: Kernel,
 preview: Kernel,
 sky_bake: Kernel,
 sky_view_bake: Kernel,
@@ -45,6 +47,7 @@ spheres: Spheres,
 bricks: BrickMap,
 /// The sphere light's cells, null until a frame first asks for them: they are large.
 graph: ?SphereGraph,
+graph_placeholder: SphereGraph.Placeholder,
 /// The billows that displace the spheres' surfaces.
 billows: Billows,
 sky: gpu.Texture,
@@ -271,6 +274,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer reference.deinit();
     const approximation: Kernel = try .init(device, "modes/cloud_bench", "approximation_main", &.{});
     errdefer approximation.deinit();
+    const sphere_light: Kernel = try .init(device, "modes/cloud_bench", "sphere_light_main", &.{});
+    errdefer sphere_light.deinit();
     const preview: Kernel = try .init(device, "modes/cloud_bench", "preview_main", &.{});
     errdefer preview.deinit();
     const sky_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sky", &.{});
@@ -283,6 +288,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer spheres.deinit();
     const bricks: BrickMap = try .init(device, brick_settings);
     errdefer bricks.deinit();
+    const graph_placeholder: SphereGraph.Placeholder = try .init(device);
+    errdefer graph_placeholder.deinit();
     const billows: Billows = try .init(gpa, device);
     errdefer billows.deinit();
     const atmosphere: MultipleScatteringLut = try .init(device);
@@ -336,6 +343,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .resolve_globals = try .find(kernel.kernel),
         .reference = reference,
         .approximation = approximation,
+        .sphere_light = sphere_light,
         .preview = preview,
         .sky_bake = sky_bake,
         .sky_view_bake = sky_view_bake,
@@ -343,6 +351,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .spheres = spheres,
         .bricks = bricks,
         .graph = null,
+        .graph_placeholder = graph_placeholder,
         .billows = billows,
         .sky = sky,
         .sun = sun,
@@ -369,6 +378,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sun.deinit();
     mode.sky.deinit();
     mode.billows.deinit();
+    mode.graph_placeholder.deinit();
     if (mode.graph) |graph| graph.deinit();
     mode.bricks.deinit();
     mode.spheres.deinit();
@@ -376,6 +386,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky_view_bake.deinit();
     mode.sky_bake.deinit();
     mode.preview.deinit();
+    mode.sphere_light.deinit();
     mode.approximation.deinit();
     mode.reference.deinit();
     mode.kernel.deinit();
@@ -451,7 +462,9 @@ pub fn record(
             error.LayoutMismatch => @panic("the sphere light's cells do not match their shaders"),
             else => |other| return other,
         };
-        try mode.graph.?.build(run, mode.spheres.poolThreads(), frame.cloud_bench.march[1]);
+        const graph = &mode.graph.?;
+        try graph.build(run, mode.spheres.poolThreads(), frame.cloud_bench.march[1]);
+        try graph.solve(run, mode.spheres.poolThreads(), @intFromFloat(frame.cloud_bench.march[2]), frame.cloud_bench.march[3]);
     }
 
     const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
@@ -480,7 +493,9 @@ pub fn record(
     }
     if (view != .reference) {
         bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
-        try mode.dispatch(mode.approximation, command_list, shared, &bench_frame, pixel_groups);
+        // The sphere light stands in for the octaves, which one bounce has none of.
+        const lit = if (flags.sphere_light and frame.cloud_bench.options[1] > 1) mode.sphere_light else mode.approximation;
+        try mode.dispatch(lit, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, "march");
         accumulations.approximation_samples += 1;
     }
@@ -568,7 +583,7 @@ fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, b
         if (kernel.globals.bricks.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.bricks.resource(global) });
     }
     inline for (comptime std.enums.values(SphereGraph.Global)) |global| {
-        if (kernel.globals.graph.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.graph.?.resource(global) });
+        if (kernel.globals.graph.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = if (mode.graph) |*graph| graph.resource(global) else mode.graph_placeholder.resource(global) });
     }
     inline for (comptime std.enums.values(Billows.Global)) |global| {
         if (kernel.globals.billows.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.billows.resource(global) });

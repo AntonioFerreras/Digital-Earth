@@ -321,11 +321,11 @@ def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray
     return value, slope
 
 
-def solved(inverse, deposit, faces, exchanges, exposed) -> tuple[np.ndarray, np.ndarray]:
-    """The converged sun's numbers of cells given per cell its inverse (BASIS, BASIS), its deposit, its faces as (cell
-    beyond, coupling), its exchanges as (cell the light leaves, what that light gives its equations, its share of the
-    light arriving), and its exposed points' count and their monomials' sum: the coefficients (cells, BASIS) and the
-    light leaving each."""
+def operators(inverse, deposit, faces, exchanges, exposed) -> tuple:
+    """A sweep of the sun's numbers as z -> T z + c, z the cells' coefficients and then the light leaving each, given
+    per cell its inverse (BASIS, BASIS), its deposit, its faces as (cell beyond, coupling), its exchanges as (cell the
+    light leaves, what that light gives its equations, its share of the light arriving), and its exposed points' count
+    and their monomials' sum."""
     m = len(inverse)
     cat = lambda parts: np.concatenate(parts) if parts else np.zeros(0)
     rows, cols, vals, grows, gcols, gvals, mrows, mcols, mvals, hrows, hcols, hvals = ([] for _ in range(12))
@@ -345,8 +345,27 @@ def solved(inverse, deposit, faces, exchanges, exposed) -> tuple[np.ndarray, np.
     S = sp.block_diag(list(inverse), format="csr")
     T = sp.bmat([[S @ F, S @ G], [H @ S @ F, H @ S @ G - M]], format="csc")
     first = S @ deposit.ravel()
-    z = spla.spsolve(sp.identity(T.shape[0], format="csc") - T, np.concatenate([first, H @ first]))
+    return T, np.concatenate([first, H @ first])
+
+
+def numbers(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The cells' coefficients (cells, BASIS) and the light leaving each, of a sweep's z."""
+    m = len(z) // (BASIS + 1)
     return z[: m * BASIS].reshape(m, BASIS), z[m * BASIS :]
+
+
+def converged(T, c: np.ndarray) -> np.ndarray:
+    return spla.spsolve(sp.identity(T.shape[0], format="csc") - T, c)
+
+
+def weighted(T, c: np.ndarray, sweeps: int, radius: float) -> np.ndarray:
+    """`sweeps` sweeps from nothing, each weighted with the one before it by Chebyshev's recurrence for eigenvalues
+    within `radius` of zero, as src/render/clouds/SphereGraph.zig's `solve` runs them."""
+    before, z, weight = np.zeros(len(c)), np.zeros(len(c)), 1.0
+    for done in range(sweeps):
+        weight = 1.0 if done == 0 else 1.0 / (1.0 - 0.5 * radius**2) if done == 1 else 1.0 / (1.0 - 0.25 * radius**2 * weight)
+        before, z = z, weight * (T @ z + c - before) + before
+    return z
 
 
 def model_parts(geo: dict) -> tuple:
@@ -370,6 +389,8 @@ def main() -> None:
     parser.add_argument("--azimuth", type=float, required=True, help="degrees")
     parser.add_argument("--extinction", type=float, required=True, help="per metre")
     parser.add_argument("--reach", type=float, default=2000.0, help="the config's sphere_light_reach_m")
+    parser.add_argument("--sweeps", type=int, default=16, help="the config's sphere_light_sweeps")
+    parser.add_argument("--radius", type=float, default=0.95, help="the config's sphere_light_radius")
     args = parser.parse_args()
     raw = args.dump.read_bytes()
     places, neighbour_count = (int(v) for v in np.frombuffer(raw[:8], "<u4"))
@@ -387,6 +408,7 @@ def main() -> None:
     cells = part("<f4", 4 * CELL_VALUES * places).reshape(places, CELL_VALUES, 4).astype(np.float64)
     slots = part("<f4", EXCHANGES_MAX * EXCHANGE_VALUES * places).reshape(places, EXCHANGES_MAX, EXCHANGE_VALUES)
     given = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
+    solution = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
     assert at == len(raw)
 
     grown = np.nonzero(placed[:, 3] > 0.0)[0]
@@ -448,14 +470,21 @@ def main() -> None:
     deposit = np.concatenate([given[grown, :4, 0], given[grown, 5, :3], given[grown, 6, :3]], 1)
     print(f"the sun's deposit: value {relative(deposit[:, 0], geo['deposit'][:, 0]):.2e}, all monomials {relative(deposit, geo['deposit']):.2e}")
 
-    want_u, want_leaving = solved(*model_parts(geo))
+    want_u, want_leaving = numbers(converged(*operators(*model_parts(geo))))
     lit = valid & (want_u[:, 0] > 0)
+    off = lambda u, leaving: (relative((geo["volume"] * u[:, 0])[lit], (geo["volume"] * want_u[:, 0])[lit]), relative(leaving[lit], want_leaving[lit]))
     for label, parts in (("the dump's cells, the rebuild's deposit", (inverse, geo["deposit"], faces, exchanges, exposed)),
                          ("the dump's cells and deposit", (inverse, deposit, faces, exchanges, exposed))):
-        u, leaving = solved(*parts)
-        print(f"converged, {label}: the cells' values off by {relative((geo['volume'] * u[:, 0])[lit], (geo['volume'] * want_u[:, 0])[lit]):.2e} summed by volume, "
-              f"the light leaving by {relative(leaving[lit], want_leaving[lit]):.2e}")
-
+        T, c = operators(*parts)
+        print("converged, %s: the cells' values off the rebuild's by %.2e summed by volume, the light leaving by %.2e" % (label, *off(*numbers(converged(T, c)))))
+    # The frame's own sweeps: the dump's numbers against the same sweeps of its cells here, and against converged.
+    swept_u = np.concatenate([solution[grown, :4, 0], solution[grown, 5, :3], solution[grown, 6, :3]], 1)
+    swept_leaving = solution[grown, 4, 0]
+    same_u, same_leaving = numbers(weighted(T, c, args.sweeps, args.radius))
+    final_u, final_leaving = numbers(converged(T, c))
+    print(f"the dump's numbers after its {args.sweeps} sweeps: off the same sweeps here by {relative(swept_u[lit], same_u[lit]):.2e}, the light leaving by "
+          f"{relative(swept_leaving[lit], same_leaving[lit]):.2e}; off its cells' converged values by "
+          f"{relative((geo['volume'] * swept_u[:, 0])[lit], (geo['volume'] * final_u[:, 0])[lit]):.2e} summed by volume")
 
 if __name__ == "__main__":
     main()

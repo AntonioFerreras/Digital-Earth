@@ -153,9 +153,13 @@ pub const CloudBench = struct {
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
-    /// Makes the sphere light's cells each frame (shaders/clouds/sphere_graph.slang).
-    /// Nothing reads them yet.
+    /// Lights the approximation by the sphere light (shaders/clouds/sphere_graph.slang),
+    /// its cells made and solved each frame, in place of the octaves.
     sphere_light: bool = false,
+    /// The sweeps of its solve, from nothing each frame, and the radius their weights
+    /// take the sweep's eigenvalues to lie within.
+    sphere_light_sweeps: u32 = 16,
+    sphere_light_radius: f64 = 0.95,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
@@ -181,6 +185,8 @@ pub const CloudBench = struct {
     /// `sky_side` at most: the square's clouds fill the sphere pool's blocks
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const sky_side_max = 45;
+    /// The most sweeps the panel offers of the sphere light's solve.
+    pub const sphere_light_sweeps_max = 64;
     /// The panel's `sky_wind_m_s` at most, a gale's.
     pub const sky_wind_max_m_s = 30;
 
@@ -259,7 +265,7 @@ pub const CloudBench = struct {
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
             .centre = @splat(0),
-            .march = .{ @floatCast(bench.view_steps), @floatCast(bench.sphere_light_reach_m / metres_per_unit), 0, 0 },
+            .march = .{ @floatCast(bench.view_steps), @floatCast(bench.sphere_light_reach_m / metres_per_unit), @floatFromInt(bench.sphere_light_sweeps), @floatCast(bench.sphere_light_radius) },
             .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
             .samples = @splat(0),
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },

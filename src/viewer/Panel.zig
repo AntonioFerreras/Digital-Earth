@@ -327,6 +327,12 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         slider("octave contribution", &bench.octave_contribution, ranges.bench_octave_contribution);
         slider("octave eccentricity", &bench.octave_eccentricity, ranges.bench_octave_eccentricity);
     }
+    _ = c.ImGui_Checkbox("sphere light", &bench.sphere_light);
+    {
+        const sweeps_min: u32 = 1;
+        const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
+        _ = c.ImGui_SliderScalarEx("sphere light sweeps", c.ImGuiDataType_U32, &bench.sphere_light_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    }
     if (c.ImGui_Button("reset cloud bench")) bench.* = .{};
 }
 

@@ -1,7 +1,8 @@
-//! The sphere light's cells on the GPU (shaders/clouds/sphere_graph.slang), a cell to a
-//! place of the sphere pool: shaders/modes/cloud_cells.slang's kernels measure them
-//! anew each frame from the frame's spheres, their lists and the bricks (`build`).
-//! Nothing of a frame's cells outlives it.
+//! The sphere light on the GPU (shaders/clouds/sphere_graph.slang), a cell to a place
+//! of the sphere pool: shaders/modes/cloud_cells.slang's kernels measure the cells
+//! anew each frame from the frame's spheres, their lists and the bricks (`build`), and
+//! shaders/modes/cloud_light.slang's solve them from nothing (`solve`). Nothing of a
+//! frame's light outlives it but the tables every cloud shares.
 
 const SphereGraph = @This();
 
@@ -17,6 +18,16 @@ shared: uniforms.SphereGraphUniforms,
 buffers: [buffer_layouts.len]gpu.Buffer,
 /// The kernels that make the cells, in `steps`' order.
 kernels: [steps.len]CloudBench.Kernel,
+/// The cells' numbers, twice: a sweep reads `latest` and replaces the other.
+solution: [2]gpu.Buffer,
+latest: u1,
+clear: CloudBench.Kernel,
+sweep: CloudBench.Kernel,
+/// The sun's correction and the forward series (shaders/clouds/sphere_light.slang).
+sun_table: gpu.Texture,
+series: gpu.Texture,
+series_bake: CloudBench.Kernel,
+series_baked: bool,
 
 /// The places of the sphere pool, a cell each.
 const places = Spheres.clouds_max * Spheres.cloud_spheres_max;
@@ -51,6 +62,17 @@ const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_gro
     .{ .entry = "gather_deposits", .over = .sphere_groups, .lap = "cells: deposits" },
 };
 
+/// TABLE_NODES in shaders/clouds/sphere_light.slang.
+const table_nodes = 24;
+/// The sun's correction, slope-major, as python/clouds/sphere_graph_table.py writes it.
+const sun_table_values = @embedFile("sphere_light_sun_table.f16");
+/// The forward series' texels over the optical depth and the angle.
+const series_size = [2]u32{ 256, 128 };
+
+comptime {
+    std.debug.assert(sun_table_values.len == table_nodes * table_nodes * table_nodes * table_nodes * @sizeOf(f16));
+}
+
 pub const Settings = struct {
     /// The neighbours the pool of them has room for, over all spheres.
     neighbours: u32,
@@ -61,13 +83,23 @@ pub const Settings = struct {
 pub const Global = enum {
     graph,
     graph_counters_target,
+    graph_ranges,
     graph_ranges_target,
+    graph_neighbours,
     graph_neighbours_target,
+    graph_cells,
     graph_cells_target,
     graph_blocks,
     graph_sums,
+    graph_exchanges,
     graph_exchanges_target,
+    graph_given,
     graph_given_target,
+    graph_solution,
+    graph_solution_target,
+    graph_sun_table,
+    graph_series,
+    graph_series_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -114,10 +146,68 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         kernel.* = try .init(device, "modes/cloud_cells", step.entry, &.{});
         compiled += 1;
     }
-    return .{ .shared = .{ .capacities = .{ settings.neighbours, 0, 0, 0 }, .reach = @splat(0) }, .buffers = buffers, .kernels = kernels };
+    var solution: [2]gpu.Buffer = undefined;
+    var solutions: usize = 0;
+    errdefer for (solution[0..solutions]) |held| held.deinit();
+    for (&solution) |*held| {
+        held.* = try .init(device, .{
+            .size = @as(u64, places) * unknowns * @sizeOf([4]f32),
+            .element_size = @sizeOf([4]f32),
+            .usage = .{ .shader_resource = true, .unordered_access = true, .copy_source = true },
+            .memory = .device,
+            .label = "graph_solution",
+        }, null);
+        solutions += 1;
+    }
+    const clear: CloudBench.Kernel = try .init(device, "modes/cloud_light", "clear_solution", &.{});
+    errdefer clear.deinit();
+    const sweep: CloudBench.Kernel = try .init(device, "modes/cloud_light", "sweep", &.{});
+    errdefer sweep.deinit();
+    const series_bake: CloudBench.Kernel = try .init(device, "modes/cloud_light", "bake_series", &.{});
+    errdefer series_bake.deinit();
+    const table_size = [3]u32{ table_nodes, table_nodes, table_nodes * table_nodes };
+    const sun_table: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .r16_float,
+        .width = table_size[0],
+        .height = table_size[1],
+        .depth_or_layers = table_size[2],
+        .usage = .{ .shader_resource = true, .copy_destination = true },
+        .label = "sphere light sun table",
+    });
+    errdefer sun_table.deinit();
+    try sun_table.upload(device, .{ .x = 0, .y = 0, .z = 0, .width = table_size[0], .height = table_size[1], .depth = table_size[2] }, sun_table_values, table_size[0] * @sizeOf(f16));
+    const series: gpu.Texture = try .init(device, .{
+        .kind = .@"2d",
+        .format = .r32_float,
+        .width = series_size[0],
+        .height = series_size[1],
+        .depth_or_layers = 1,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "sphere light series",
+    });
+    return .{
+        .shared = .{ .capacities = .{ settings.neighbours, 0, 0, 0 }, .reach = @splat(0) },
+        .buffers = buffers,
+        .kernels = kernels,
+        .solution = solution,
+        .latest = 0,
+        .clear = clear,
+        .sweep = sweep,
+        .sun_table = sun_table,
+        .series = series,
+        .series_bake = series_bake,
+        .series_baked = false,
+    };
 }
 
 pub fn deinit(graph: SphereGraph) void {
+    graph.series.deinit();
+    graph.sun_table.deinit();
+    graph.series_bake.deinit();
+    graph.sweep.deinit();
+    graph.clear.deinit();
+    for (graph.solution) |held| held.deinit();
     for (graph.kernels) |kernel| kernel.deinit();
     for (graph.buffers) |held| held.deinit();
 }
@@ -137,6 +227,76 @@ pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach:
     }
 }
 
+/// Solves the cells `build` made, from nothing: `sweeps` sweeps, each weighted with the
+/// one before it by Chebyshev's recurrence for an iteration whose eigenvalues lie
+/// within `radius` of zero.
+pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32) gpu.Error!void {
+    if (pool_threads == 0) return;
+    if (!graph.series_baked) {
+        try run.dispatch(graph.series_bake, graph.series_bake.groups(.{ series_size[0], series_size[1], 1 }));
+        graph.series_baked = true;
+        try run.lap("light: series");
+    }
+    for (0..2) |_| {
+        try run.dispatch(graph.clear, graph.clear.groups(Spheres.rows(@as(u64, pool_threads) * unknowns)));
+        graph.latest ^= 1;
+    }
+    var weight: f32 = 1;
+    for (0..sweeps) |done| {
+        weight = switch (done) {
+            0 => 1,
+            1 => 1 / (1 - 0.5 * radius * radius),
+            else => 1 / (1 - 0.25 * radius * radius * weight),
+        };
+        graph.shared.reach[1] = weight;
+        try run.dispatch(graph.sweep, graph.sweep.groups(Spheres.rows(pool_threads)));
+        graph.latest ^= 1;
+    }
+    try run.lap("light: sweeps");
+}
+
+/// What a kernel that declares the light's globals binds while no frame has asked for
+/// the light: a kernel declares every global of the modules it imports, read or not.
+pub const Placeholder = struct {
+    shared: uniforms.SphereGraphUniforms,
+    words: gpu.Buffer,
+    vectors: gpu.Buffer,
+    table: gpu.Texture,
+    series: gpu.Texture,
+
+    pub fn init(device: gpu.Device) gpu.Error!Placeholder {
+        const words = try initElement(device, @sizeOf(u32));
+        errdefer words.deinit();
+        const vectors = try initElement(device, @sizeOf([4]f32));
+        errdefer vectors.deinit();
+        const table: gpu.Texture = try .init(device, .{ .kind = .@"3d", .format = .r16_float, .width = 1, .height = 1, .depth_or_layers = 1, .usage = .{ .shader_resource = true }, .label = "sphere light sun table placeholder" });
+        errdefer table.deinit();
+        const series: gpu.Texture = try .init(device, .{ .kind = .@"2d", .format = .r32_float, .width = 1, .height = 1, .depth_or_layers = 1, .usage = .{ .shader_resource = true, .unordered_access = true }, .label = "sphere light series placeholder" });
+        return .{ .shared = .{ .capacities = @splat(0), .reach = @splat(0) }, .words = words, .vectors = vectors, .table = table, .series = series };
+    }
+
+    fn initElement(device: gpu.Device, size: u32) gpu.Error!gpu.Buffer {
+        return .init(device, .{ .size = size, .element_size = size, .usage = .{ .shader_resource = true, .unordered_access = true }, .memory = .device, .label = "sphere light placeholder" }, null);
+    }
+
+    pub fn deinit(placeholder: Placeholder) void {
+        placeholder.series.deinit();
+        placeholder.table.deinit();
+        placeholder.vectors.deinit();
+        placeholder.words.deinit();
+    }
+
+    pub fn resource(placeholder: *const Placeholder, global: Global) gpu.CommandList.Binding.Resource {
+        return switch (global) {
+            .graph => .{ .data = std.mem.asBytes(&placeholder.shared) },
+            .graph_cells, .graph_cells_target, .graph_given, .graph_given_target, .graph_solution, .graph_solution_target => .{ .buffer = placeholder.vectors },
+            .graph_sun_table => .{ .texture = placeholder.table },
+            .graph_series, .graph_series_target => .{ .texture = placeholder.series },
+            else => .{ .buffer = placeholder.words },
+        };
+    }
+};
+
 /// What the last frame's cells took of their pools, as the shaders' counters hold it:
 /// the neighbours, the spheres the neighbours' pool had no room for, and the cells
 /// whose exchanges had no slot left.
@@ -154,9 +314,9 @@ pub fn usage(graph: *const SphereGraph, device: gpu.Device) gpu.Error!Usage {
 }
 
 /// Writes the last frame's cells of the pool's first `pool_threads` places to `path`,
-/// for python/clouds/sphere_graph_check.py: the places' count and the neighbours',
-/// then `spheres` and every buffer of the cells that a sweep reads, each whole for
-/// those places.
+/// for python/clouds/sphere_graph_solve.py: the places' count and the neighbours',
+/// then `spheres`, every buffer of the cells that a sweep reads and the numbers the
+/// frame's sweeps left, each whole for those places.
 pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, device: gpu.Device, spheres: gpu.Buffer, pool_threads: u32) !void {
     try device.waitIdle();
     const taken = try graph.usage(device);
@@ -171,6 +331,7 @@ pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: 
         .{ .source = graph.buffer(.graph_cells_target), .size = @as(u64, pool_threads) * cell_values * @sizeOf([4]f32) },
         .{ .source = graph.buffer(.graph_exchanges_target), .size = @as(u64, pool_threads) * exchanges_max * exchange_values * @sizeOf(f32) },
         .{ .source = graph.buffer(.graph_given_target), .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
+        .{ .source = graph.solution[graph.latest], .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
     };
     for (parts) |part| {
         const start = bytes.items.len;
@@ -180,16 +341,25 @@ pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: 
     try dir.writeFile(io, .{ .sub_path = path, .data = bytes.items });
 }
 
-fn buffer(graph: *const SphereGraph, global: Global) gpu.Buffer {
+fn buffer(graph: *const SphereGraph, comptime global: Global) gpu.Buffer {
     return inline for (buffer_layouts, 0..) |layout, index| {
         if (layout.global == global) break graph.buffers[index];
-    } else unreachable;
+    } else @compileError("no buffer of the cells is declared as " ++ @tagName(global));
 }
 
 /// What `global` binds.
 pub fn resource(graph: *const SphereGraph, global: Global) gpu.CommandList.Binding.Resource {
     return switch (global) {
         .graph => .{ .data = std.mem.asBytes(&graph.shared) },
+        .graph_ranges => .{ .buffer = graph.buffer(.graph_ranges_target) },
+        .graph_neighbours => .{ .buffer = graph.buffer(.graph_neighbours_target) },
+        .graph_cells => .{ .buffer = graph.buffer(.graph_cells_target) },
+        .graph_exchanges => .{ .buffer = graph.buffer(.graph_exchanges_target) },
+        .graph_given => .{ .buffer = graph.buffer(.graph_given_target) },
+        .graph_solution => .{ .buffer = graph.solution[graph.latest] },
+        .graph_solution_target => .{ .buffer = graph.solution[graph.latest ^ 1] },
+        .graph_sun_table => .{ .texture = graph.sun_table },
+        .graph_series, .graph_series_target => .{ .texture = graph.series },
         inline else => |held| .{ .buffer = graph.buffer(held) },
     };
 }
