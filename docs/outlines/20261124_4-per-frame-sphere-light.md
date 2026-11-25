@@ -38,47 +38,70 @@ For 126,000 spheres, from nothing, as it was built (RTX 4090,
 
 About 800 ms, for a budget of about 7.
 
+## The rule
+
+Decided 2026-11-24: clouds exist only where shapes are generated. What generation
+leaves is one collection of spheres, and everything after it, the bricks' fill and
+the light, asks only of spheres near a place. A cumulus of a hundred spheres, a
+cumulonimbus of thousands and a deck that runs to the horizon are then the same
+case.
+
+A sphere carries what the steps after need of it: its centre and radius, the sphere
+it grew on, and the frame its billows are read in (their seed, scale and turn),
+which is all that is left of its cloud.
+
 ## Proposal
 
-1. **A cloud is solved by itself.** A group of threads to a cloud holds its spheres
-   in shared memory, as the growth and the bricks' fill do: neighbours, volumes,
-   faces, exposed points and their rays are all asked of at most 128 spheres, with
-   no list, brick or cascade. Cells of two clouds exchange no light; clouds still
-   shade each other, through the bricks. Measured before: two bodies 5 m apart light
-   each other by 5 to 17%, and reading the other as one mean is 10% off at 5 m, 5%
-   at 100 m, 0.5% at 400 m. A mean a cloud, exchanged between clouds whose boxes
-   are near, can come later.
-2. **Fewer spheres carry light far away.** A cloud's light is solved on the first
-   spheres of its growth, the largest: all of them near, fewer by distance. Measured
-   before on points through the cloud, the solve unchanged and only the read
-   coarser: 62 of 123 spheres 2% rms, 23 spheres 8 to 13%, 13 spheres 18 to 26%. With
-   all within 2 km, 62 to 8 km, 23 to 32 km and 13 past it, a sky of 1,024 clouds
-   has about 18,000 cells for 126,000.
-3. **The sun's chords are walked through the bricks**, not through the smooth
-   spheres: a line's light then passes the billows and the other clouds as they are.
-   64 lines a sphere that carries light.
-4. **The solve starts from nothing every frame.** Sweeps inside the cloud's group,
-   each cell reading the others' newest values, and first on the cloud's largest
-   spheres alone, whose solution starts the rest. How many sweeps that needs for 1%
-   is the second experiment below; block-Jacobi needed 20.
-5. **The fluence is written into the bricks.** After the solve a kernel a brick
+1. **Bricks list spheres, not clouds.** A brick's voxels are read off the spheres
+   that reach it, listed by count, claim and fill as the bricks' slots are claimed
+   now, a list of any length. The four clouds a brick holds at most, the cloud's
+   block of 128 spheres and the clouds' boxes go.
+2. **A grid by size for the light's questions.** A cell's neighbours, whether a
+   point is another sphere's, and what a ray meets are asked of a second
+   structure, since a brick far from the camera is kilometres wide and lists whole
+   clouds: grids of cells, one a class of radius, a cell about as wide as its class's
+   spheres, each sphere listed in the cells of its own class it touches. A question
+   reads a few cells a class. It is built each frame as the bricks' lists are.
+3. **Fewer spheres carry light far away, sphere by sphere.** A sphere carries light
+   where it is large enough on screen; one that does not gives its volume to the
+   sphere it grew on. Measured before on one cloud, the solve unchanged and only
+   the read coarser: 62 of 123 spheres 2% rms, 23 spheres 8 to 13%, 13 spheres 18 to
+   26%. A deck near and far at once is then fine near and coarse far.
+4. **The sun's chords are walked through the bricks**, not through the smooth
+   spheres: a line's light then passes the billows and every other sphere's as they
+   are. 64 lines a sphere that carries light.
+5. **The solve starts from nothing every frame, coarsest spheres first.** Light
+   moves a cell a sweep, so a body many cells across cannot be swept from nothing in
+   a few sweeps at its finest. The radius classes are the levels: the largest
+   spheres are solved first, each finer class starts from the class above. How many
+   sweeps a level that needs is the second experiment below, on a small cloud and
+   on a large body.
+6. **The fluence is written into the bricks.** After the solve a kernel a brick
    writes the blended fluence, the sun's with its correction and the sky's three,
-   at a few points an axis of the brick, into a second pool. The march then reads
-   one filtered fetch a step, with no sphere list, and walks to the sun once a step
-   for the single scattering and the forward series, where `octaves` walks twice.
-   The fluence varies over a transport mean free path, 28 m at 0.2 per metre; a
-   brick is 32 m.
-6. **Fewer samples where the result does not move.** 512 points a volume were shown
+   at a few points an axis of the brick, into a second pool, off the brick's own
+   list of spheres. The march then reads one filtered fetch a step and walks to the
+   sun once a step for the single scattering and the forward series, where
+   `octaves` walks twice. The fluence varies over a transport mean free path, 28 m
+   at 0.2 per metre; a brick near the camera is 32 m.
+7. **Fewer samples where the result does not move.** 512 points a volume were shown
    to be more than needed (128 gave the same error). Rays a cell (768) and samples a
    face (61) were never varied: the first experiment.
+
+What this takes back from the first proposal: a cloud's spheres held in a group's
+shared memory would have made every question a loop over 128 spheres with no
+structure at all. The grid by size is the price of having no clouds, and the lists
+that cost 90 ms on `cloud-cascades` are why it must be measured first; the bricks'
+own lists now take 0.5 ms for 126,000 spheres, built by a group of threads a sphere
+into one cascade each.
 
 ## The frame, as targets
 
 | step | runs over | target, ms |
 | --- | --- | --- |
-| cells: neighbours, volumes, faces, exposed points, rays, inverses | a group a cloud | 3 |
+| spheres into the bricks' lists and the grid by size | a group a sphere | 1 |
+| cells: neighbours, volumes, faces, exposed points, rays, inverses | a thread a cell, through the grid | 3 |
 | sun's chords through the bricks, deposits | a thread a line | 1 |
-| solve from nothing | a group a cloud | 2 |
+| solve from nothing, level by level | a thread a cell | 2 |
 | fluence into the bricks | a group a brick | 1 |
 | march | a pixel | less than now: one walk a step for two |
 
@@ -87,37 +110,42 @@ the density.
 
 ## Before any kernel, in NumPy
 
-`python/clouds/sphere_graph_solve.py` holds the model. On the default cloud, three
-suns, the fluence at 4,000 points against the full build:
+`python/clouds/sphere_graph_solve.py` holds the model. The fluence at points through
+the spheres against the full build, three suns, on the default cloud and on a large
+body made of many of the recipe's clouds grown into each other:
 
 1. **Rays and face samples.** 768 rays a cell down to 96, 61 samples a face down
    to 7.
-2. **Sweeps from nothing.** Block-Jacobi against sweeps that read the newest
-   values, with and without the start from the largest spheres, to 1% and 0.1%.
+2. **Sweeps from nothing.** Block-Jacobi at the finest alone against level by
+   level, to 1% and 0.1%, on both bodies.
 3. **Fluence on a lattice.** Read from points 8, 16 and 32 m apart, filtered,
    against read exactly, at 0.1, 0.2 and 0.4 per metre.
 4. **The correction's two depths** from the bricks' mean densities in place of the
    full march.
 
-Fewer spheres far off (2) is judged in renders at the distance each count would be
-read from, once the kernels run.
+Then, on the device, before the light's kernels: the bricks' lists of spheres in
+place of the clouds' ids, and the grid by size, each timed on the sky and on the
+large body.
 
 ## Decisions asked
 
-1. Clouds solved one by one, no light exchanged between them for now.
-2. Fewer spheres carrying light with distance, at the counts above to start.
-3. The fluence in the bricks, read by one fetch, in place of a read from spheres.
-4. The solve from nothing each frame, its sweeps set by experiment 2.
+1. One collection of spheres after generation; the bricks' fill and the light know
+   no cloud. (Decided.)
+2. A sphere's billows read in a frame it carries, in place of its cloud's record.
+3. Fewer spheres carrying light with distance, sphere by sphere.
+4. The fluence in the bricks, read by one fetch.
+5. The solve from nothing each frame, coarsest first, its sweeps set by experiment.
 
 ## Risks
 
 - **The rays' cost.** They carry the accuracy: dropping the light along a sphere's
-  rays moved a ratio from 1.16 to 0.50. If 768 a cell cannot come down, the cells
-  will not fit 3 ms near the camera.
+  rays moved a ratio from 1.16 to 0.50. They are asked through a structure again,
+  which is what took 264 ms before; if 768 a cell cannot come down, or a ray's walk
+  through the grid is slow, the cells will not fit 3 ms.
+- **Large bodies from nothing.** If level by level does not settle a body
+  kilometres across in a few sweeps, the solve must keep the frame before's
+  answer, which is the saving put off till later.
 - **The fluence under the surface.** A brick that is all cloud has no voxels; it
   needs a slot of fluence where the view can reach it, as with the camera inside a
   cloud.
-- **Shapes that change.** Every number of a cell follows its spheres, so a cloud
-  that changes shape costs what a still one does: nothing here is cheaper for a
-  still cloud.
 - **The backlit rim** is the method's, and stays.
