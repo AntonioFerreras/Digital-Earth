@@ -110,7 +110,7 @@ fn initBuffer(device: gpu.Device, count: u64, comptime Element: type, label: [*:
     return .init(device, .{
         .size = count * @sizeOf(Element),
         .element_size = @sizeOf(Element),
-        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .usage = .{ .shader_resource = true, .unordered_access = true, .copy_source = true },
         .memory = .device,
         .label = label,
     }, null);

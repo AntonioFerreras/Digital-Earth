@@ -21,6 +21,7 @@ const ModeKernel = @import("ModeKernel.zig");
 const MultipleScatteringLut = @import("MultipleScatteringLut.zig");
 const Spheres = @import("clouds/Spheres.zig");
 const BrickMap = @import("clouds/BrickMap.zig");
+const SphereGraph = @import("clouds/SphereGraph.zig");
 const Billows = @import("clouds/Billows.zig");
 const BlueNoise = @import("BlueNoise.zig");
 const GpuLaps = @import("GpuLaps.zig");
@@ -42,6 +43,8 @@ sun_bake: Kernel,
 /// The clouds as each frame makes them, and the bricks of voxels it fills from them.
 spheres: Spheres,
 bricks: BrickMap,
+/// The sphere light's cells, null until a frame first asks for them: they are large.
+graph: ?SphereGraph,
 /// The billows that displace the spheres' surfaces.
 billows: Billows,
 sky: gpu.Texture,
@@ -87,11 +90,13 @@ const Global = enum {
     cloud_shadow_map,
 };
 const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
-const binding_count_max = std.enums.values(Global).len + std.enums.values(Spheres.Global).len + std.enums.values(BrickMap.Global).len + std.enums.values(Billows.Global).len;
+const binding_count_max = std.enums.values(Global).len + std.enums.values(Spheres.Global).len + std.enums.values(BrickMap.Global).len + std.enums.values(SphereGraph.Global).len + std.enums.values(Billows.Global).len;
 
 /// The bricks of voxels: the first cascade's bricks 32 m, so its voxels 4 m, 128
 /// bricks an axis; it reaches 2 km from the camera and the seventh 131 km. The pool
 /// holds 262,144 bricks, and the spheres' lists 4,194,304 words.
+/// The sphere light's neighbours: room for 8 a sphere of the pool's.
+const graph_settings: SphereGraph.Settings = .{ .neighbours = 8 * Spheres.clouds_max * Spheres.cloud_spheres_max };
 const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 3.2, .pool_side = 64, .pool_depth = 64, .list_words = 1 << 22 };
 
 comptime {
@@ -104,6 +109,7 @@ const Globals = struct {
     bench: Params,
     spheres: Spheres.Params,
     bricks: BrickMap.Params,
+    graph: SphereGraph.Params,
     billows: Billows.Params,
 
     fn find(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Globals {
@@ -111,6 +117,7 @@ const Globals = struct {
             .bench = try findParams(kernel),
             .spheres = try Spheres.findParams(kernel),
             .bricks = try BrickMap.findParams(kernel),
+            .graph = try SphereGraph.findParams(kernel),
             .billows = try Billows.findParams(kernel),
         };
     }
@@ -335,6 +342,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .sun_bake = sun_bake,
         .spheres = spheres,
         .bricks = bricks,
+        .graph = null,
         .billows = billows,
         .sky = sky,
         .sun = sun,
@@ -361,6 +369,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sun.deinit();
     mode.sky.deinit();
     mode.billows.deinit();
+    if (mode.graph) |graph| graph.deinit();
     mode.bricks.deinit();
     mode.spheres.deinit();
     mode.sun_bake.deinit();
@@ -436,6 +445,14 @@ pub fn record(
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
     try mode.spheres.make(run);
     try mode.bricks.build(run, mode.spheres.poolThreads());
+    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
+    if (flags.sphere_light) {
+        if (mode.graph == null) mode.graph = SphereGraph.init(shared.device, graph_settings) catch |err| switch (err) {
+            error.LayoutMismatch => @panic("the sphere light's cells do not match their shaders"),
+            else => |other| return other,
+        };
+        try mode.graph.?.build(run, mode.spheres.poolThreads(), frame.cloud_bench.march[1]);
+    }
 
     const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
     const pixel_groups = mode.kernel.kernel.groupCount(.{ size[0], size[1], 1 });
@@ -478,6 +495,20 @@ fn toBench(bench: *const uniforms.CloudBenchUniforms, world: [4]f32) [3]f32 {
     var at: [3]f32 = undefined;
     for (&at, world[0..3], bench.origin[0..3]) |*u, w, origin| u.* = (w - origin) / bench.origin[3];
     return at;
+}
+
+/// What the last frame's cells of the sphere light took of their pools, and the
+/// neighbours' pool's size; null where no frame has made them.
+pub fn graphUsage(mode: *const CloudBench) gpu.Error!?struct { SphereGraph.Usage, u32 } {
+    const graph = &(mode.graph orelse return null);
+    return .{ try graph.usage(mode.device), graph_settings.neighbours };
+}
+
+/// Writes the last frame's cells of the sphere light to `path`, where a frame has made
+/// them.
+pub fn saveGraph(mode: *const CloudBench, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+    const graph = &(mode.graph orelse return error.NoSphereLight);
+    try graph.save(gpa, io, dir, path, mode.device, mode.spheres.spheres, mode.spheres.poolThreads());
 }
 
 /// What the last frame's bricks and lists took of their pools, and the pools' sizes.
@@ -535,6 +566,9 @@ fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, b
     }
     inline for (comptime std.enums.values(BrickMap.Global)) |global| {
         if (kernel.globals.bricks.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.bricks.resource(global) });
+    }
+    inline for (comptime std.enums.values(SphereGraph.Global)) |global| {
+        if (kernel.globals.graph.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.graph.?.resource(global) });
     }
     inline for (comptime std.enums.values(Billows.Global)) |global| {
         if (kernel.globals.billows.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.billows.resource(global) });

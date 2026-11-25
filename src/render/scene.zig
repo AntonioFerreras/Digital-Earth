@@ -153,6 +153,12 @@ pub const CloudBench = struct {
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
+    /// Makes the sphere light's cells each frame (shaders/clouds/sphere_graph.slang).
+    /// Nothing reads them yet.
+    sphere_light: bool = false,
+    /// How far a ray from a cell's exposed surface is followed to the cell it takes
+    /// light from; past it the ray sees the sky.
+    sphere_light_reach_m: f64 = 2000,
     /// The approximation's steps along the view, as a multiple of those its march would
     /// take at MARCH_STEP_VOXELS (modes/cloud_bench.slang): fewer leave the converged
     /// image as it is, the march being jittered, and add a little noise.
@@ -248,12 +254,12 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
             .centre = @splat(0),
-            .march = .{ @floatCast(bench.view_steps), 0, 0, 0 },
+            .march = .{ @floatCast(bench.view_steps), @floatCast(bench.sphere_light_reach_m / metres_per_unit), 0, 0 },
             .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
             .samples = @splat(0),
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },

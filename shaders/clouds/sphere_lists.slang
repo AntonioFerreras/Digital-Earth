@@ -11,6 +11,12 @@ module sphere_lists;
 import clouds.brick_map;
 import shared.uniforms;
 
+// Per cell, where its list starts in `list_spheres`, as `list_start` reads it.
+public StructuredBuffer<uint> list_heads;
+// The lists' pool: a list is its spheres' count, then their places in the sphere
+// pool. The first word is the list of the cells that list nothing.
+public StructuredBuffer<uint> list_spheres;
+
 // A cell is a brick at the first level and a group of GROUP_BRICKS at the last.
 public static const uint LIST_LEVELS = 4;
 
@@ -23,6 +29,30 @@ public uint list_level(uint cascade, float reach)
     while (level + 1 < LIST_LEVELS && float(1u << level) < span)
         level++;
     return level;
+}
+
+// Half the length the surface's density fades over, a voxel's edge, in bricks' edges.
+public static const float FADE_HALF = 0.5 / float(BRICK_VOXELS);
+
+// None of a sphere's cloud lies past this of its centre in a cascade of bricks `edge`
+// wide, the sphere's billows displacing its surface within `band`.
+public float sphere_reach(float4 sphere, float2 band, float edge)
+{
+    return sphere.w + band.y + FADE_HALF * edge;
+}
+
+// The bricks of `cascade` that the cascade before covers, from `low` up to `high`:
+// none for the first.
+public void covered_bricks(uint cascade, out int3 low, out int3 high)
+{
+    int side = int(bricks.size.x);
+    low = side;
+    high = side;
+    if (cascade > 0)
+    {
+        low = int3(round((bricks.corners[cascade - 1].xyz - bricks.corners[cascade].xyz) / brick_edge(cascade)));
+        high = low + side / 2;
+    }
 }
 
 // The cells a cascade has at the levels before `level`.

@@ -85,6 +85,17 @@ public static const uint CLOUD_BENCH_SUN = 1u << 1;
 // The approximation's step phase comes from a blue noise tile over the screen instead
 // of the per-pixel hash (modes/cloud_bench.slang).
 public static const uint CLOUD_BENCH_BLUE_NOISE = 1u << 2;
+// The sphere light's cells are made each frame.
+public static const uint CLOUD_BENCH_SPHERE_LIGHT = 1u << 3;
+
+// The sphere light's cells (clouds/sphere_graph.slang).
+public struct SphereGraphUniforms {
+    // x: the neighbours the pool of them has room for; yzw: unused.
+    public uint4 capacities;
+    // x: how far a ray from a cell's exposed point is followed, bench units, past
+    // which it counts as seeing the sky; yzw: unused.
+    public float4 reach;
+};
 
 // The cloud bench (modes/cloud_bench.slang).
 public struct CloudBenchUniforms {
@@ -100,7 +111,8 @@ public struct CloudBenchUniforms {
     // w: unused.
     public float4 centre;
     // x: the approximation's view steps, as a multiple of those at MARCH_STEP_VOXELS;
-    // yzw: unused.
+    // y: how far the sphere light follows a ray from a cell's exposed point, bench
+    // units; zw: unused.
     public float4 march;
     // x: the view (CLOUD_BENCH_VIEW_*), y: bounces per path, z: CLOUD_BENCH_* flags;
     // w: unused.

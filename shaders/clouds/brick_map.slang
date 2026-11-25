@@ -249,6 +249,12 @@ public struct BrickWalk
         return (word & BRICK_SOLID) != 0;
     }
 
+    // The stretch's brick, where its word is not zero.
+    public uint3 place()
+    {
+        return uint3(brick);
+    }
+
     public bool air()
     {
         return !solid() && (word >> BRICK_SLOT_SHIFT) == 0;

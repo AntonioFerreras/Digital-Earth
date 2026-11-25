@@ -45,7 +45,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     sky: bool = false,
     sun: bool = false,
     blue_noise: bool = false,
-    _: u29 = 0,
+    sphere_light: bool = false,
+    _: u28 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -76,6 +77,11 @@ pub const BillowUniforms = extern struct {
 
 /// BRICK_CASCADES_MAX.
 pub const brick_cascades_max = 8;
+
+pub const SphereGraphUniforms = extern struct {
+    capacities: [4]u32,
+    reach: [4]f32,
+};
 
 pub const BrickMapUniforms = extern struct {
     size: [4]u32,

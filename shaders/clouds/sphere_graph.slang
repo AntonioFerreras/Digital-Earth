@@ -1,0 +1,100 @@
+// The sphere light (docs/research/20261121-sphere-graph-light.md,
+// docs/outlines/20261124_4-per-frame-sphere-light.md): all the light the clouds'
+// spheres scatter towards the view, made anew each frame from the frame's spheres
+// (clouds/sphere_pool.slang).
+//
+// Light that has scattered often diffuses, in a medium rescaled so that a forward
+// scatter counts as none: of the transport extinction sigma' = (1 - g) sigma, with the
+// diffusion constant D = 1 / (3 sigma'). Each sphere owns a cell, the part of its ball
+// nearer to it than to any other sphere by the power distance. A cell carries, per
+// right-hand side, a fluence
+//
+//     phi(x) = value + slope . d + d . second d,   d = x - the sphere's centre,
+//
+// `second` a symmetric matrix that only the sun's light has: its deposit falls off
+// within a transport mean free path of the lit surface, which bends the fluence more
+// than the sky's light does. The right-hand sides are the sun's, per unit of its
+// irradiance, and the sky's in each colour channel. A cell's equations are the
+// diffusion's weak form tested by each of its field's monomials, 1, x, y, z, x^2, y^2,
+// z^2, xy, yz and zx of d: all ten for the sun, the first GRAPH_LINEAR for the sky.
+// They balance the light deposited in the cell against what diffuses through its
+// volume, what passes the faces it shares with the cells of overlapping spheres, and
+// what its exposed surface leaks, half the fluence there, less twice the light
+// arriving there from the sky and from the cells it sees.
+//
+// This module holds what the cells' kernels (modes/cloud_cells.slang) leave of a
+// frame's cells. A cell is found at its sphere's place in the pool.
+
+module sphere_graph;
+
+import atmosphere.phase;
+import clouds.bench_frame;
+import shared.uniforms;
+
+public ConstantBuffer<SphereGraphUniforms> graph;
+
+// The monomials of a cell's field for the sun.
+public static const uint GRAPH_BASIS = 10;
+// Those of its field for the sky.
+public static const uint GRAPH_LINEAR = 4;
+// A cell's rows of numbers. Up to UNKNOWN_LEAVING over the right-hand sides, x the
+// sun's and yzw the sky's red, green and blue: the value and the slope's x, y and z,
+// and at UNKNOWN_LEAVING the mean light leaving the cell's exposed points. Then the
+// sun's field's second order: at UNKNOWN_SQUARE xx, yy and zz, at UNKNOWN_MIXED xy, yz
+// and zx.
+public static const uint GRAPH_UNKNOWNS = 7;
+public static const uint UNKNOWN_LEAVING = GRAPH_LINEAR;
+public static const uint UNKNOWN_SQUARE = 5;
+public static const uint UNKNOWN_MIXED = 6;
+// The sun's numbers in a cell's rows, in their order: one in each up to
+// UNKNOWN_LEAVING, three in each past it.
+public static const uint GRAPH_SUN_NUMBERS = 11;
+// The sky's: one in each row up to UNKNOWN_LEAVING.
+public static const uint GRAPH_SKY_NUMBERS = GRAPH_LINEAR + 1;
+// A matrix's row over the sun's equations: the first GRAPH_LINEAR, then three, then
+// three, an element of a float4 each.
+public static const uint GRAPH_ROW_VALUES = 3;
+
+// A cell's float4s. At CELL_SITE xyz its sphere's centre and w its volume, zero for a
+// cell too small to solve. From CELL_SOLVE a row of GRAPH_ROW_VALUES per number of
+// the sun's: what a unit given to each of its equations gives that number. From
+// CELL_SKY a float4 per number of the sky's, likewise over its equations. At
+// CELL_EXPOSED x one over its exposed points' count, zero for none, and y the area
+// of its sphere's surface a point stands for.
+public static const uint CELL_SITE = 0;
+public static const uint CELL_SOLVE = 1;
+public static const uint CELL_SKY = CELL_SOLVE + GRAPH_SUN_NUMBERS * GRAPH_ROW_VALUES;
+public static const uint CELL_EXPOSED = CELL_SKY + GRAPH_SKY_NUMBERS;
+public static const uint GRAPH_CELL_VALUES = CELL_EXPOSED + 1;
+
+// A sphere's words: the first of the spheres whose balls overlap its own in the
+// neighbours' pool, how many they are, and how many of them are written so far.
+public static const uint RANGE_VALUES = 3;
+// A neighbour's words: its sphere; a bit per sample of the disc the two spheres'
+// surfaces meet in, set where the two cells share a face there; and as a float's bits
+// the weight of the fluence's jump across that face.
+public static const uint NEIGHBOUR_VALUES = 3;
+public static const uint NEIGHBOUR_SAMPLES = 1;
+public static const uint NEIGHBOUR_JUMP = 2;
+
+// The cells a cell's exposed points take light from at most, and a slot's floats: as
+// bits one more than the cell the light leaves, zero for an empty slot; what a unit
+// of light leaving that cell gives each of this cell's equations; and its share of
+// the light arriving at this cell's exposed points.
+public static const uint EXCHANGES_MAX = 32;
+public static const uint EXCHANGE_VALUES = GRAPH_BASIS + 2;
+public static const uint EXCHANGE_SHARE = GRAPH_BASIS + 1;
+
+public static const uint COUNTER_NEIGHBOURS = 0;
+// The spheres the neighbours' pool had no room for, and the cells whose exchanges had
+// no slot left.
+public static const uint COUNTER_NEIGHBOUR_SPILLS = 1;
+public static const uint COUNTER_EXCHANGE_SPILLS = 2;
+public static const uint COUNTERS = 3;
+
+// The transport extinction at unit density, per bench unit, which the solve takes the
+// whole cloud to have.
+public float graph_transport()
+{
+    return (1.0 - cloud_phase_mean_cosine(true)) * bench.medium.x * bench.origin.w;
+}

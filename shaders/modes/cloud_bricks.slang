@@ -88,30 +88,6 @@ interface IBrickPass
     static void rows(uint cascade, uint low, uint high);
 };
 
-// Half the length the surface's density fades over, a voxel's edge, in bricks' edges.
-static const float FADE_HALF = 0.5 / float(BRICK_VOXELS);
-
-// None of a sphere's cloud lies past this of its centre in a cascade of bricks `edge`
-// wide, the sphere's billows displacing its surface within `band`.
-float sphere_reach(float4 sphere, float2 band, float edge)
-{
-    return sphere.w + band.y + FADE_HALF * edge;
-}
-
-// The bricks of `cascade` that the cascade before covers, from `low` up to `high`:
-// none for the first.
-void covered_bricks(uint cascade, out int3 low, out int3 high)
-{
-    int side = int(bricks.size.x);
-    low = side;
-    high = side;
-    if (cascade > 0)
-    {
-        low = int3(round((bricks.corners[cascade - 1].xyz - bricks.corners[cascade].xyz) / brick_edge(cascade)));
-        high = low + side / 2;
-    }
-}
-
 // What a pass does with one of the cells that list a sphere.
 interface ICellPass
 {

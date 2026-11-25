@@ -53,6 +53,9 @@ const usage =
     \\  --clouds-only                  the clouds alone: no air and a black surface
     \\  --bench-view reference|approximation|split|error|coverage|preview
     \\                                 what the cloud_bench mode shows (default: the config's)
+    \\  --out-graph <file>             also the cloud bench's sphere light's cells as the
+    \\                                 last frame left them, for
+    \\                                 python/clouds/sphere_graph_check.py
     \\  --seed <n>                     first frame of the random-number key (default: 0);
     \\                                 renders seeded --spp apart are independent
     \\  --jobs <file.zon>              several images on one renderer: a list of
@@ -105,6 +108,7 @@ const RenderArguments = struct {
     size: [2]u32 = .{ 1920, 1080 },
     sample_count: u32 = 64,
     out_linear_path: ?[]const u8 = null,
+    out_graph_path: ?[]const u8 = null,
     single_scattering: bool = false,
     no_clouds: bool = false,
     clouds_only: bool = false,
@@ -220,6 +224,8 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.out_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--out-linear")) {
             arguments.render.out_linear_path = try nextValue(args, &index);
+        } else if (std.mem.eql(u8, arg, "--out-graph")) {
+            arguments.render.out_graph_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--single-scattering")) {
             arguments.render.single_scattering = true;
         } else if (std.mem.eql(u8, arg, "--no-clouds")) {
@@ -450,6 +456,11 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
                 const taken, const room = try mode.brickUsage();
                 std.debug.print("bricks of voxels: {d} of the pool's {d}; sphere lists: {d} cells of {d}, {d} words of {d}\n", .{ taken.slots, room.slots, taken.list_cells, room.list_cells, taken.list_words, room.list_words });
                 if (taken.brick_spheres > 0) std.debug.print("a brick was reached by {d} spheres, and read from {d}\n", .{ taken.brick_spheres, room.brick_spheres });
+                if (try mode.graphUsage()) |graph| {
+                    const cells, const neighbours_max = graph;
+                    std.debug.print("sphere light: {d} neighbours of {d}; {d} spheres with no room for theirs; {d} cells out of slots for exchanges\n", .{ cells.neighbours, neighbours_max, cells.neighbour_spills, cells.exchange_spills });
+                }
+                if (options.out_graph_path) |path| try mode.saveGraph(gpa, io, .cwd(), path);
             },
             else => {},
         }

@@ -1,21 +1,22 @@
-"""Checks the cloud bench's sphere-graph solve against the same solve in NumPy.
+"""The sphere light's cells and solve in NumPy, and a check of the cloud bench's cells
+against them.
 
-`earth render --out-graph` dumps what the last frame left: the spheres, their
-cells as measured (shaders/modes/cloud_cells.slang), and per cell what the
-frame gave its equations and its unknowns (src/render/SphereGraph.zig's `save`). This
-rebuilds the cells, their faces and their fans from the spheres alone, in float64 and
-with the host's point sets, sweeps the sun's right-hand side to convergence, and prints
-how far the dump's cells and unknowns lie from it. A cell's field for the sun is of the
-second order about its site, its equations the diffusion's weak form tested by each of
-the field's ten monomials (shaders/clouds/sphere_graph.slang). The dump's unknowns are as converged
-as its frames' sweeps leave them, so render a few frames to compare the two closely.
+`build` measures the cells of a set of spheres as shaders/modes/cloud_cells.slang
+does, in float64 and with its point sets: a cell a sphere, its field for the sun of
+the second order about the sphere's centre, its equations the diffusion's weak form
+tested by each of the field's ten monomials (shaders/clouds/sphere_graph.slang).
+`sweep` and `solve` iterate the sun's right-hand side by block-Jacobi sweeps, and
+`evaluate` reads the fluence at points. sphere_graph_table.py fits the sun's
+correction against them.
 
-The volume must be unturned (yaw 0), so that the bench frame's sun is the config's.
+Run as a script it reads what `earth render --out-graph` dumped of a frame's cells
+(src/render/clouds/SphereGraph.zig's `save`), rebuilds them from the dump's spheres
+alone, and prints how far the dump lies from the rebuild, part by part, then how far
+the two's converged solves lie apart. The rebuild walks the sun's light through the
+smooth spheres, the frame through its voxels, so render with the billows off to
+compare the deposits closely.
 
-`build`, `solve` and `evaluate` are also what sphere_graph_table.py fits the sun's
-correction against.
-
-Run: pixi run -e py python python/clouds/sphere_graph_solve.py graph.f32 \
+Run: pixi run -e py python python/clouds/sphere_graph_solve.py cells.graph \\
          --cos-zenith 0.766083 --azimuth 64.9907 --extinction 0.1
 """
 
@@ -24,30 +25,36 @@ import math
 from pathlib import Path
 
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 import common
 
 # shaders/modes/cloud_cells.slang's.
-CELL_COUNTS = (1, 7, 15, 27)
-MEASURE_POINTS = 512
-DEPOSIT_POINTS = (512, 1024, 2048, 3072)
-SURFACE_POINTS = (48, 192, 384, 576)
-FAN_RAYS = 16
-CUT_SAMPLES = 61
-SPLIT_SAMPLES = 4 * CUT_SAMPLES
+MEASURE_POINTS = 128
+SURFACE_POINTS = 48
+FAN_RAYS = 4
+FAN_SET = 16
+RAY_STRETCHES = 4
+CUT_SAMPLES = 7
+SUN_LINES = 64
+GAUSS_NODES = 4
 JUMP_WEIGHT = 2.0
 FAN_OFFSET = 1e-4
 R1_STEP = 0.7548776662466927
 CELL_POINTS_MIN = 10
 BASIS = 10
 GOLDEN_ANGLE = np.pi * (3.0 - np.sqrt(5.0))
-# src/render/scene.zig's default, `graph_cells_cut` off: no sphere is cut.
-CELL_DEPTH = np.inf
-# clouds/sphere_light.slang's.
+# What clouds/sphere_light.slang's read snapped a point to, in its sphere's radii.
 SNAP_RADIUS = 0.995
-# The dump's floats per cell, each times four: SphereGraph.zig's `cell_values`, and its
-# `unknown_rows` twice, of what the frame gave the unknowns and of the unknowns.
-CELL_VALUES, UNKNOWNS = 46, 7
+# shaders/clouds/sphere_graph.slang's layout of a dump.
+RANGE_VALUES, NEIGHBOUR_VALUES, CELL_VALUES, EXCHANGES_MAX, EXCHANGE_VALUES, UNKNOWNS = 3, 3, 40, 32, 12, 7
+CELL_SOLVE, CELL_EXPOSED = 1, 39
+# The sun's numbers of a cell's rows that are its field's coefficients, in the
+# monomials' order: the leaving light's row lies between.
+COEFFICIENT_ROWS = (0, 1, 2, 3, 5, 6, 7, 8, 9, 10)
+# Where a row of the sun's equations holds each of them, an element of its three float4s each.
+ROW_PLACES = (0, 1, 2, 3, 4, 5, 6, 8, 9, 10)
 
 
 def fibonacci(count: int) -> np.ndarray:
@@ -86,14 +93,6 @@ def union_chord(points: np.ndarray, spheres: np.ndarray, direction: np.ndarray) 
     return np.maximum(0.0, t1 - np.maximum(t0, reach)).sum(1)
 
 
-def sites_of(count: int) -> np.ndarray:
-    """The sites of a sphere of `count` cells, in its radii from its centre."""
-    axes = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
-    corners = np.array([[x if bits & 1 else -x, x if bits & 2 else -x, x if bits & 4 else -x] for bits in range(8) for x in [1.0]]) / np.sqrt(3.0)
-    shells = {1: [], 7: [0.84 * axes], 15: [0.8 * axes, 0.8 * corners], 27: [0.45 * axes, 0.45 * corners, 0.85 * fibonacci(12)]}[count]
-    return np.concatenate([np.zeros((1, 3))] + shells)
-
-
 def ball(count: int) -> np.ndarray:
     return np.cbrt((0.5 + np.arange(count) * R1_STEP) % 1.0)[:, None] * fibonacci(count)
 
@@ -113,10 +112,11 @@ def basis(d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.stack([one, x, y, z, x * x, y * y, z * z, x * y, y * z, z * x], 1), np.stack([np.stack(g, 1) for g in gradients], 1)
 
 
-def walk(entry: np.ndarray, leave: np.ndarray, slope: np.ndarray, offset: np.ndarray, transport: float, through: bool) -> list[tuple[int, float, float]]:
+def walk(entry: np.ndarray, leave: np.ndarray, slope: np.ndarray, offset: np.ndarray, transport: float, through: bool) -> list[tuple[int, float]]:
     """shaders/modes/cloud_cells.slang's walk of a fan's ray: the stretches of a ray through the spheres it crosses, between `entry` and
     `leave` along it, whose power distance at t is t * t + slope * t + offset. Per stretch, the sphere's index among
-    them, where along the ray its cell is taken, and its share of the ray's light."""
+    them and its share of the ray's light: with `through` what a medium of the transport extinction emits along it, the
+    rest passing on, but for the last of RAY_STRETCHES, which takes all that is left; without, all of it, as a wall."""
     stretches = []
     t, passed, owner = 0.0, 1.0, None
     while True:
@@ -133,8 +133,8 @@ def walk(entry: np.ndarray, leave: np.ndarray, slope: np.ndarray, offset: np.nda
         if within.any():
             first = crossing[within].argmin()
             end, taker = crossing[within][first], lower[within][first]
-        kept = math.exp(-transport * (end - t)) if through else 0.0
-        stretches.append((owner, 0.5 * (t + end) if through else t, passed * (1.0 - kept)))
+        kept = math.exp(-transport * (end - t)) if through and len(stretches) + 1 < RAY_STRETCHES else 0.0
+        stretches.append((owner, passed * (1.0 - kept)))
         passed *= kept
         if not passed > 0.0:
             return stretches
@@ -146,113 +146,101 @@ def walk(entry: np.ndarray, leave: np.ndarray, slope: np.ndarray, offset: np.nda
         t, owner = end, taker
 
 
-def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool, cell_depth: float = CELL_DEPTH) -> dict:
-    """The cells of `spheres` as shaders/modes/cloud_cells.slang measures them, and the sun's deposit in each: cell
-    `first[i] + a` is sphere i's a-th. `through` is its `through`, the config's `graph_exchange`."""
+def face_samples(spheres: np.ndarray, i: int, j: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """The samples of the disc where the surfaces of spheres i and j meet, laid out about the normal out of the first of
+    the two; the normal out of i; and the area a sample stands for."""
+    c, r = spheres[:, :3], spheres[:, 3]
+    between = c[j] - c[i]
+    d = np.linalg.norm(between)
+    normal = between / d
+    plane = (d * d + r[i] ** 2 - r[j] ** 2) / (2.0 * d)
+    radius = np.sqrt(max(r[i] ** 2 - plane * plane, 0.0))
+    points = c[i] + plane * normal + local_to_world(radius * disc(CUT_SAMPLES), normal if i < j else -normal)
+    return points, normal, np.pi * radius * radius / CUT_SAMPLES
+
+
+def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool = True, reach: float = np.inf) -> dict:
+    """The cells of `spheres` as shaders/modes/cloud_cells.slang measures them, cell i sphere i's, and the sun's deposit
+    in each. A ray from a cell's exposed point is followed as far as `reach`."""
     n = len(spheres)
     c, r = spheres[:, :3], spheres[:, 3]
-    split = np.array([next((s for s, k in enumerate(CELL_COUNTS) if transport * radius / np.cbrt(k) <= cell_depth), len(CELL_COUNTS) - 1) for radius in r])
-    each = np.array(CELL_COUNTS)[split]
-    first = np.concatenate([[0], np.cumsum(each)[:-1]])
-    m = int(each.sum())
-    sites = np.concatenate([c[i] + r[i] * sites_of(each[i]) for i in range(n)])
-    sphere_of = np.repeat(np.arange(n), each)
-    cell_at = lambda points, i: first[i] + np.linalg.norm(points[:, None, :] - sites[first[i] : first[i] + each[i]][None, :, :], axis=2).argmin(1)
+    apart = np.linalg.norm(c[:, None, :] - c[None, :, :], axis=2)
+    overlaps = (apart < r[:, None] + r[None, :]) & ~np.eye(n, dtype=bool)
+    neighbours = [np.nonzero(overlaps[i])[0] for i in range(n)]
     owned_by = lambda points, i: (lambda pw: (pw >= pw[:, i : i + 1]).all(1))(power(points, spheres))
 
     diffusion = 1.0 / (3.0 * transport)
-    volume = np.zeros(m)
+    volume = np.zeros(n)
     # Each cell's own equations, and what the sun's deposit gives them.
-    block, deposit = np.zeros((m, BASIS, BASIS)), np.zeros((m, BASIS))
+    block, deposit = np.zeros((n, BASIS, BASIS)), np.zeros((n, BASIS))
     for i in range(n):
-        points = c[i] + r[i] * ball(MEASURE_POINTS * each[i])
-        points = points[owned_by(points, i)]
-        cells = cell_at(points, i)
-        weight = 4.0 / 3.0 * np.pi * r[i] ** 3 / (MEASURE_POINTS * each[i])
-        for cell in range(first[i], first[i] + each[i]):
-            mine = points[cells == cell]
-            if len(mine) >= CELL_POINTS_MIN:
-                volume[cell] = weight * len(mine)
-                _, gradients = basis(mine - sites[cell])
-                block[cell] += diffusion * weight * np.einsum("pjx,pkx->jk", gradients, gradients)
+        offsets = r[i] * ball(MEASURE_POINTS)
+        offsets = offsets[owned_by(c[i] + offsets, i)]
+        if len(offsets) >= CELL_POINTS_MIN:
+            weight = 4.0 / 3.0 * np.pi * r[i] ** 3 / MEASURE_POINTS
+            volume[i] = weight * len(offsets)
+            gradients = basis(offsets)[1]
+            block[i] = diffusion * weight * np.einsum("pjx,pkx->jk", gradients, gradients)
     valid = volume > 0
-    holds = np.array([valid[first[i] : first[i] + each[i]].any() for i in range(n)])
-    # The sun's deposit, over fewer points than measure the cells.
-    for i in range(n):
-        points = c[i] + r[i] * ball(DEPOSIT_POINTS[split[i]])
-        points = points[owned_by(points, i)]
-        cells = cell_at(points, i)
-        rate = transport * np.exp(-transport * union_chord(points, spheres, sun))
-        for cell in range(first[i], first[i] + each[i]):
-            mine = cells == cell
-            if valid[cell] and mine.any():
-                deposit[cell] = volume[cell] * (rate[mine, None] * basis(points[mine] - sites[cell])[0]).mean(0)
 
-    faces = [[] for _ in range(m)]
+    # The sun's deposit: along lines towards the sun through the sphere's disc, each cut to the part of it the cell
+    # holds, an exponential of the cloud ahead, the way to the sphere's far side and the cloud past it.
+    gauss_x, gauss_w = np.polynomial.legendre.leggauss(GAUSS_NODES)
+    for i in np.nonzero(valid)[0]:
+        across = r[i] * local_to_world(disc(SUN_LINES), sun)
+        half = np.sqrt(np.maximum(r[i] ** 2 - (across**2).sum(1), 0.0))
+        low, high = -half.copy(), half.copy()
+        for j in neighbours[i]:
+            to = c[i] + across - c[j]
+            at_zero = (to**2).sum(1) - r[j] ** 2 - ((across**2).sum(1) - r[i] ** 2)
+            slope = 2.0 * sun @ (c[i] - c[j])
+            if slope > 0.0:
+                low = np.maximum(low, -at_zero / slope)
+            elif slope < 0.0:
+                high = np.minimum(high, -at_zero / slope)
+            else:
+                high = np.where(at_zero < 0.0, low, high)
+        past = union_chord(c[i] + across + half[:, None] * sun, spheres, sun)
+        for k in np.nonzero(high > low)[0]:
+            middle, span = 0.5 * (low[k] + high[k]), 0.5 * (high[k] - low[k])
+            t = middle + span * gauss_x
+            rate = np.pi * r[i] ** 2 / SUN_LINES * transport * np.exp(-transport * past[k]) * span * gauss_w * np.exp(-transport * (half[k] - t))
+            deposit[i] += rate @ basis(across[k] + t[:, None] * sun)[0]
 
-    def add(a, b, points, weight, normal):
-        """The face between cells a and b, sampled at `points` of area `weight` each, its normal out of a: the flux
-        through it, the fluence's jump times its weight less the mean slope, tested by each cell's monomials."""
-        if not (valid[a] and valid[b]):
-            return
-        jump = JUMP_WEIGHT * weight * len(points) / min(volume[a], volume[b])
-        for own, other, out in ((a, b, normal), (b, a, -normal)):
-            values, gradients = basis(points - sites[own])
-            beyond, beyond_gradients = basis(points - sites[other])
-            block[own] += diffusion * weight * values.T @ (jump * values - 0.5 * gradients @ out)
-            faces[own].append((other, diffusion * weight * values.T @ (jump * beyond + 0.5 * beyond_gradients @ out)))
-
-    for i in range(n):
-        if not holds[i]:
-            continue
-        for j in range(i + 1, n):
-            between = c[j] - c[i]
-            d = np.linalg.norm(between)
-            if not holds[j] or d >= r[i] + r[j] or d <= abs(r[i] - r[j]):
+    # Per cell, its faces: the cell beyond, what that cell's unknowns give this one's equations, the samples kept and
+    # the weight of the jump.
+    faces = [[] for _ in range(n)]
+    for i in np.nonzero(valid)[0]:
+        for j in neighbours[i]:
+            if not valid[j] or apart[i, j] <= abs(r[i] - r[j]):
                 continue
-            normal = between / d
-            plane = (d * d + r[i] ** 2 - r[j] ** 2) / (2.0 * d)
-            radius = np.sqrt(max(r[i] ** 2 - plane * plane, 0.0))
-            samples = CUT_SAMPLES if each[i] == 1 and each[j] == 1 else SPLIT_SAMPLES
-            points = c[i] + plane * normal + local_to_world(radius * disc(samples), normal)
+            points, normal, weight = face_samples(spheres, i, j)
             pw = power(points, spheres)
-            own = pw[:, i].copy()
+            first = pw[:, min(i, j)].copy()
             pw[:, i] = pw[:, j] = np.inf
-            points = points[pw.min(1) > own]
-            if not len(points):
+            kept = pw.min(1) > first
+            if kept.sum() < 2:
                 continue
-            pair = cell_at(points, i) * m + cell_at(points, j)
-            for value in np.unique(pair):
-                mine = pair == value
-                if mine.sum() >= 2:
-                    add(value // m, value % m, points[mine], np.pi * radius * radius / samples, normal)
-        for a in range(first[i], first[i] + each[i]):
-            for b in range(a + 1, first[i] + each[i]):
-                normal = (sites[b] - sites[a]) / np.linalg.norm(sites[b] - sites[a])
-                offset = (0.5 * (sites[a] + sites[b]) - c[i]) @ normal
-                if abs(offset) >= r[i]:
-                    continue
-                radius = np.sqrt(r[i] ** 2 - offset * offset)
-                points = c[i] + offset * normal + local_to_world(radius * disc(SPLIT_SAMPLES), normal)
-                distances = np.linalg.norm(points[:, None, :] - sites[first[i] : first[i] + each[i]][None, :, :], axis=2)
-                others = np.delete(distances, [a - first[i], b - first[i]], axis=1)
-                shared = owned_by(points, i) & ((others.min(1) > distances[:, a - first[i]]) if others.shape[1] else True)
-                if shared.sum() >= 2:
-                    add(a, b, points[shared], np.pi * radius * radius / SPLIT_SAMPLES, normal)
+            jump = JUMP_WEIGHT * weight * kept.sum() / min(volume[i], volume[j])
+            values, gradients = basis(points[kept] - c[i])
+            beyond, beyond_gradients = basis(points[kept] - c[j])
+            block[i] += diffusion * weight * values.T @ (jump * values - 0.5 * gradients @ normal)
+            faces[i].append((j, diffusion * weight * values.T @ (jump * beyond + 0.5 * beyond_gradients @ normal), kept, jump))
 
-    fan = fibonacci(2 * FAN_RAYS)[:FAN_RAYS]
-    exposed = [[] for _ in range(m)]
-    for i in range(n):
-        if not holds[i]:
-            continue
-        template = fibonacci(SURFACE_POINTS[split[i]])
-        for normal in template:
+    fan_set = fibonacci(2 * FAN_SET)[:FAN_SET]
+    template = fibonacci(SURFACE_POINTS)
+    point_area = 4.0 * np.pi * r**2 / SURFACE_POINTS
+    surface = [None] * n
+    inverse = np.zeros_like(block)
+    for i in np.nonzero(valid)[0]:
+        exposed = []
+        for point_index, normal in enumerate(template):
             pos = c[i] + r[i] * normal
             pw = power(pos[None, :], spheres)[0]
             pw[i] = 0.0
-            cell = int(cell_at(pos[None, :], i)[0])
-            if not (pw >= 0.0).all() or not valid[cell]:
+            if not (pw >= 0.0).all():
                 continue
+            fan = fan_set[(point_index + np.arange(FAN_RAYS) * (FAN_SET // FAN_RAYS)) % FAN_SET]
             origin = c[i] + (1.0 + FAN_OFFSET) * r[i] * normal
             dirs = local_to_world(fan, normal)
             pc = origin[None, :] - c
@@ -265,24 +253,22 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool,
             taken = []
             for ray in range(FAN_RAYS):
                 others = np.nonzero(crossed[:, ray])[0]
-                for index, at, share in walk((-b - root)[others, ray], (-b + root)[others, ray], 2.0 * b[others, ray], offset[others], transport, through):
-                    source = others[index]
-                    taken.append((first[source] if each[source] == 1 else cell_at((origin + at * dirs[ray])[None, :], source)[0], fan[ray, 2] * 2.0 / FAN_RAYS * share))
-            exposed[cell].append((pos, taken))
-    # The points leak half the fluence there.
-    point_area = (4.0 * np.pi * r**2 / np.array(SURFACE_POINTS)[split])[sphere_of]
-    surface = [None] * m
-    inverse = np.zeros_like(block)
-    for cell in np.nonzero(valid)[0]:
-        if exposed[cell]:
-            values = basis(np.array([pos for pos, _ in exposed[cell]]) - sites[cell])[0]
+                # A ray that first meets a sphere past its reach sees the sky.
+                if len(others) and (-b - root)[others, ray].min() >= reach:
+                    continue
+                for index, share in walk((-b - root)[others, ray], (-b + root)[others, ray], 2.0 * b[others, ray], offset[others], transport, through):
+                    taken.append((others[index], fan[ray, 2] * 2.0 / FAN_RAYS * share))
+            exposed.append((pos, taken))
+        if exposed:
+            values = basis(np.array([pos for pos, _ in exposed]) - c[i])[0]
             # Per point of the cell a ray's stretch gives light to: the point, the cell the light leaves, and its weight.
-            taken = [(point, source, weight) for point, (_, stretches) in enumerate(exposed[cell]) for source, weight in stretches]
-            surface[cell] = (values, *(np.array(column, kind) for column, kind in zip(zip(*taken) if taken else ((), (), ()), (int, int, float))))
-            block[cell] += 0.5 * point_area[cell] * values.T @ values
-        inverse[cell] = np.linalg.inv(block[cell])
-    return dict(spheres=spheres, first=first, each=each, sites=sites, transport=transport, volume=volume, deposit=deposit, valid=valid, faces=faces,
-                surface=surface, inverse=inverse, point_area=point_area)
+            taken = [(point, source, weight) for point, (_, stretches) in enumerate(exposed) for source, weight in stretches]
+            surface[i] = (values, *(np.array(column, kind) for column, kind in zip(zip(*taken) if taken else ((), (), ()), (int, int, float))))
+            # The points leak half the fluence there.
+            block[i] += 0.5 * point_area[i] * values.T @ values
+        inverse[i] = np.linalg.inv(block[i])
+    return dict(spheres=spheres, transport=transport, volume=volume, deposit=deposit, valid=valid, neighbours=neighbours, faces=faces, surface=surface, inverse=inverse,
+                point_area=point_area)
 
 
 def sweep(geo: dict, u: np.ndarray, leaving: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -291,7 +277,7 @@ def sweep(geo: dict, u: np.ndarray, leaving: np.ndarray) -> tuple[np.ndarray, np
     leaving_new = np.zeros_like(leaving)
     for a in np.nonzero(geo["valid"])[0]:
         given = geo["deposit"][a].copy()
-        for b, coupling in geo["faces"][a]:
+        for b, coupling, _, _ in geo["faces"][a]:
             given += coupling @ u[b]
         if geo["surface"][a] is not None:
             values, point, source, weight = geo["surface"][a]
@@ -313,10 +299,10 @@ def solve(geo: dict, sweeps: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray, chunk: int = 4000) -> tuple[np.ndarray, np.ndarray]:
-    """The sun's fluence at `points` and its derivative along `direction`, blended across the spheres and over each
-    sphere's cells as the view's march blends them (clouds/sphere_light.slang's `graph_fluence`)."""
-    transport, spheres, first, each, valid = geo["transport"], geo["spheres"], geo["first"], geo["each"], geo["valid"]
-    held = np.array([valid[first[i] : first[i] + each[i]].any() for i in range(len(spheres))])
+    """The sun's fluence at `points` and its derivative along `direction`, blended across the spheres within a
+    transport mean free path of the nearest, each read no farther out than SNAP_RADIUS of its radius."""
+    transport, spheres = geo["transport"], geo["spheres"]
+    held = np.nonzero(geo["valid"])[0]
     value, slope = np.zeros(len(points)), np.zeros(len(points))
     for start in range(0, len(points), chunk):
         pos = points[start : start + chunk]
@@ -324,20 +310,57 @@ def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray
         rho = np.linalg.norm(d, axis=2)
         gap = rho - spheres[held, 3]
         outer = np.maximum(1.0 - (gap - gap.min(1)[:, None]) * transport, 0.0) ** 2
-        at = spheres[None, held, :3] + d * np.minimum(1.0, SNAP_RADIUS * spheres[held, 3] / np.maximum(rho, 1e-30))[:, :, None]
+        offsets = d * np.minimum(1.0, SNAP_RADIUS * spheres[held, 3] / np.maximum(rho, 1e-30))[:, :, None]
         total_value, total_slope = np.zeros(len(pos)), np.zeros(len(pos))
-        for column, i in enumerate(np.nonzero(held)[0]):
-            cells = np.arange(first[i], first[i] + each[i])[valid[first[i] : first[i] + each[i]]]
-            distance = np.linalg.norm(at[:, column, None, :] - geo["sites"][None, cells, :], axis=2)
-            inner = np.maximum(1.0 - 0.5 * (distance - distance.min(1, keepdims=True)) * transport, 0.0) ** 2
-            inner /= inner.sum(1, keepdims=True)
-            for k, cell in enumerate(cells):
-                values, gradients = basis(at[:, column] - geo["sites"][cell])
-                total_value += outer[:, column] * inner[:, k] * (values @ u[cell])
-                total_slope += outer[:, column] * inner[:, k] * ((gradients @ direction) @ u[cell])
+        for column, i in enumerate(held):
+            values, gradients = basis(offsets[:, column])
+            total_value += outer[:, column] * (values @ u[i])
+            total_slope += outer[:, column] * ((gradients @ direction) @ u[i])
         value[start : start + chunk] = total_value / outer.sum(1)
         slope[start : start + chunk] = total_slope / outer.sum(1)
     return value, slope
+
+
+def solved(inverse, deposit, faces, exchanges, exposed) -> tuple[np.ndarray, np.ndarray]:
+    """The converged sun's numbers of cells given per cell its inverse (BASIS, BASIS), its deposit, its faces as (cell
+    beyond, coupling), its exchanges as (cell the light leaves, what that light gives its equations, its share of the
+    light arriving), and its exposed points' count and their monomials' sum: the coefficients (cells, BASIS) and the
+    light leaving each."""
+    m = len(inverse)
+    cat = lambda parts: np.concatenate(parts) if parts else np.zeros(0)
+    rows, cols, vals, grows, gcols, gvals, mrows, mcols, mvals, hrows, hcols, hvals = ([] for _ in range(12))
+    grid = np.arange(BASIS)
+    for a in range(m):
+        for other, coupling in faces[a]:
+            rows.append(a * BASIS + np.repeat(grid, BASIS)), cols.append(other * BASIS + np.tile(grid, BASIS)), vals.append(coupling.ravel())
+        count, summed = exposed[a]
+        for source, given, share in exchanges[a]:
+            grows.append(a * BASIS + grid), gcols.append(np.full(BASIS, source)), gvals.append(given)
+            mrows.append([a]), mcols.append([source]), mvals.append([share / count])
+        if count:
+            hrows.append(np.full(BASIS, a)), hcols.append(a * BASIS + grid), hvals.append(0.5 * summed / count)
+    matrix = lambda values, at_rows, at_cols, shape: sp.csr_matrix((cat(values), (cat(at_rows).astype(int), cat(at_cols).astype(int))), shape=shape)
+    F, G = matrix(vals, rows, cols, (m * BASIS, m * BASIS)), matrix(gvals, grows, gcols, (m * BASIS, m))
+    H, M = matrix(hvals, hrows, hcols, (m, m * BASIS)), matrix(mvals, mrows, mcols, (m, m))
+    S = sp.block_diag(list(inverse), format="csr")
+    T = sp.bmat([[S @ F, S @ G], [H @ S @ F, H @ S @ G - M]], format="csc")
+    first = S @ deposit.ravel()
+    z = spla.spsolve(sp.identity(T.shape[0], format="csc") - T, np.concatenate([first, H @ first]))
+    return z[: m * BASIS].reshape(m, BASIS), z[m * BASIS :]
+
+
+def model_parts(geo: dict) -> tuple:
+    """`geo` as `solved` takes cells."""
+    faces = [[(other, coupling) for other, coupling, _, _ in cell] for cell in geo["faces"]]
+    exchanges, exposed = [], []
+    for a, surface in enumerate(geo["surface"]):
+        if surface is None:
+            exchanges.append([]), exposed.append((0, np.zeros(BASIS)))
+            continue
+        values, point, source, weight = surface
+        exchanges.append([(s, 2.0 * geo["point_area"][a] * (values[point[source == s]] * weight[source == s, None]).sum(0), weight[source == s].sum()) for s in np.unique(source)])
+        exposed.append((len(values), values.sum(0)))
+    return geo["inverse"], geo["deposit"], faces, exchanges, exposed
 
 
 def main() -> None:
@@ -346,33 +369,92 @@ def main() -> None:
     parser.add_argument("--cos-zenith", type=float, required=True)
     parser.add_argument("--azimuth", type=float, required=True, help="degrees")
     parser.add_argument("--extinction", type=float, required=True, help="per metre")
-    parser.add_argument("--cell-depth", type=float, default=CELL_DEPTH, help="the config's graph_cell_depth where its graph_cells_cut is on")
-    parser.add_argument("--exchange", choices=("through", "walls"), default="through", help="the config's graph_exchange")
-    parser.add_argument("--sweeps", type=int, default=512, help="of the NumPy solve")
+    parser.add_argument("--reach", type=float, default=2000.0, help="the config's sphere_light_reach_m")
     args = parser.parse_args()
     raw = args.dump.read_bytes()
-    count, cell_count = (int(v) for v in np.frombuffer(raw[:8], "<u4"))
-    spheres = np.frombuffer(raw[8 : 8 + 16 * count], "<f4").reshape(count, 4).astype(np.float64)
-    rows = np.frombuffer(raw[8 + 16 * count :], "<f4").reshape(cell_count, CELL_VALUES + 2 * UNKNOWNS, 4).astype(np.float64)
-    cells, given, solved = rows[:, :CELL_VALUES], rows[:, CELL_VALUES : CELL_VALUES + UNKNOWNS], rows[:, CELL_VALUES + UNKNOWNS :]
-    transport = (1.0 - common.droplet_mean_cosine()) * args.extinction * common.METRES_PER_UNIT
+    places, neighbour_count = (int(v) for v in np.frombuffer(raw[:8], "<u4"))
+    at = 8
 
-    geo = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), args.exchange == "through", args.cell_depth)
-    assert len(geo["volume"]) == cell_count, f"{len(geo['volume'])} cells here, {cell_count} in the dump"
-    u, leaving = solve(geo, args.sweeps)
+    def part(kind: str, count: int) -> np.ndarray:
+        nonlocal at
+        values = np.frombuffer(raw, kind, count, at)
+        at += values.nbytes
+        return values
+
+    placed = part("<f4", 4 * places).reshape(places, 4).astype(np.float64)
+    ranges = part("<u4", RANGE_VALUES * places).reshape(places, RANGE_VALUES)
+    listed = part("<u4", NEIGHBOUR_VALUES * neighbour_count).reshape(neighbour_count, NEIGHBOUR_VALUES)
+    cells = part("<f4", 4 * CELL_VALUES * places).reshape(places, CELL_VALUES, 4).astype(np.float64)
+    slots = part("<f4", EXCHANGES_MAX * EXCHANGE_VALUES * places).reshape(places, EXCHANGES_MAX, EXCHANGE_VALUES)
+    given = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
+    assert at == len(raw)
+
+    grown = np.nonzero(placed[:, 3] > 0.0)[0]
+    index = -np.ones(places, int)
+    index[grown] = np.arange(len(grown))
+    spheres = placed[grown]
+    transport = (1.0 - common.droplet_mean_cosine()) * args.extinction * common.METRES_PER_UNIT
+    geo = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT)
+    valid = geo["valid"]
     relative = lambda got, want: np.abs(got - want).sum() / np.abs(want).sum()
-    print(f"{count} spheres, {cell_count} cells, {int(geo['valid'].sum())} solved, {sum(len(f) for f in geo['faces']) // 2} faces, {sum(len(s[0]) for s in geo['surface'] if s is not None)} exposed points")
-    # The sun's numbers of a cell's rows: its field's coefficients, and the light leaving its points.
-    field = lambda rows: np.concatenate([rows[:, :4, 0], rows[:, 5, :3], rows[:, 6, :3]], 1)
-    # What the deposit alone gives them: the host has each cell's equations solved.
-    alone = np.einsum("cjk,ck->cj", geo["inverse"], geo["deposit"])
-    alone_leaving = np.array([0.0 if surface is None else 0.5 * (surface[0] @ row).mean() for surface, row in zip(geo["surface"], alone)])
-    print(f"cells: volume {relative(cells[:, 0, 3], geo['volume']):.2e}; the deposit alone: value {relative(field(given)[:, 0], alone[:, 0]):.2e}, "
-          f"slope {relative(field(given)[:, 1:4], alone[:, 1:4]):.2e}, second order {relative(field(given)[:, 4:], alone[:, 4:]):.2e}, "
-          f"leaving {relative(given[:, 4, 0], alone_leaving):.2e}")
-    print(f"sun: value {relative(field(solved)[:, 0], u[:, 0]):.2e}, slope {relative(field(solved)[:, 1:4], u[:, 1:4]):.2e}, "
-          f"second order {relative(field(solved)[:, 4:], u[:, 4:]):.2e}, leaving {relative(solved[:, 4, 0], leaving):.2e}")
-    print(f"sun's value, mean: dump {solved[:, 0, 0].mean():.4f}, here {u[:, 0].mean():.4f}; sky's: {solved[:, 0, 1:].mean(0)}")
+
+    volume = cells[grown, 0, 3]
+    dump_neighbours = [index[listed[ranges[i, 0] : ranges[i, 0] + ranges[i, 1], 0]] for i in grown]
+    lists_agree = sum(set(mine) == set(theirs) for mine, theirs in zip(dump_neighbours, geo["neighbours"]))
+    print(f"{len(spheres)} spheres, {int(valid.sum())} cells here and {int((volume > 0).sum())} in the dump; neighbours' lists that agree: {lists_agree}; "
+          f"volume {relative(volume, geo['volume']):.2e}")
+
+    # The dump's faces: a neighbour's samples kept and its jump's weight.
+    faces, faces_agree, face_count = [], 0, 0
+    diffusion = 1.0 / (3.0 * transport)
+    for a, i in enumerate(grown):
+        mine = []
+        for other, samples, jump in listed[ranges[i, 0] : ranges[i, 0] + ranges[i, 1]]:
+            if samples == 0:
+                continue
+            b = index[other]
+            kept = (samples >> np.arange(CUT_SAMPLES) & 1).astype(bool)
+            jump = float(np.array([jump], "<u4").view("<f4")[0])
+            points, normal, weight = face_samples(spheres, a, b)
+            values = basis(points[kept] - spheres[a, :3])[0]
+            beyond, beyond_gradients = basis(points[kept] - spheres[b, :3])
+            mine.append((b, diffusion * weight * values.T @ (jump * beyond + 0.5 * beyond_gradients @ normal)))
+            wanted = [face for face in geo["faces"][a] if face[0] == b]
+            faces_agree += bool(wanted) and np.array_equal(wanted[0][2], kept) and abs(wanted[0][3] - jump) <= 1e-4 * jump
+        faces.append(mine)
+        face_count += len(geo["faces"][a])
+    print(f"faces: {sum(len(f) for f in faces)} in the dump, {face_count} here, {faces_agree} of the same samples and jump")
+
+    # A cell's rows of the sun's numbers over its equations hold its inverse.
+    rows = cells[grown, CELL_SOLVE : CELL_SOLVE + 3 * 11].reshape(len(grown), 11, 12)[:, :, ROW_PLACES]
+    inverse = rows[:, COEFFICIENT_ROWS]
+    off = [np.abs(inverse[a] - geo["inverse"][a]).sum() / np.abs(geo["inverse"][a]).sum() for a in np.nonzero(valid)[0]]
+    print(f"inverses: off by {np.median(off):.2e} at the median, {np.max(off):.2e} at most")
+
+    exchanges, exposed, shares = [], [], []
+    for a, i in enumerate(grown):
+        used = slots[i][slots[i, :, 0].view("<u4") != 0]
+        exchanges.append([(index[int(slot[:1].view("<u4")[0]) - 1], slot[1 : 1 + BASIS].astype(np.float64), float(slot[EXCHANGE_VALUES - 1])) for slot in used])
+        count = round(1.0 / cells[i, CELL_EXPOSED, 0]) if cells[i, CELL_EXPOSED, 0] > 0 else 0
+        surface = geo["surface"][a]
+        exposed.append((count, np.zeros(BASIS) if surface is None else surface[0].sum(0)))
+        if surface is not None:
+            shares.append((sum(share for _, _, share in exchanges[-1]), surface[3].sum(), count, len(surface[0]), len(used), len(np.unique(surface[2]))))
+    shares = np.array(shares)
+    print(f"exposed points: {int(shares[:, 2].sum())} in the dump, {int(shares[:, 3].sum())} here; the light they take from cells {relative(shares[:, 0], shares[:, 1]):.2e}; "
+          f"cells taken from, a cell: {shares[:, 4].mean():.1f} in the dump, {shares[:, 5].mean():.1f} here, {int(shares[:, 5].max())} at most, "
+          f"{int((shares[:, 5] > EXCHANGES_MAX).sum())} cells past the {EXCHANGES_MAX} kept")
+
+    deposit = np.concatenate([given[grown, :4, 0], given[grown, 5, :3], given[grown, 6, :3]], 1)
+    print(f"the sun's deposit: value {relative(deposit[:, 0], geo['deposit'][:, 0]):.2e}, all monomials {relative(deposit, geo['deposit']):.2e}")
+
+    want_u, want_leaving = solved(*model_parts(geo))
+    lit = valid & (want_u[:, 0] > 0)
+    for label, parts in (("the dump's cells, the rebuild's deposit", (inverse, geo["deposit"], faces, exchanges, exposed)),
+                         ("the dump's cells and deposit", (inverse, deposit, faces, exchanges, exposed))):
+        u, leaving = solved(*parts)
+        print(f"converged, {label}: the cells' values off by {relative((geo['volume'] * u[:, 0])[lit], (geo['volume'] * want_u[:, 0])[lit]):.2e} summed by volume, "
+              f"the light leaving by {relative(leaving[lit], want_leaving[lit]):.2e}")
 
 
 if __name__ == "__main__":
