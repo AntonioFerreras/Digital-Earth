@@ -84,22 +84,25 @@ which is all that is left of its cloud.
 4. **The sun's chords are walked through the bricks**, not through the smooth
    spheres: a line's light then passes the billows and every other sphere's as they
    are. 64 lines a sphere that carries light.
-5. **The solve starts from nothing every frame, coarsest spheres first.** Light
-   moves a cell a sweep, so a body many cells across cannot be swept from nothing in
-   a few sweeps at its finest. The radius classes are the levels: the largest
-   spheres are solved first, each finer class starts from the class above. How many
-   sweeps a level that needs is the second experiment below, on a small cloud and
-   on a large body.
+5. **The solve starts from nothing every frame, each sweep weighted with the one
+   before it** (Chebyshev's semi-iteration, by one radius the sweep's eigenvalues are
+   taken to lie within): 15 to 26 sweeps bring every body tried within 1%, where
+   plain sweeps take 14 to 112. It keeps one more copy of the unknowns and sums
+   nothing. Solving the coarsest spheres first, as first proposed here, did not
+   help, and mixing sweeps by least squares helped less and needs sums.
 6. **The fluence is written into the bricks.** After the solve a kernel a brick
-   writes the blended fluence, the sun's with its correction and the sky's three,
-   at a few points an axis of the brick, into a second pool, off the brick's own
-   list of spheres. The march then reads one filtered fetch a step and walks to the
-   sun once a step for the single scattering and the forward series, where
-   `octaves` walks twice. The fluence varies over a transport mean free path, 28 m
-   at 0.2 per metre; a brick near the camera is 32 m.
-7. **Fewer samples where the result does not move.** 512 points a volume were shown
-   to be more than needed (128 gave the same error). Rays a cell (768) and samples a
-   face (61) were never varied: the first experiment.
+   writes the blended fluence, the sun's and the sky's three, at three points an axis
+   of the brick, into a second pool, off the brick's own list of spheres: 1 to 2% off
+   a read at the point. The sun's correction is either baked there, its two depths
+   walked through the bricks' mean densities (2% more), or taken at the march's
+   point from the walk towards the sun the march makes anyway and a walk past
+   through the means (0.5% more), the lattice then holding the slope too. The march
+   reads one filtered fetch a step where `octaves` walks twice.
+7. **Fewer samples where the result does not move.** A cell takes 48 points on its
+   sphere's surface with 4 rays each (96 points where they fit: the points carry the
+   accuracy, not the rays), 7 samples a face, 128 points a volume, and the sun's
+   deposit along 64 lines of 4 nodes. Against the traced fluence that is 13.8% off
+   where the model as built is 12.6%, and with 96 points 11.9%.
 
 What this takes back from the first proposal: a cloud's spheres held in a group's
 shared memory would have made every question a loop over 128 spheres with no
@@ -126,25 +129,9 @@ the density.
 
 ## Before any kernel, in NumPy
 
-`python/clouds/sphere_graph_solve.py` holds the model. The fluence at points through
-the spheres against the full build, three suns, on the default cloud and on a large
-body made of many of the recipe's clouds grown into each other:
-
-1. **Rays and face samples.** 768 rays a cell down to 96, 61 samples a face down
-   to 7.
-2. **Sweeps from nothing.** Block-Jacobi at the finest alone, against level by
-   level, and against sweeps mixed every few (alternating Anderson-Jacobi, Pratapa,
-   Suryanarayana and Pask 2016; the reference mixes every sweep at depth 2 and takes
-   10 to 14 sweeps where plain ones take 22 to 26), to 1% and 0.1%, on both bodies.
-   A mix needs sums over a body's unknowns, so it is tried over the whole and over
-   regions of it.
-3. **Fluence on a lattice.** Read from points 8, 16 and 32 m apart, filtered,
-   against read exactly, at 0.1, 0.2 and 0.4 per metre.
-4. **The correction's two depths** from the bricks' mean densities in place of the
-   full march.
-
-Then, on the device, before the light's kernels: a sphere's neighbours and a point's
-spheres asked of the lists, timed on the sky and on the large body.
+Done 2026-11-24: `docs/research/20261124_4-sphere-light-experiments.md`. Points 5 to 7
+above are as the experiments left them. A sphere's neighbours and a point's spheres
+asked of the lists are timed in `docs/research/20261124_3-brick-sky.md`.
 
 ## Decisions asked
 
@@ -153,7 +140,7 @@ spheres asked of the lists, timed on the sky and on the large body.
 2. A sphere's billows read in a frame it carries, in place of its cloud's record.
 3. Fewer spheres carrying light with distance, sphere by sphere.
 4. The fluence in the bricks, read by one fetch.
-5. The solve from nothing each frame, coarsest first, its sweeps set by experiment.
+5. The solve from nothing each frame, by weighted sweeps.
 
 ## Risks
 
@@ -161,9 +148,11 @@ spheres asked of the lists, timed on the sky and on the large body.
   rays moved a ratio from 1.16 to 0.50. They are asked through a structure again,
   which is what took 264 ms before; if 768 a cell cannot come down, or a ray's walk
   and the point asked at its end are slow, the cells will not fit 3 ms.
-- **Large bodies from nothing.** If level by level does not settle a body
-  kilometres across in a few sweeps, the solve must keep the frame before's
-  answer, which is the saving put off till later.
+- **The sweep's cost.** 16 sweeps at the 1.7 ms a sweep took for 126,000 cells are
+  27 ms. A sweep must get ten times cheaper, by shorter lists of exchanges and by
+  fewer spheres carrying light, before the solve fits 2 ms.
+- **The radius the weights take.** 0.95 served every body tried, the thickest 1.3 km;
+  a thicker one converges slower, not wrongly.
 - **The fluence under the surface.** A brick that is all cloud has no voxels; it
   needs a slot of fluence where the view can reach it, as with the camera inside a
   cloud.
