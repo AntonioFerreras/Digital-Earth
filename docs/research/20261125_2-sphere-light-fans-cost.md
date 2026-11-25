@@ -132,22 +132,33 @@ reading the others' heads; 4.5 testing the spheres of lists outside the held cel
 ## Fewer far spheres
 
 A cloud's recipe grows its largest spheres first, so a cloud held to its first N is
-the same cloud without its smallest. Two settings, `sky_far_m` and
-`sky_far_spheres`, hold every cloud of the sky past a distance from the camera to a
-count; the defaults leave every cloud whole. The switch at the distance is abrupt:
-a cloud that crosses it gains or loses its small spheres in one frame.
+the same cloud without its smallest. Three settings: a cloud of the sky nearer the
+camera than `sky_near_m` grows all its spheres, one farther than `sky_far_m` grows
+`sky_far_spheres`, and between the two the count falls evenly with the distance.
+The count is not whole: its last sphere has the left-over part of its radius, and as
+no sphere grew on the last one the rest are as they would be without it. So a cloud
+that nears or recedes gains and loses no sphere at once. The defaults leave every
+cloud whole.
 
 `presets/sky-clouds.zon` with the sphere light on, 1,024 clouds, 1920x1080, the
 fastest of three runs of 200 frames, ms. The view has a cloud filling the frame,
 which is why the march is long.
 
-| past 15 km a cloud grows | spheres | fans | sweeps | other parts a sphere | bricks fill | march | frame |
+| a cloud grows | spheres | fans | sweeps | other parts a sphere | bricks fill | march | frame |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| all | 126,443 | 18.2 | 12.1 | 8.3 | 4.1 | 31.7 | 75.9 |
-| 64 | 70,292 | 8.3 | 6.2 | 5.7 | 3.6 | 32.5 | 58.0 |
-| 30 | 38,196 | 4.3 | 2.8 | 4.4 | 3.5 | 31.4 | 48.7 |
+| all | 126,443 | 17.8 | 11.7 | 8.2 | 3.8 | 29.2 | 71.4 |
+| 64 past 15 km, all nearer | 70,292 | 8.4 | 6.1 | 5.7 | 3.6 | 31.0 | 54.4 |
+| all to 5 km, down to 64 at 15 km | 67,903 | 7.8 | 5.8 | 5.6 | 3.6 | 29.3 | 53.5 |
+| all to 5 km, down to 30 at 15 km | 34,356 | 3.6 | 2.2 | 4.2 | 3.3 | 30.3 | 43.7 |
 
 The rays fall faster than the spheres do, a search having fewer to test as well as
 there being fewer searches. At 64 a cloud keeps its rows, lobes, tower and small
 spheres and loses its tiny ones; at 30 it loses the small ones too, and its outline
 changes where it is seen large.
+
+That nothing comes or goes at once: the 5 to 15 km ramp moved outwards by 2 m
+changes no pixel of a 1920x1080 frame by more than 1 of 255, as two runs of one
+setting differ; by 20 m, 141 pixels by more than 2 and 7 by more than 8; by 200 m,
+761 and 157. A sphere part-way in lies inside its parent until its radius passes
+a twentieth of the parent's, the cells of such spheres having no volume to solve,
+and no cell's light came out other than finite.

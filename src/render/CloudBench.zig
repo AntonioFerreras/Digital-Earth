@@ -207,7 +207,7 @@ const Clouds = struct {
             const yaw = placement.yaw();
             clouds.records[clouds.count] = .{
                 .place = .{ @floatCast(at[0]), @floatCast(at[1]), @floatCast(at[2]), @floatCast(placement.scale * Bench.recipe_unit) },
-                .turn = .{ @floatCast(@cos(yaw)), @floatCast(@sin(yaw)), source.gap, 0 },
+                .turn = .{ @floatCast(@cos(yaw)), @floatCast(@sin(yaw)), source.gap, 1 },
                 .seed = .{ source.seed, Spheres.cloud_spheres_max, if (source.billowy) Billows.scale_count else 0, 0 },
             };
             clouds.count += 1;
@@ -451,8 +451,7 @@ pub fn record(
             .scale = first.place[3],
             .drift = .{ sky[2], sky[3] },
             .billows = first.seed[2],
-            .far = frame.cloud_bench.sky_far[0],
-            .far_spheres = @intFromFloat(frame.cloud_bench.sky_far[1]),
+            .far = frame.cloud_bench.sky_far[0..3].*,
         });
     } else try mode.spheres.place(shared.device, clouds.slice());
     mode.bricks.follow(toBench(bench, frame.uniforms.camera_position));

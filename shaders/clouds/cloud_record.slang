@@ -15,7 +15,8 @@ public struct CloudRecord
     // xyz: where the recipe's origin lies; w: lengths per recipe unit.
     public float4 place;
     // x, y: the cosine and the sine of its turn about the vertical; z: the air its two
-    // parts keep between them, in recipe units, or zero for a cloud left whole.
+    // parts keep between them, in recipe units, or zero for a cloud left whole; w: the
+    // part of its radius the last sphere has where the cloud grows as many as it may.
     public float4 turn;
     // x: its seed; y: the spheres it grows at most, the recipe's first, largest ones;
     // z: the scales of billows that displace its surface, none for the plain union.

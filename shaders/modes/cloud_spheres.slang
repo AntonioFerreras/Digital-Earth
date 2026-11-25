@@ -152,8 +152,12 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float planet = PLANET_RADIUS / bench.origin.w;
     CloudRecord record;
     record.place = float4(at.x, pool.sky.y - dot(at, at) / (2.0 * planet), at.y, pool.sky.z);
-    record.turn = float4(cos(turn), sin(turn), 0.0, 0.0);
-    record.seed = uint4(hash.w, distance(at, camera) > pool.sky.w ? pool.counts.y : CLOUD_SPHERES_MAX, pool.counts.w, 0);
+    float away = distance(at, camera);
+    float thinned = away <= pool.far.x ? 0.0 : away >= pool.far.y ? 1.0 : (away - pool.far.x) / (pool.far.y - pool.far.x);
+    float spheres = lerp(float(CLOUD_SPHERES_MAX), pool.far.z, thinned);
+    float whole = ceil(spheres);
+    record.turn = float4(cos(turn), sin(turn), 0.0, spheres - (whole - 1.0));
+    record.seed = uint4(hash.w, uint(whole), pool.counts.w, 0);
     cloud_records_target[thread.x] = record;
 }
 
@@ -399,6 +403,12 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
     }
     if (!leads)
         return;
+    // No sphere grew on the last one, so the others are as they would be without it.
+    if (cluster.count == cluster.limit)
+    {
+        float4 last = cloud_spheres_target[cluster.first + cluster.count - 1];
+        cloud_spheres_target[cluster.first + cluster.count - 1] = float4(last.xyz, record.turn.w * last.w);
+    }
     if (record.turn.z > 0.0)
         cluster.part(record.turn.z);
     // From the recipe's frame to where the cloud lies.

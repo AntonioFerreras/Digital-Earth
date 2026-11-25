@@ -139,7 +139,11 @@ pub const CloudBench = struct {
     /// A cloud of the sky farther than `sky_far_m` from the camera grows the first
     /// `sky_far_spheres` of its spheres alone, which are its largest: every part of a
     /// frame that runs a sphere at a time costs by how many there are, and most of a
-    /// sky's lie far off. All of them at the default.
+    /// sky's lie far off. One nearer than `sky_near_m` grows them all, and between the
+    /// two the count falls evenly with the distance, its last sphere shrunk by what
+    /// part of a sphere the count leaves over, so that none comes or goes at once. All
+    /// of them at the default.
+    sky_near_m: f64 = 0,
     sky_far_m: f64 = 0,
     sky_far_spheres: u32 = sky_far_spheres_max,
     /// The approximation's light past the sun's single scattering, by Wrenninge, Kulla
@@ -288,7 +292,7 @@ pub const CloudBench = struct {
                 @floatCast(bench.sky_wind_m_s * bench.sky_time_s / metres_per_unit),
                 0,
             },
-            .sky_far = .{ @floatCast(bench.sky_far_m / metres_per_unit), @floatFromInt(bench.sky_far_spheres), 0, 0 },
+            .sky_far = .{ @floatCast(bench.sky_near_m / metres_per_unit), @floatCast(bench.sky_far_m / metres_per_unit), @floatFromInt(bench.sky_far_spheres), 0 },
         };
     }
 };

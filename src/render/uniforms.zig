@@ -66,6 +66,7 @@ pub const SpherePoolUniforms = extern struct {
     counts: [4]u32,
     sky: [4]f32,
     drift: [4]f32,
+    far: [4]f32,
 };
 
 /// BILLOW_SCALES.

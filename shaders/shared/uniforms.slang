@@ -130,23 +130,26 @@ public struct CloudBenchUniforms {
     // clouds along a side, zero for none; y: the edge of a cloud's tile, bench units;
     // zw: how far the wind has carried it along x and z.
     public float4 sky;
-    // x: how far from the camera a cloud of the sky grows all its spheres, bench units;
-    // y: the spheres a cloud past it grows at most; zw: unused.
+    // The sky's far clouds (SpherePoolUniforms' `far`).
     public float4 sky_far;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).
 public struct SpherePoolUniforms {
-    // x: the clouds; y: the spheres a far cloud of the sky grows at most; z: the clouds
-    // along a side of the sky's square about the camera, or zero where the host placed
-    // the clouds; w: the scales of billows a cloud of the sky has.
+    // x: the clouds; y: unused; z: the clouds along a side of the sky's square about the
+    // camera, or zero where the host placed the clouds; w: the scales of billows a cloud
+    // of the sky has.
     public uint4 counts;
     // The sky's clouds, in bench units. x: the edge of the tiles of sky that hold one
     // each; y: the height of their recipes' origins; z: lengths per recipe unit;
-    // w: how far from the camera a cloud is far.
+    // w: unused.
     public float4 sky;
     // xy: how far the wind has carried the sky along x and z; zw: unused.
     public float4 drift;
+    // A cloud of the sky nearer the camera than x, bench units, grows all its spheres,
+    // one farther than y grows z at most, and one between a count that falls evenly
+    // with its distance; w: unused.
+    public float4 far;
 };
 
 // The billows that displace the clouds' surfaces (clouds/sphere_billows.slang).
