@@ -21,9 +21,12 @@ device, for a whole sky of animated clouds, at a playable frame rate.
   spheres, each grown by the most its billows can displace it, say which bricks its
   surface may cross. Only those bricks get voxels. A brick wholly inside one sphere
   is a flag, and so is air.
-- **A voxel is a function of its point.** `remeasured`: the union of the cloud's
-  spheres as its billows displace them, read at the point with no neighbouring
-  voxel. `passes`, which smooths and remeasures over neighbours, is left for later.
+- **Spheres, not clouds, past the growth.** What fills the bricks asks only which
+  spheres lie near a place, of lists of the spheres on the cascades' own cells
+  (`20261124_4-per-frame-sphere-light.md`, the proposal's first two points).
+- **A voxel is a function of its point.** `remeasured`: the union of the spheres
+  that reach its brick, as their billows displace them, read at the point with no
+  neighbouring voxel. `passes`, which smooths and remeasures over neighbours, is left for later.
 - **Nothing is kept between frames** but settings and the noise's tables.
 
 ## The frame
@@ -33,8 +36,9 @@ device, for a whole sky of animated clouds, at a playable frame rate.
 | place clouds | a thread to a tile of the lattice about the camera | done; coverage noise not started |
 | grow spheres | a group of 96 threads to a cloud | done |
 | bounding spheres | a thread to a sphere measures its billows' band | done |
-| allocate bricks | a group of 64 threads to a sphere marks its bricks, claims slots, notes its cloud on them | done |
-| fill voxels | a group to a brick, a thread to a sample: `remeasured` off the brick's clouds' spheres | done |
+| list spheres | a thread to a sphere counts it into the cells that list it, a thread to a cell places its list, a thread to a sphere writes itself there | done |
+| allocate bricks | a group of 64 threads to a sphere marks its bricks and claims slots | done |
+| fill voxels | a group to a brick, a thread to a sample: `remeasured` off the spheres the brick's four cells list | done |
 | skip air | the bricks' table, a flag per 8 bricks an axis, the rows of a cascade that hold cloud | done |
 | sun's light | a march towards the sun through the bricks at every step of the view, by the bricks' mean densities once deep | done, slow near a cloud |
 | high order scattering | `octaves`, its depths marched through the bricks | done |
@@ -50,7 +54,9 @@ Measurements: `docs/research/20261124_3-brick-sky.md`.
   light's walk near the camera three times as long.
 - A pool of 262,144 bricks, 9 samples an axis each so that a filtered read stays in
   its brick: 191 MB.
-- 4 clouds a brick at most.
+- Lists of 4,194,304 words, a word a listing: 16 MB; a word to each of the 16.8
+  million cells for where its list is, 67 MB; and the cells that list any, 8 MB.
+- 512 spheres a brick's voxels are read from at most.
 
 ## Known to be weak
 

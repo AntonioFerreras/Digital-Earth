@@ -1,14 +1,15 @@
 // Makes the clouds' bricks each frame (src/render/clouds/BrickMap.zig,
 // clouds/brick_map.slang) from the frame's spheres (clouds/sphere_pool.slang).
 // `clear_bricks` empties the cascades. The spheres are then listed by where they lie
-// (clouds/sphere_lists.slang): `count_lists` counts each cell's, `place_lists` gives
-// every cell that has any its place in the lists' pool, and `fill_lists` writes them
-// there. A group of threads to a sphere visits the bricks its surface may cross once
-// its billows displace it, and those it holds whole, twice over: `mark_bricks` flags
-// them and `claim_bricks` gives each brick a surface may cross a slot of the voxels'
-// pool. `count_bricks` turns the slots' count into `fill_bricks`' groups, one to a
-// slot, a thread to each of its samples, which reads the density there off the
-// spheres its brick's cells list (clouds/sphere_billows.slang).
+// (clouds/sphere_lists.slang): `count_lists` counts each cell's and notes the cells
+// that have any, `place_lists` gives each of those its place in the lists' pool, and
+// `fill_lists` writes the spheres there. A group of threads to a sphere visits the
+// bricks its surface may cross once its billows displace it, and those it holds
+// whole, twice over: `mark_bricks` flags them and `claim_bricks` gives each brick a
+// surface may cross a slot of the voxels' pool. `count_bricks` turns the slots' count
+// into `fill_bricks`' groups, one to a slot, a thread to each of its samples, which
+// reads the density there off the spheres its brick's cells list
+// (clouds/sphere_billows.slang).
 
 import clouds.bench_frame;
 import clouds.brick_map;
@@ -23,14 +24,17 @@ import shared.uniforms;
 RWStructuredBuffer<uint> brick_table_target;
 RWStructuredBuffer<uint> brick_groups_target;
 RWStructuredBuffer<uint> brick_rows_target;
-// The slots claimed so far, the words of the lists' pool taken so far, and the most
-// spheres a brick's voxels were read from.
+// The slots claimed so far, the words of the lists' pool taken so far, the most
+// spheres that reached one brick where they were more than its voxels are read from,
+// and the cells that list any sphere.
 RWStructuredBuffer<uint> brick_cursor;
 // Per slot, its brick's place in the table.
 RWStructuredBuffer<uint> brick_slots;
-// Per cell of the lists, where its list starts in `list_spheres_target`; before
-// `place_lists`, how many spheres it lists.
+// Per cell of the lists, where its list starts in `list_spheres_target`, as
+// `list_start` reads it; before `place_lists`, how many spheres it lists.
 RWStructuredBuffer<uint> list_heads_target;
+// The cells that list any sphere, in whatever order `count_lists` came to them.
+RWStructuredBuffer<uint> list_cells_target;
 // The lists' pool: a list is its spheres' count, then their places in the sphere
 // pool. The first word is the list of the cells that list nothing.
 RWStructuredBuffer<uint> list_spheres_target;
@@ -58,6 +62,7 @@ void clear_bricks(uint3 thread: SV_DispatchThreadID)
         brick_cursor[0] = 0;
         brick_cursor[1] = 1;
         brick_cursor[2] = 0;
+        brick_cursor[3] = 0;
         list_spheres_target[0] = 0;
     }
     if (index < list_cells())
@@ -154,7 +159,15 @@ struct CountCell : ICellPass
 {
     static void cell(uint head, uint sphere)
     {
-        InterlockedAdd(list_heads_target[head], 1);
+        uint before;
+        InterlockedAdd(list_heads_target[head], 1, before);
+        if (before != 0)
+            return;
+        uint place;
+        InterlockedAdd(brick_cursor[3], 1, place);
+        // A cell past the room for them is never placed, and lists nothing.
+        if (place < bricks.lists.y)
+            list_cells_target[place] = head;
     }
 };
 
@@ -162,7 +175,7 @@ struct ListCell : ICellPass
 {
     static void cell(uint head, uint sphere)
     {
-        uint list = list_heads_target[head];
+        uint list = list_start(list_heads_target[head]);
         // A cell the pool had no room for lists nothing.
         if (list == 0)
             return;
@@ -179,17 +192,16 @@ void count_lists(uint3 thread: SV_DispatchThreadID)
     sphere_cells<CountCell>(thread_index(thread));
 }
 
-// A thread to a cell.
+// A thread to a cell that lists any sphere.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void place_lists(uint3 thread: SV_DispatchThreadID)
 {
-    uint head = thread_index(thread);
-    if (head >= list_cells())
+    uint listed = thread_index(thread);
+    if (listed >= min(brick_cursor[3], bricks.lists.y))
         return;
+    uint head = list_cells_target[listed];
     uint count = list_heads_target[head];
-    if (count == 0)
-        return;
     uint list;
     InterlockedAdd(brick_cursor[1], count + 1, list);
     if (list + count + 1 > bricks.lists.x)
@@ -199,7 +211,7 @@ void place_lists(uint3 thread: SV_DispatchThreadID)
     }
     // `fill_lists` counts the list's spheres again as it writes them.
     list_spheres_target[list] = 0;
-    list_heads_target[head] = list;
+    list_heads_target[head] = list | LIST_PLACED;
 }
 
 [shader("compute")]
@@ -387,7 +399,7 @@ void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint t
     }
     if (thread < LIST_LEVELS)
     {
-        uint list = list_heads_target[list_cell(cascade, thread, brick >> thread)];
+        uint list = list_start(list_heads_target[list_cell(cascade, thread, brick >> thread)]);
         listed_first[thread] = list + 1;
         listed_count[thread] = list_spheres_target[list];
     }
@@ -452,7 +464,8 @@ void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint t
     GroupMemoryBarrierWithGroupSync();
     if (thread == 0)
     {
-        InterlockedMax(brick_cursor[2], reaching_count);
+        if (reaching_count > REACHING_MAX)
+            InterlockedMax(brick_cursor[2], reaching_count);
         uint whole = 8 * BRICK_VOXELS * BRICK_VOXELS * BRICK_VOXELS * DENSITY_STEPS;
         if (density_sum == whole)
             InterlockedOr(brick_table_target[index], BRICK_SOLID);

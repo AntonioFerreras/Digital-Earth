@@ -22,6 +22,7 @@ rows: gpu.Buffer,
 cursor: gpu.Buffer,
 slots: gpu.Buffer,
 list_heads: gpu.Buffer,
+list_cells: gpu.Buffer,
 list_spheres: gpu.Buffer,
 arguments: gpu.Buffer,
 voxels: gpu.Texture,
@@ -41,12 +42,12 @@ comptime {
 
 /// shaders/modes/cloud_bricks.slang's entries in the order they run, and what each
 /// runs over: a thread to a cell of the lists, which are more than the table's
-/// bricks, a thread or a group to a place of the sphere pool, one thread, or a group
-/// to a slot of the pool.
-const steps = [_]struct { entry: [*:0]const u8, over: enum { cells, spheres, sphere_groups, once, slots }, lap: ?[]const u8 }{
+/// bricks, a thread to a cell that may list any sphere, a thread or a group to a place
+/// of the sphere pool, one thread, or a group to a slot of the pool.
+const steps = [_]struct { entry: [*:0]const u8, over: enum { cells, listed_cells, spheres, sphere_groups, once, slots }, lap: ?[]const u8 }{
     .{ .entry = "clear_bricks", .over = .cells, .lap = "bricks: clear" },
     .{ .entry = "count_lists", .over = .spheres, .lap = "lists: count" },
-    .{ .entry = "place_lists", .over = .cells, .lap = "lists: place" },
+    .{ .entry = "place_lists", .over = .listed_cells, .lap = "lists: place" },
     .{ .entry = "fill_lists", .over = .spheres, .lap = "lists: fill" },
     .{ .entry = "mark_bricks", .over = .sphere_groups, .lap = "bricks: mark" },
     .{ .entry = "claim_bricks", .over = .sphere_groups, .lap = null },
@@ -81,6 +82,7 @@ pub const Global = enum {
     brick_cursor,
     brick_slots,
     list_heads_target,
+    list_cells_target,
     list_spheres_target,
     brick_arguments,
     brick_voxels,
@@ -112,6 +114,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
     errdefer slots.deinit();
     const list_heads = try initBuffer(device, listCells(settings.bricks, settings.cascades), .{}, "cloud sphere list heads");
     errdefer list_heads.deinit();
+    const list_cells = try initBuffer(device, listedCells(settings.list_words), .{}, "cloud sphere list cells");
+    errdefer list_cells.deinit();
     const list_spheres = try initBuffer(device, settings.list_words, .{}, "cloud sphere lists");
     errdefer list_spheres.deinit();
     const arguments = try initBuffer(device, 3, .{ .indirect_arguments = true }, "cloud brick arguments");
@@ -136,7 +140,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
     return .{
         .shared = .{
             .size = .{ settings.bricks, settings.cascades, slot_count, settings.pool_side },
-            .lists = .{ settings.list_words, 0, 0, 0 },
+            .lists = .{ settings.list_words, listedCells(settings.list_words), 0, 0 },
             .edge = .{ settings.edge, 0, 0, 0 },
             .texel = .{
                 1 / @as(f32, @floatFromInt(voxels.desc.width)),
@@ -152,6 +156,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .cursor = cursor,
         .slots = slots,
         .list_heads = list_heads,
+        .list_cells = list_cells,
         .list_spheres = list_spheres,
         .arguments = arguments,
         .voxels = voxels,
@@ -162,6 +167,12 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
 /// The entries of a table of `cascades` cubes of `side` an axis.
 fn tableLength(side: u32, cascades: u32) u64 {
     return @as(u64, side) * side * side * cascades;
+}
+
+/// The cells that may list any sphere: a list takes two words at the least, its count
+/// and a sphere.
+fn listedCells(list_words: u32) u32 {
+    return list_words / 2;
 }
 
 /// The cells of the spheres' lists: every cascade's bricks, and its cells of twice the
@@ -187,6 +198,7 @@ pub fn deinit(map: BrickMap) void {
     map.voxels.deinit();
     map.arguments.deinit();
     map.list_spheres.deinit();
+    map.list_cells.deinit();
     map.list_heads.deinit();
     map.slots.deinit();
     map.cursor.deinit();
@@ -212,6 +224,7 @@ pub fn build(map: *const BrickMap, run: CloudBench.Run, pool_threads: u32) gpu.E
     for (map.kernels, steps) |kernel, step| {
         switch (step.over) {
             .cells => try run.dispatch(kernel, kernel.groups(Spheres.rows(listCells(map.shared.size[0], map.shared.size[1])))),
+            .listed_cells => try run.dispatch(kernel, kernel.groups(Spheres.rows(map.shared.lists[1]))),
             .spheres => if (pool_threads > 0) try run.dispatch(kernel, kernel.groups(Spheres.rows(pool_threads))),
             .sphere_groups => if (pool_threads > 0) try run.dispatch(kernel, .{ @min(pool_threads, group_row), std.math.divCeil(u32, pool_threads, group_row) catch unreachable, 1 }),
             .once => try run.dispatch(kernel, .{ 1, 1, 1 }),
@@ -226,8 +239,10 @@ pub fn build(map: *const BrickMap, run: CloudBench.Run, pool_threads: u32) gpu.E
 pub const Usage = extern struct {
     slots: u32,
     list_words: u32,
-    /// The most spheres one brick's voxels were read from.
+    /// The most spheres that reached one brick, where more than its voxels are read
+    /// from; zero where no brick had more.
     brick_spheres: u32,
+    list_cells: u32,
 };
 
 /// Read back, for a report.
@@ -247,6 +262,7 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .brick_cursor => .{ .buffer = map.cursor },
         .brick_slots => .{ .buffer = map.slots },
         .list_heads_target => .{ .buffer = map.list_heads },
+        .list_cells_target => .{ .buffer = map.list_cells },
         .list_spheres_target => .{ .buffer = map.list_spheres },
         .brick_arguments => .{ .buffer = map.arguments },
         .brick_voxels, .brick_voxels_target => .{ .texture = map.voxels },

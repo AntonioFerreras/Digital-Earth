@@ -482,7 +482,7 @@ fn toBench(bench: *const uniforms.CloudBenchUniforms, world: [4]f32) [3]f32 {
 
 /// What the last frame's bricks and lists took of their pools, and the pools' sizes.
 pub fn brickUsage(mode: *const CloudBench) gpu.Error![2]BrickMap.Usage {
-    return .{ try mode.bricks.usage(mode.device), .{ .slots = mode.bricks.shared.size[2], .list_words = brick_settings.list_words, .brick_spheres = BrickMap.brick_spheres_max } };
+    return .{ try mode.bricks.usage(mode.device), .{ .slots = mode.bricks.shared.size[2], .list_words = brick_settings.list_words, .brick_spheres = BrickMap.brick_spheres_max, .list_cells = mode.bricks.shared.lists[1] } };
 }
 
 /// The accumulations restart on their own keys.

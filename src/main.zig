@@ -448,7 +448,8 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
                 var text: [render.GpuLaps.Report.text_len]u8 = undefined;
                 std.debug.print("gpu ms a part, over the frames it ran in of {d} timed: {s}\n", .{ mode.laps.total.frames, mode.laps.total.write(&text) });
                 const taken, const room = try mode.brickUsage();
-                std.debug.print("bricks of voxels: {d} of the pool's {d}; words of sphere lists: {d} of {d}; spheres a brick at most: {d} of {d}\n", .{ taken.slots, room.slots, taken.list_words, room.list_words, taken.brick_spheres, room.brick_spheres });
+                std.debug.print("bricks of voxels: {d} of the pool's {d}; sphere lists: {d} cells of {d}, {d} words of {d}\n", .{ taken.slots, room.slots, taken.list_cells, room.list_cells, taken.list_words, room.list_words });
+                if (taken.brick_spheres > 0) std.debug.print("a brick was reached by {d} spheres, and read from {d}\n", .{ taken.brick_spheres, room.brick_spheres });
             },
             else => {},
         }

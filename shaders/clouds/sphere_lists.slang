@@ -43,6 +43,16 @@ public uint list_cells()
     return bricks.size.y * cells_before(LIST_LEVELS);
 }
 
+// A cell's head once its list has a place in the pool, with that place below it.
+public static const uint LIST_PLACED = 1u << 31;
+
+// Where the list of a cell whose head is `head` starts in the pool: the pool's first
+// word, the list of nothing, for a cell that has none.
+public uint list_start(uint head)
+{
+    return (head & LIST_PLACED) != 0 ? head & ~LIST_PLACED : 0;
+}
+
 // Where the lists' heads hold the cell at `cell` of `level` in `cascade`.
 public uint list_cell(uint cascade, uint level, uint3 cell)
 {
