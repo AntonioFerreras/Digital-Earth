@@ -46,7 +46,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     sun: bool = false,
     blue_noise: bool = false,
     sphere_light: bool = false,
-    _: u28 = 0,
+    sphere_light_direct: bool = false,
+    _: u27 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {

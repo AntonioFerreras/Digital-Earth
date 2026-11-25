@@ -25,6 +25,31 @@ each part's fastest of three runs of 200 frames by GPU timestamps.
   so deeper. The fluence written into the bricks, the outline's sixth point, is what
   takes this out of the march.
 
+## The light in the bricks
+
+The outline's sixth point, built after the above: `light_bricks` writes the corrected
+fluence at 3 nodes an axis of every brick that holds cloud, a group to a brick, and
+the march reads it with one filtered fetch and walks the voxels towards the sun alone.
+A brick that is all cloud takes a slot for it while the light is on. The bench's
+`sphere_light_read` chooses between this and the read from the spheres above.
+
+| ms | 1 cloud 2 km off | 1 cloud filling the frame | 1,024 clouds from the side |
+| --- | --- | --- | --- |
+| the light written into the bricks | 0.17 | 0.16 | 1.04 |
+| march, the light from the bricks | 7.3 | 19.5 | 5.7 |
+| march, the light from the spheres | 15.5 | 39.2 | 17.0 |
+| march, the octaves | 8.0 | 19.7 | 5.2 |
+
+- **The march is the octaves' again,** and the light's own cost is the cells, the
+  sweeps and a millisecond for the bricks.
+- **The picture is the read from the spheres':** 0.15 to 0.26 of 255 apart in the
+  mean over four views, 960 x 540.
+- **Far clouds flatten a little.** A brick far off spans a whole cloud, and 3 nodes
+  across it cannot hold its lit and shaded sides apart: on the 1,024 clouds 784
+  pixels of 518,400 differ from the read from the spheres by more than 24 of 255, all
+  on the smallest clouds at the horizon. With 5 nodes an axis they are 96, for 2.9 ms
+  in place of 1.04 and 262 MB in place of 57.
+
 ## Against the model
 
 One cloud, billows off: the frame's numbers after its 16 sweeps are 1.4e-5 from the

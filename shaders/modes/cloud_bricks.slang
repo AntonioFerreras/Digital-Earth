@@ -266,8 +266,10 @@ struct Claim : IBrickPass
 {
     static void brick(uint index, uint group, bool solid)
     {
-        // Most bricks are claimed by the time a sphere comes to them.
-        if ((brick_table_target[index] & (BRICK_SOLID | BRICK_CLAIMED)) != 0)
+        // Most bricks are claimed by the time a sphere comes to them. One that is all
+        // cloud needs a slot only for the sphere light.
+        uint word = brick_table_target[index];
+        if ((word & BRICK_CLAIMED) != 0 || ((word & BRICK_SOLID) != 0 && (bench.options.z & CLOUD_BENCH_SPHERE_LIGHT) == 0))
             return;
         uint before;
         InterlockedOr(brick_table_target[index], BRICK_CLAIMED, before);
@@ -362,6 +364,9 @@ void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint t
     if (slot >= slots_filled())
         return;
     uint index = brick_slots[slot];
+    // A brick a sphere holds whole has its slot for the light alone.
+    if ((brick_table_target[index] & BRICK_SOLID) != 0)
+        return;
     uint side = bricks.size.x;
     uint cascade = index / (side * side * side);
     uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);

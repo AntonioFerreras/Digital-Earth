@@ -23,6 +23,7 @@ solution: [2]gpu.Buffer,
 latest: u1,
 clear: CloudBench.Kernel,
 sweep: CloudBench.Kernel,
+light_bricks: CloudBench.Kernel,
 /// The sun's correction and the forward series (shaders/clouds/sphere_light.slang).
 sun_table: gpu.Texture,
 series: gpu.Texture,
@@ -163,6 +164,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
     errdefer clear.deinit();
     const sweep: CloudBench.Kernel = try .init(device, "modes/cloud_light", "sweep", &.{});
     errdefer sweep.deinit();
+    const light_bricks: CloudBench.Kernel = try .init(device, "modes/cloud_light", "light_bricks", &.{});
+    errdefer light_bricks.deinit();
     const series_bake: CloudBench.Kernel = try .init(device, "modes/cloud_light", "bake_series", &.{});
     errdefer series_bake.deinit();
     const table_size = [3]u32{ table_nodes, table_nodes, table_nodes * table_nodes };
@@ -194,6 +197,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         .latest = 0,
         .clear = clear,
         .sweep = sweep,
+        .light_bricks = light_bricks,
         .sun_table = sun_table,
         .series = series,
         .series_bake = series_bake,
@@ -205,6 +209,7 @@ pub fn deinit(graph: SphereGraph) void {
     graph.series.deinit();
     graph.sun_table.deinit();
     graph.series_bake.deinit();
+    graph.light_bricks.deinit();
     graph.sweep.deinit();
     graph.clear.deinit();
     for (graph.solution) |held| held.deinit();
@@ -253,6 +258,13 @@ pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps
         graph.latest ^= 1;
     }
     try run.lap("light: sweeps");
+}
+
+/// Writes the solved light at the nodes of every brick that has a slot, a group to
+/// each, as `slot_groups` counts them (the bricks' own counts for a group to a slot).
+pub fn lightBricks(graph: *const SphereGraph, run: CloudBench.Run, slot_groups: gpu.Buffer) gpu.Error!void {
+    try run.dispatchIndirect(graph.light_bricks, slot_groups, 0);
+    try run.lap("light: bricks");
 }
 
 /// What a kernel that declares the light's globals binds while no frame has asked for

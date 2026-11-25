@@ -29,10 +29,15 @@ public StructuredBuffer<uint> brick_rows;
 // BRICK_SAMPLES an axis, so that a filtered read anywhere in a brick stays in its slot
 // and two bricks agree on the face they share.
 public Texture3D<float> brick_voxels;
+// The sphere light at the bricks' slots (modes/cloud_light.slang), LIGHT_SAMPLES an
+// axis from a brick's lowest corner to its highest: x the sun's fluence per unit of
+// its irradiance, yzw the sky's.
+public Texture3D<float4> brick_light;
 
 public static const uint BRICK_VOXELS = 8;
 public static const uint BRICK_SAMPLES = BRICK_VOXELS + 1;
 public static const uint GROUP_BRICKS = 8;
+public static const uint LIGHT_SAMPLES = 3;
 // A cloud's surface may cross the brick.
 public static const uint BRICK_SURFACE = 1u << 0;
 // The brick is all cloud: it lies inside a sphere whatever the billows do, or its
@@ -60,11 +65,23 @@ public uint group_index(uint cascade, uint3 group)
     return ((cascade * side + group.z) * side + group.y) * side + group.x;
 }
 
-// A slot's first texel in the pool.
-public uint3 slot_texel(uint slot)
+// Where a slot lies in the pools, in slots along each axis.
+uint3 slot_place(uint slot)
 {
     uint side = bricks.size.w;
-    return BRICK_SAMPLES * uint3(slot % side, slot / side % side, slot / (side * side));
+    return uint3(slot % side, slot / side % side, slot / (side * side));
+}
+
+// A slot's first texel in the voxels' pool.
+public uint3 slot_texel(uint slot)
+{
+    return BRICK_SAMPLES * slot_place(slot);
+}
+
+// A slot's first texel in the light's pool.
+public uint3 light_texel(uint slot)
+{
+    return LIGHT_SAMPLES * slot_place(slot);
 }
 
 bool cascade_holds(uint cascade, float3 pos)
@@ -270,6 +287,19 @@ public struct BrickWalk
     public float voxel()
     {
         return brick_edge(cascade) / float(BRICK_VOXELS);
+    }
+
+    // The sphere light at `at`, a point of a stretch that is not air; none where the
+    // stretch's brick has no slot.
+    public float4 light(float3 at)
+    {
+        uint slot = word >> BRICK_SLOT_SHIFT;
+        if (slot == 0)
+            return 0.0;
+        uint side = bricks.size.w;
+        float3 texels = float(LIGHT_SAMPLES) * float3(side, side, bricks.size.z / (side * side));
+        float3 within = saturate((at - low) / brick_edge(cascade)) * float(LIGHT_SAMPLES - 1);
+        return brick_light.SampleLevel(linear_clamp, (float3(light_texel(slot - 1)) + 0.5 + within) / texels, 0.0);
     }
 
     // The density at `at`, a point of a stretch that is not air.

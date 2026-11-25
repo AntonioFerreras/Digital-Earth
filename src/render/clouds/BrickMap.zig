@@ -26,6 +26,8 @@ list_cells: gpu.Buffer,
 list_spheres: gpu.Buffer,
 arguments: gpu.Buffer,
 voxels: gpu.Texture,
+/// The sphere light at the slots' bricks (shaders/modes/cloud_light.slang).
+light: gpu.Texture,
 /// The kernels that make the bricks, in `steps`' order.
 kernels: [steps.len]CloudBench.Kernel,
 
@@ -35,6 +37,8 @@ const group_bricks = 8;
 const list_levels = 4;
 const group_row = 1 << 10;
 pub const brick_spheres_max = 512;
+/// LIGHT_SAMPLES in shaders/clouds/brick_map.slang.
+const light_samples = 3;
 
 comptime {
     assert(1 << (list_levels - 1) == group_bricks);
@@ -89,6 +93,8 @@ pub const Global = enum {
     brick_arguments,
     brick_voxels,
     brick_voxels_target,
+    brick_light,
+    brick_light_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -132,6 +138,16 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .label = "cloud brick voxels",
     });
     errdefer voxels.deinit();
+    const light: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .rgba16_float,
+        .width = settings.pool_side * light_samples,
+        .height = settings.pool_side * light_samples,
+        .depth_or_layers = settings.pool_depth * light_samples,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud brick light",
+    });
+    errdefer light.deinit();
     var kernels: [steps.len]CloudBench.Kernel = undefined;
     var compiled: usize = 0;
     errdefer for (kernels[0..compiled]) |kernel| kernel.deinit();
@@ -162,6 +178,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .list_spheres = list_spheres,
         .arguments = arguments,
         .voxels = voxels,
+        .light = light,
         .kernels = kernels,
     };
 }
@@ -197,6 +214,7 @@ fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_argume
 
 pub fn deinit(map: BrickMap) void {
     for (map.kernels) |kernel| kernel.deinit();
+    map.light.deinit();
     map.voxels.deinit();
     map.arguments.deinit();
     map.list_spheres.deinit();
@@ -268,5 +286,6 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .list_spheres, .list_spheres_target => .{ .buffer = map.list_spheres },
         .brick_arguments => .{ .buffer = map.arguments },
         .brick_voxels, .brick_voxels_target => .{ .texture = map.voxels },
+        .brick_light, .brick_light_target => .{ .texture = map.light },
     };
 }

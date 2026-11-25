@@ -3,6 +3,7 @@
 //
 //     clear_solution  every cell's numbers are zero
 //     sweep           one sweep over the cells, as many times as the frame sweeps
+//     light_bricks    the light at the nodes of every brick that holds cloud
 //
 // A sweep gives every cell what the frame, the unknowns of the cells past its faces
 // and the light leaving the cells its exposed points see give its equations, which the
@@ -14,6 +15,7 @@
 
 import atmosphere.phase;
 import clouds.bench_frame;
+import clouds.brick_map;
 import clouds.cloud_record;
 import clouds.sphere_graph;
 import clouds.sphere_light;
@@ -34,6 +36,12 @@ StructuredBuffer<float4> graph_given;
 RWStructuredBuffer<float4> graph_solution_target;
 [format("r32f")]
 RWTexture2D<float> graph_series_target;
+// modes/cloud_bricks.slang's: the slots claimed, and per slot its brick's place in the
+// table.
+StructuredBuffer<uint> brick_cursor;
+StructuredBuffer<uint> brick_slots;
+[format("rgba16f")]
+RWTexture3D<float4> brick_light_target;
 
 static const uint BASIS = GRAPH_BASIS;
 static const uint SERIES_MOMENTS = 256;
@@ -180,6 +188,41 @@ void sweep(uint3 thread: SV_DispatchThreadID)
         float4 before = graph_solution_target[GRAPH_UNKNOWNS * cell + row];
         graph_solution_target[GRAPH_UNKNOWNS * cell + row] = weight * (swept - before) + before;
     }
+}
+
+// The groups of `light_bricks` lie in rows of this many, as modes/cloud_bricks.slang's
+// `count_bricks` counts them.
+static const uint GROUP_ROW = 1u << 10;
+
+// A group to a slot, a thread to a node of its brick: the solve's fluence there, the
+// sun's corrected by the cloud towards the sun and past the node, which is walked
+// through the voxels. The view's march then reads the light with one fetch.
+[shader("compute")]
+[numthreads(LIGHT_SAMPLES, LIGHT_SAMPLES, LIGHT_SAMPLES)]
+void light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
+{
+    uint slot = group.y * GROUP_ROW + group.x;
+    if (slot >= min(brick_cursor[0], bricks.size.z))
+        return;
+    uint index = brick_slots[slot];
+    // A brick whose voxels came out all air has given its slot up.
+    if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
+        return;
+    uint side = bricks.size.x;
+    uint cascade = index / (side * side * side);
+    uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);
+    float3 pos = bricks.corners[cascade].xyz + (float3(brick) + float3(node) / float(LIGHT_SAMPLES - 1)) * brick_edge(cascade);
+    float transport = graph_transport();
+    float4 gradient[3];
+    float4 fluence = graph_fluence(pos, cascade, brick, transport, gradient);
+    float3 sun = frame.sun_direction.xyz;
+    float2 depths = 0.0;
+    if ((bench.options.z & CLOUD_BENCH_SUN) != 0)
+    {
+        float full = bench.medium.x * bench.origin.w;
+        depths = float2(brick_optical_depth(pos, sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5), brick_optical_depth(pos, -sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5));
+    }
+    brick_light_target[light_texel(slot) + node] = corrected_fluence(fluence, gradient, sun, depths, transport);
 }
 
 // Texel `thread` of `graph_series`: the forward series from its second term on, the

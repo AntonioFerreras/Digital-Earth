@@ -77,15 +77,12 @@ struct CellField
 // one's, by the square of what is left of that path, each read at `pos` or at its
 // surface where `pos` is outside it: the diffusion's fluence varies no faster, and two
 // spheres' fields differ where their surfaces meet. The slopes blend, as the blend's
-// own slope is not the field's. The spheres are those the cells that hold `pos` list.
-public float4 graph_fluence(float3 pos, uint near, float transport, out float4 gradient[3])
+// own slope is not the field's. The spheres are those the cells that hold `brick` of
+// `cascade` list.
+public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transport, out float4 gradient[3])
 {
     for (uint axis = 0; axis < 3; axis++)
         gradient[axis] = 0.0;
-    uint cascade = cascade_of(pos, near);
-    if (cascade >= bricks.size.y)
-        return 0.0;
-    uint3 brick = min(uint3((pos - bricks.corners[cascade].xyz) / brick_edge(cascade)), bricks.size.x - 1);
     uint lists[LIST_LEVELS];
     float least_gap = FLOAT_MAX;
     for (uint level = 0; level < LIST_LEVELS; level++)
@@ -129,6 +126,33 @@ public float4 graph_fluence(float3 pos, uint near, float transport, out float4 g
     for (uint axis = 0; axis < 3; axis++)
         gradient[axis] /= weights;
     return fluence / weights;
+}
+
+// `graph_fluence` at `pos` by the brick that holds it, found from `near`, a cascade
+// taken to be near it.
+public float4 graph_fluence(float3 pos, uint near, float transport, out float4 gradient[3])
+{
+    uint cascade = cascade_of(pos, near);
+    if (cascade >= bricks.size.y)
+    {
+        for (uint axis = 0; axis < 3; axis++)
+            gradient[axis] = 0.0;
+        return 0.0;
+    }
+    uint3 brick = min(uint3((pos - bricks.corners[cascade].xyz) / brick_edge(cascade)), bricks.size.x - 1);
+    return graph_fluence(pos, cascade, brick, transport, gradient);
+}
+
+// The sun's fluence at a point with the table's correction, and the sky's: what the
+// view scatters of the solve's `fluence` there, of slopes `gradient`, where the
+// optical depths of cloud towards the sun along `sun` and on past the point are
+// `depths`.
+public float4 corrected_fluence(float4 fluence, float4 gradient[3], float3 sun, float2 depths, float transport)
+{
+    float share = 1.0 - cloud_phase_mean_cosine(true);
+    float slope = -dot(float3(gradient[0].x, gradient[1].x, gradient[2].x), sun);
+    fluence.x += sun_correction(share * depths.x, share * depths.y, fluence.x, slope / transport);
+    return max(fluence, 0.0);
 }
 
 // What the diffusion misses of the sun's fluence, per unit irradiance, from the table

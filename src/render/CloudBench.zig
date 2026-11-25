@@ -465,6 +465,7 @@ pub fn record(
         const graph = &mode.graph.?;
         try graph.build(run, mode.spheres.poolThreads(), frame.cloud_bench.march[1]);
         try graph.solve(run, mode.spheres.poolThreads(), @intFromFloat(frame.cloud_bench.march[2]), frame.cloud_bench.march[3]);
+        if (!flags.sphere_light_direct and mode.spheres.poolThreads() > 0) try graph.lightBricks(run, mode.bricks.arguments);
     }
 
     const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));

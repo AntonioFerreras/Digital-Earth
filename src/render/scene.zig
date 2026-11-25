@@ -160,6 +160,9 @@ pub const CloudBench = struct {
     /// take the sweep's eigenvalues to lie within.
     sphere_light_sweeps: u32 = 16,
     sphere_light_radius: f64 = 0.95,
+    /// Where the approximation's march reads it: from the bricks, which hold it at a
+    /// few points each, or from the spheres at every step, which is slower and exact.
+    sphere_light_read: SphereLightRead = .bricks,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
@@ -184,6 +187,7 @@ pub const CloudBench = struct {
     pub const cloud_name = "procedural";
     /// `sky_side` at most: the square's clouds fill the sphere pool's blocks
     /// (clouds/Spheres.zig's `clouds_max`).
+    pub const SphereLightRead = enum(u8) { bricks, spheres };
     pub const sky_side_max = 45;
     /// The most sweeps the panel offers of the sphere light's solve.
     pub const sphere_light_sweeps_max = 64;
@@ -260,7 +264,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,

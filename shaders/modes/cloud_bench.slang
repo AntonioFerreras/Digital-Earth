@@ -261,9 +261,10 @@ interface IViewMarch
     bool active();
     // The optical depth it has attenuated by so far, with which its steps lengthen.
     float depth();
-    // A step of length `dt` at `position`, of extinction `extinction` > 0.
+    // A step of length `dt` at `position`, of extinction `extinction` > 0, where the
+    // bricks hold the sphere light `baked`.
     [mutating]
-    void step(float3 position, float extinction, float dt, inout Rng rng);
+    void step(float3 position, float extinction, float dt, float4 baked, inout Rng rng);
 };
 
 // The approximation's march. The octaves take the sky's light to reach a point along
@@ -311,7 +312,7 @@ struct ViewMarch : IViewMarch
     }
 
     [mutating]
-    void step(float3 position, float extinction, float dt, inout Rng rng)
+    void step(float3 position, float extinction, float dt, float4 baked, inout Rng rng)
     {
         float step_depth = extinction * dt;
         float weight = extinction * transmittance * step_integral(step_depth) * dt;
@@ -369,7 +370,7 @@ void march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float p
                 density = walk.density(position);
             }
             if (density > 0.0)
-                march.step(position, extinction * density, dt, rng);
+                march.step(position, extinction * density, dt, walk.light(position), rng);
             t += dt;
         }
     }
@@ -396,12 +397,14 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
 // through the rescaled medium, whose extinction is `share` of the cloud's, scatters
 // isotropically there and fades through it on its way to the view; the solve's
 // fluence scatters and fades as that beam does; the forward series fades through the
-// whole extinction.
+// whole extinction. The fluence is the bricks', or with
+// CLOUD_BENCH_SPHERE_LIGHT_DIRECT read from the spheres at the step itself.
 struct LightMarch : IViewMarch
 {
     uint cascade;
     Light light;
     bool sun_shines;
+    bool direct;
     // Of the cosine between the sun's light and the view's: `forward_single` and
     // `forward_angle`.
     float single_phase;
@@ -420,6 +423,7 @@ struct LightMarch : IViewMarch
         cascade = 0;
         light = Light();
         sun_shines = any(light.sun > 0.0);
+        direct = (bench.options.z & CLOUD_BENCH_SPHERE_LIGHT_DIRECT) != 0;
         float cos_theta = dot(dir, light.sun_direction);
         single_phase = forward_single(cos_theta);
         series_angle = forward_angle(cos_theta);
@@ -447,26 +451,27 @@ struct LightMarch : IViewMarch
     }
 
     [mutating]
-    void step(float3 position, float extinction, float dt, inout Rng rng)
+    void step(float3 position, float extinction, float dt, float4 baked, inout Rng rng)
     {
         float step_depth = share * extinction * dt;
         float rescaled = share * extinction * transmittance * step_integral(step_depth) * dt / (4.0 * PI);
-        float4 gradient[3];
-        float4 fluence = graph_fluence(position, cascade, transport, gradient);
+        float2 offsets = rng.next4().xy;
+        float full = bench_extinction();
+        // The optical depth towards the sun, as far as the series tells depths apart.
+        float towards = sun_shines ? brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.x) : 0.0;
+        float4 fluence = baked;
+        if (direct)
+        {
+            float4 gradient[3];
+            fluence = graph_fluence(position, cascade, transport, gradient);
+            float past = sun_shines ? brick_optical_depth(position, -light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.y) : 0.0;
+            fluence = corrected_fluence(fluence, gradient, light.sun_direction, float2(towards, past), transport);
+        }
         if (sun_shines)
         {
-            // The optical depths towards the sun and on past the step, as far as the
-            // series and the correction's table tell depths apart.
-            float2 offsets = rng.next4().xy;
-            float full = bench_extinction();
-            float2 depths = float2(brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.x),
-                                   brick_optical_depth(position, -light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.y));
-            float sun_slope = -dot(float3(gradient[0].x, gradient[1].x, gradient[2].x), light.sun_direction);
-            fluence.x += sun_correction(share * depths.x, share * depths.y, fluence.x, sun_slope / transport);
-            float forward = forward_series(depths.x + view_depth + 0.5 * extinction * dt, single_phase, series_angle);
-            radiance += light.sun * (rescaled * exp(-share * depths.x) + extinction * dt * forward);
+            float forward = forward_series(towards + view_depth + 0.5 * extinction * dt, single_phase, series_angle);
+            radiance += light.sun * (rescaled * exp(-share * towards) + extinction * dt * forward);
         }
-        fluence = max(fluence, 0.0);
         radiance += rescaled * (light.sun * fluence.x + fluence.yzw);
         transmittance *= exp(-step_depth);
         view_depth += extinction * dt;

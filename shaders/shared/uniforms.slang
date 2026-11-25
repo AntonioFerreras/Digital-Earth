@@ -85,8 +85,11 @@ public static const uint CLOUD_BENCH_SUN = 1u << 1;
 // The approximation's step phase comes from a blue noise tile over the screen instead
 // of the per-pixel hash (modes/cloud_bench.slang).
 public static const uint CLOUD_BENCH_BLUE_NOISE = 1u << 2;
-// The sphere light's cells are made each frame.
+// The sphere light, made each frame, lights the approximation in place of the octaves.
 public static const uint CLOUD_BENCH_SPHERE_LIGHT = 1u << 3;
+// The approximation reads the sphere light from the spheres at each of its steps, not
+// from the bricks.
+public static const uint CLOUD_BENCH_SPHERE_LIGHT_DIRECT = 1u << 4;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
