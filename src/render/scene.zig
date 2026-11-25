@@ -136,6 +136,12 @@ pub const CloudBench = struct {
     /// The wind along x that carries the sky's clouds, and how long it has blown.
     sky_wind_m_s: f64 = 10,
     sky_time_s: f64 = 0,
+    /// A cloud of the sky farther than `sky_far_m` from the camera grows the first
+    /// `sky_far_spheres` of its spheres alone, which are its largest: every part of a
+    /// frame that runs a sphere at a time costs by how many there are, and most of a
+    /// sky's lie far off. All of them at the default.
+    sky_far_m: f64 = 0,
+    sky_far_spheres: u32 = sky_far_spheres_max,
     /// The approximation's light past the sun's single scattering, by Wrenninge, Kulla
     /// and Lundqvist 2013's octaves ("Oz: The Great and Volumetric"), which bake and
     /// solve nothing: at each step of the view each light is scattered `octaves` times
@@ -189,6 +195,9 @@ pub const CloudBench = struct {
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const SphereLightRead = enum(u8) { bricks, spheres };
     pub const sky_side_max = 45;
+    /// `sky_far_spheres` at most: all a cloud grows (clouds/Spheres.zig's
+    /// `cloud_spheres_max`).
+    pub const sky_far_spheres_max = 128;
     /// The most sweeps the panel offers of the sphere light's solve.
     pub const sphere_light_sweeps_max = 64;
     /// The panel's `sky_wind_m_s` at most, a gale's.
@@ -279,6 +288,7 @@ pub const CloudBench = struct {
                 @floatCast(bench.sky_wind_m_s * bench.sky_time_s / metres_per_unit),
                 0,
             },
+            .sky_far = .{ @floatCast(bench.sky_far_m / metres_per_unit), @floatFromInt(bench.sky_far_spheres), 0, 0 },
         };
     }
 };

@@ -153,7 +153,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     CloudRecord record;
     record.place = float4(at.x, pool.sky.y - dot(at, at) / (2.0 * planet), at.y, pool.sky.z);
     record.turn = float4(cos(turn), sin(turn), 0.0, 0.0);
-    record.seed = uint4(hash.w, CLOUD_SPHERES_MAX, pool.counts.w, 0);
+    record.seed = uint4(hash.w, distance(at, camera) > pool.sky.w ? pool.counts.y : CLOUD_SPHERES_MAX, pool.counts.w, 0);
     cloud_records_target[thread.x] = record;
 }
 

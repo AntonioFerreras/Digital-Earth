@@ -141,15 +141,20 @@ pub const Sky = struct {
     drift: [2]f32,
     /// The scales of billows on every cloud.
     billows: u32,
+    /// A cloud farther than `far` from the camera grows `far_spheres` at most.
+    far: f32,
+    far_spheres: u32,
 };
 
 /// The clouds are `sky`'s from the next `make` on.
 pub fn placeSky(spheres: *Spheres, sky: Sky) void {
     assert(sky.side > 0 and sky.side * sky.side <= clouds_max);
+    assert(sky.far_spheres > 0 and sky.far_spheres <= cloud_spheres_max);
     spheres.shared.counts[0] = sky.side * sky.side;
+    spheres.shared.counts[1] = sky.far_spheres;
     spheres.shared.counts[2] = sky.side;
     spheres.shared.counts[3] = sky.billows;
-    spheres.shared.sky = .{ sky.tile, sky.height, sky.scale, 0 };
+    spheres.shared.sky = .{ sky.tile, sky.height, sky.scale, sky.far };
     spheres.shared.drift = .{ sky.drift[0], sky.drift[1], 0, 0 };
 }
 

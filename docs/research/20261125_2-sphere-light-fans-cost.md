@@ -126,4 +126,28 @@ reading the others' heads; 4.5 testing the spheres of lists outside the held cel
 - **The exchange slots.** Not a cost but a loss: 36% of cells on the 1,024 clouds
   and 35% on the 2,025 see more sources than 32 slots hold. A slot's sums are now 44 bytes a group, so more slots
   cost shared memory no longer; the buffer a sweep reads is what grows.
-- **Fewer far spheres** remains the large one: both the rays and the lists shrink.
+- **Fewer far spheres** is the large one: both the rays and the lists shrink.
+  Measured below.
+
+## Fewer far spheres
+
+A cloud's recipe grows its largest spheres first, so a cloud held to its first N is
+the same cloud without its smallest. Two settings, `sky_far_m` and
+`sky_far_spheres`, hold every cloud of the sky past a distance from the camera to a
+count; the defaults leave every cloud whole. The switch at the distance is abrupt:
+a cloud that crosses it gains or loses its small spheres in one frame.
+
+`presets/sky-clouds.zon` with the sphere light on, 1,024 clouds, 1920x1080, the
+fastest of three runs of 200 frames, ms. The view has a cloud filling the frame,
+which is why the march is long.
+
+| past 15 km a cloud grows | spheres | fans | sweeps | other parts a sphere | bricks fill | march | frame |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| all | 126,443 | 18.2 | 12.1 | 8.3 | 4.1 | 31.7 | 75.9 |
+| 64 | 70,292 | 8.3 | 6.2 | 5.7 | 3.6 | 32.5 | 58.0 |
+| 30 | 38,196 | 4.3 | 2.8 | 4.4 | 3.5 | 31.4 | 48.7 |
+
+The rays fall faster than the spheres do, a search having fewer to test as well as
+there being fewer searches. At 64 a cloud keeps its rows, lobes, tower and small
+spheres and loses its tiny ones; at 30 it loses the small ones too, and its outline
+changes where it is seen large.

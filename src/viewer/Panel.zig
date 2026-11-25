@@ -319,6 +319,13 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const wind_min: f64 = 0;
     const wind_max: f64 = scene.CloudBench.sky_wind_max_m_s;
     _ = c.ImGui_SliderScalarEx("sky wind m/s", c.ImGuiDataType_Double, &bench.sky_wind_m_s, &wind_min, &wind_max, "%.1f", c.ImGuiSliderFlags_AlwaysClamp);
+    // To the corners of the sky's square.
+    const far_min: f64 = 0;
+    const far_max: f64 = @as(f64, @floatFromInt(bench.sky_side)) * bench.sky_tile_m * std.math.sqrt1_2;
+    _ = c.ImGui_SliderScalarEx("sky far from m", c.ImGuiDataType_Double, &bench.sky_far_m, &far_min, &far_max, "%.0f", c.ImGuiSliderFlags_AlwaysClamp);
+    const far_spheres_min: u32 = 1;
+    const far_spheres_max: u32 = scene.CloudBench.sky_far_spheres_max;
+    _ = c.ImGui_SliderScalarEx("sky far spheres", c.ImGuiDataType_U32, &bench.sky_far_spheres, &far_spheres_min, &far_spheres_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
     {
         const octaves_min: u32 = @intFromFloat(ranges.bench_octaves.min);
         const octaves_max: u32 = @intFromFloat(ranges.bench_octaves.max);

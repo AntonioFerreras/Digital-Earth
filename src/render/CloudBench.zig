@@ -104,6 +104,7 @@ const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge
 
 comptime {
     std.debug.assert(scene.CloudBench.sky_side_max * scene.CloudBench.sky_side_max <= Spheres.clouds_max);
+    std.debug.assert(scene.CloudBench.sky_far_spheres_max == Spheres.cloud_spheres_max);
 }
 
 /// Where a kernel declares the bench's globals, the sphere pool's, the bricks' and the
@@ -450,6 +451,8 @@ pub fn record(
             .scale = first.place[3],
             .drift = .{ sky[2], sky[3] },
             .billows = first.seed[2],
+            .far = frame.cloud_bench.sky_far[0],
+            .far_spheres = @intFromFloat(frame.cloud_bench.sky_far[1]),
         });
     } else try mode.spheres.place(shared.device, clouds.slice());
     mode.bricks.follow(toBench(bench, frame.uniforms.camera_position));

@@ -59,6 +59,7 @@ pub const CloudBenchUniforms = extern struct {
     samples: [4]u32,
     octaves: [4]f32,
     sky: [4]f32,
+    sky_far: [4]f32,
 };
 
 pub const SpherePoolUniforms = extern struct {
