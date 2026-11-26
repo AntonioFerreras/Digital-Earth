@@ -223,9 +223,34 @@ public struct BrickWalk
         enter(start);
     }
 
+    // A walk along `dir` from `pos`, a point of the brick `from` is at and not air:
+    // it starts in that brick with no search for its place.
+    public __init(BrickWalk from, float3 pos, float3 dir)
+    {
+        this = from;
+        this.pos = pos;
+        this.dir = dir;
+        inverse = safe_inverse(dir);
+        left = WALK_STRETCHES_MAX;
+        step = select(crosses(dir), int3(sign(dir)), int3(0));
+        start = 0.0;
+        step_from(brick_edge(cascade), 0.0);
+    }
+
     public bool active()
     {
         return left > 0;
+    }
+
+    // Has the walk step from brick to brick from the brick at `low`, of edge `edge`,
+    // its stretch there ending no sooner than `least`.
+    [mutating]
+    void step_from(float edge, float least)
+    {
+        next = select(crosses(dir), (low + select(dir > 0.0, float3(edge), float3(0.0)) - pos) * inverse, float3(FLOAT_MAX));
+        apart = select(crosses(dir), abs(edge * inverse), float3(FLOAT_MAX));
+        stop = max(min(min(next.x, next.y), next.z), least);
+        stepping = true;
     }
 
     [mutating]
@@ -281,10 +306,7 @@ public struct BrickWalk
         {
             word = brick_table[brick_index(cascade, uint3(brick))];
             low = corner + float3(brick) * edge;
-            next = select(crosses(dir), (low + select(dir > 0.0, float3(edge), float3(0.0)) - pos) * inverse, float3(FLOAT_MAX));
-            apart = select(crosses(dir), abs(edge * inverse), float3(FLOAT_MAX));
-            stop = max(min(min(next.x, next.y), next.z), probe);
-            stepping = true;
+            step_from(edge, probe);
             return;
         }
         if (cloudy)
@@ -382,6 +404,22 @@ public struct BrickWalk
         return depth;
     }
 
+    // The optical depth of the walk from its stretch on, as far as `reach` along the
+    // ray or to where it leaves the cascades, at `extinction` per unit density, or a
+    // value past `depth_max` once it exceeds it: its stretches' `optical_depth`, each
+    // read `offset` along its steps.
+    [mutating]
+    public float depth_ahead(float reach, float extinction, float depth_max, float offset)
+    {
+        float depth = 0.0;
+        for (; active() && start < reach && depth <= depth_max; advance())
+        {
+            if (!air())
+                depth += optical_depth(reach, extinction, depth, offset);
+        }
+        return depth;
+    }
+
     // The optical depth from `at`, a point of a stretch that is not air, to the sun,
     // at `extinction` per unit density, or a value past `depth_max` once it exceeds
     // it: walked as far as the brick's sun plane, each step read `offset` of its
@@ -390,7 +428,8 @@ public struct BrickWalk
     public float sun_depth(float3 at, float extinction, float depth_max, float offset)
     {
         float3 sun = frame.sun_direction.xyz;
-        float depth = brick_optical_depth(at, sun, cascade, extinction, sun_plane(at, sun, low, brick_edge(cascade)), depth_max, offset);
+        BrickWalk towards = BrickWalk(this, at, sun);
+        float depth = towards.depth_ahead(sun_plane(at, sun, low, brick_edge(cascade)), extinction, depth_max, offset);
         uint slot = word >> BRICK_SLOT_SHIFT;
         if (slot == 0 || depth > depth_max)
             return depth;
@@ -402,19 +441,11 @@ public struct BrickWalk
     }
 };
 
-// The optical depth from `pos`, near cascade `near`, along `dir` as far as `reach` or
-// to where the ray leaves the cascades, at `extinction` per unit density, or a value
-// past `depth_max` once it exceeds it: its stretches' `optical_depth`, each read
-// `offset` along its steps.
+// `depth_ahead` of the walk from `pos`, near cascade `near`, along `dir`.
 public float brick_optical_depth(float3 pos, float3 dir, uint near, float extinction, float reach, float depth_max, float offset)
 {
-    float depth = 0.0;
-    for (BrickWalk walk = BrickWalk(pos, dir, 0.0, near); walk.active() && walk.start < reach && depth <= depth_max; walk.advance())
-    {
-        if (!walk.air())
-            depth += walk.optical_depth(reach, extinction, depth, offset);
-    }
-    return depth;
+    BrickWalk walk = BrickWalk(pos, dir, 0.0, near);
+    return walk.depth_ahead(reach, extinction, depth_max, offset);
 }
 
 // The distance from `pos`, near cascade `near`, along `dir` to the ray's first

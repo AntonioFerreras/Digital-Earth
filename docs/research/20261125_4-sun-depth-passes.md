@@ -121,6 +121,23 @@ Against the walk at 64 frames, pixels of 2,073,600 off by more than 24 of 255: 1
 the preset view, 99 at sky time 120 s, none with the sun 44° up. They lie on far
 clouds' rims. The pools take 312 MB whether the setting is on or not.
 
-Not done: `light_bricks` still walks towards the sun from its nodes; the march's walk
-to the plane goes through the general brick walk, which a walk made for a reach of
-two bricks would shorten.
+Not done: `light_bricks` still walks towards the sun from its nodes.
+
+## The walk to the plane, started in the step's brick
+
+The numbers above were taken while the desktop shared the GPU. Alone on it the
+march with rays is 4.6 ms, not 6.6. Starting the walk to the plane in the step's own
+brick, with no search for its place, makes it 4.4; keeping it from brick to brick
+across a group's edge as well changes nothing more, and is not in. The picture is the
+same to 1 of 255. With no sun the march is 1.7, so what is left of the sun's part is
+the voxels read on the way to the plane, 7 on average, and the read past it.
+
+Same view, three runs of 200 frames, the fastest, ms; the ramp of the far clouds'
+spheres is from all at 5 km down to the count at 15 km:
+
+| | fans | sweeps | march | frame |
+| --- | --- | --- | --- | --- |
+| walk, all spheres | 17.9 | 11.9 | 31.9 | 74.5 |
+| rays, all spheres | 18.2 | 11.7 | 4.4 | 47.9 |
+| rays, down to 64 spheres | 8.1 | 5.9 | 4.4 | 28.9 |
+| rays, down to 30 spheres | 3.6 | 2.1 | 4.5 | 19.0 |
