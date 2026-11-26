@@ -1396,10 +1396,13 @@ void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     lists.short = held_short;
     fans_bin(sphere, thread);
     GroupMemoryBarrierWithGroupSync();
-    if (exposed(thread / FAN_RAYS))
+    // A cut sphere's whole cell serves the first stage of the solve alone: it takes
+    // one ray of each point's fan, a different one from point to point.
+    bool cut = cut_cells_of(cell).y > 0;
+    if (exposed(thread / FAN_RAYS) && (!cut || thread % FAN_RAYS == (thread / FAN_RAYS) % FAN_RAYS))
     {
         float3 normal = fibonacci(thread / FAN_RAYS, SURFACE_POINTS);
-        walk_fan_ray(sphere, lists, normal, thread, Monomials(normal), SHARE_STEPS);
+        walk_fan_ray(sphere, lists, normal, thread, Monomials(normal), cut ? float(FAN_RAYS) * SHARE_STEPS : SHARE_STEPS);
     }
     GroupMemoryBarrierWithGroupSync();
     write_fans(cell, sphere, 0.0, SURFACE_POINTS, thread, SHARE_STEPS);

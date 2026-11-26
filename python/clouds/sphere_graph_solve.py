@@ -195,9 +195,11 @@ def face_samples(spheres: np.ndarray, i: int, j: int) -> tuple[np.ndarray, np.nd
     return points, normal, np.pi * radius * radius / FACE_SAMPLES
 
 
-def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool = True, reach: float = np.inf, limit: float = np.inf) -> dict:
+def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool = True, reach: float = np.inf, limit: float = np.inf,
+          one_ray: np.ndarray | None = None) -> dict:
     """The cells of `spheres` as shaders/modes/cloud_cells.slang measures them, and the sun's deposit in each. A ray
-    from a cell's exposed point is followed as far as `reach`. A sphere whose cell would be more than `limit` transport
+    from a cell's exposed point is followed as far as `reach`; a whole sphere that `one_ray` marks, one the shaders
+    cut, takes one ray of each point's fan, for all of it. A sphere whose cell would be more than `limit` transport
     mean free paths in radius is cut into cells about `sites_of`'s sites: cell `first[i] + a` is sphere i's a-th, and
     with no limit cell i is sphere i's."""
     n = len(spheres)
@@ -404,7 +406,10 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
             crossed = (hit >= 0) & (-b - root > 0.0)
             crossed[i] = False
             taken = []
+            single = one_ray is not None and each[i] == 1 and one_ray[i]
             for ray in range(FAN_RAYS):
+                if single and ray != point_index % FAN_RAYS:
+                    continue
                 others = np.nonzero(crossed[:, ray])[0]
                 # A ray that first meets a sphere past its reach sees the sky.
                 if len(others) and (-b - root)[others, ray].min() >= reach:
@@ -412,7 +417,7 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
                 for index, at, share in walk((-b - root)[others, ray], (-b + root)[others, ray], 2.0 * b[others, ray], offset[others], transport, through):
                     source = others[index]
                     source_cell = first[source] if each[source] == 1 else int(cell_at((origin + at * dirs[ray])[None, :], source, valid if holds[source] else None)[0])
-                    taken.append((source_cell, fan[ray, 2] * 2.0 / FAN_RAYS * share))
+                    taken.append((source_cell, fan[ray, 2] * 2.0 / FAN_RAYS * share * (FAN_RAYS if single else 1)))
             exposed[cell].append((pos, taken))
     surface = [None] * m
     inverse = np.zeros_like(block)
@@ -625,7 +630,7 @@ def main() -> None:
     index[grown] = np.arange(len(grown))
     spheres = placed[grown]
     transport = (1.0 - common.droplet_mean_cosine()) * args.extinction * common.METRES_PER_UNIT
-    geo = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT)
+    geo = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT, one_ray=ranges[grown, RANGE_CUT_COUNT] > 1)
     valid = geo["valid"]
     relative = lambda got, want: np.abs(got - want).sum() / np.abs(want).sum()
 
