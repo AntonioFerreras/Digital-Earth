@@ -79,6 +79,25 @@ free paths across.
 The varied sky in the bench, by the one extinction all its clouds have: 17.0 of 255
 at 0.2, 12.6 at 0.1, 10.7 at 0.07; the old sky at 0.2 is 8.6.
 
+## A large cloud of small spheres
+
+The same test at 0.2 per metre on a cloud's shape made 2 and 4 times larger: with its
+own spheres as many times larger, and filled with spheres of 100 m, a small cloud's
+large ones, on a body-centred lattice that leaves no gap. Four clouds at size 2, two
+at size 4; a size-1 cloud measures 11.0%.
+
+| size | spheres | count | solve alone | with the table |
+| --- | --- | --- | --- | --- |
+| 2 | scaled | 124 | 25.0% | 19.3% |
+| 2 | 100 m | 190 | 18.0% | 11.1% |
+| 4 | scaled | 124 | 28.7% | 24.3% |
+| 4 | 100 m | 1,470 | 15.3% | 10.9% |
+
+A cloud of any size at this extinction is as accurate as a small one while its cells
+are as small as a small one's: it is the cell's optical size that counts, not the
+cloud's. The lattice has no small spheres on its surface, so it tests the light and
+not the look.
+
 ## Open
 
 How to keep a cell thin: a real cumulus's extinction, which grows with its depth and
