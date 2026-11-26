@@ -154,8 +154,8 @@ pool of half as many is 0.4 GB.
    the dump checked against NumPy. Done.
 3. The bench against its reference on skies of size 2 and 4 at 0.2 per metre, cut
    and uncut, and the frame's parts timed. Done for size 2 and the preset's sky,
-   17.0 to 12.8 of 255 on the latter; the cut's kernels take about 11 ms where 8 was
-   the estimate, timed on a busy GPU. A sky all of size 4 has more cut cells than
-   there is room for.
+   17.0 to 12.8 of 255 on the latter; the cut adds 9.5 ms to the cells and light
+   where 8 was the estimate, timed on a busy GPU, and the second stage sweeps the
+   cut cells alone. A sky all of size 4 has more cut cells than there is room for.
 4. The table refitted if step 3 shows it matters. Not done: a sky of size 2 is
    still 2.5 of 255 above one of size 1.

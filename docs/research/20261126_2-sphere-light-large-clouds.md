@@ -286,6 +286,30 @@ while other programs held the GPU 40 to 98% busy and the frame with whole cells 
 about 11 with the GPU free by the frame's ratio. The rays of the cut cells' fans are
 4.6 of their 6.3, the faces between a sphere's cells most of the faces' 4.0.
 
+Then made cheaper, each change checked against NumPy and the reference:
+
+- A cut sphere's face samples, each pair of sites' and each neighbour's, shared out
+  among its group's threads as one list taken in step, and only a face's own samples
+  walked where its block is summed: cut faces 4.0 to 1.5 to 1.8.
+- The second stage sweeps the cut cells alone, the whole cells keeping the numbers
+  their own sweeps left, copied once into the second copy: 11.6 and 12.8 of 255 as
+  before (11.7 and 12.7), cut sweeps 2.6 to 0.8.
+- A cut sphere's whole cell, which only the first stage reads, takes one ray of each
+  point's fan, a different one from point to point: 11.7 and 12.8, about 0.6 less.
+
+Tried and dropped: a group to a cut sphere for its cells' fans, which holds the
+spheres its rays may meet once (10 ms, the group's threads idle while one cell's few
+rays are walked); the lists a cut cell's rays read held about its site or over it on
+the surface (no change); two rays a point of a cut cell (14.6 and 15.7 of 255).
+
+Whole and cut runs interleaved on the preset's sky, the least of seven each, the GPU
+held 30 to 100% busy by other programs: the cells' and light's parts 20.9 ms whole,
+30.4 cut, +9.5; the frame 37.5 and 47.8. Of the +9.5 the cut cells' fans are 5.4, of
+which their set-up is about 1 and the rest their rays, which walk the bricks as far
+as `sphere_light_reach_m`: at 1000 m rather than 2000 the fans of both kinds are
+about a quarter cheaper, and the preset's sky 13.2 of 255 cut rather than 12.8, 17.2
+whole rather than 17.0. Left at 2000.
+
 ## Open
 
 How to keep a cell thin: a real cumulus's extinction, which grows with its depth and
