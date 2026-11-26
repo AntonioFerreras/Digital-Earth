@@ -61,6 +61,8 @@ pub const CloudBenchUniforms = extern struct {
     octaves: [4]f32,
     sky: [4]f32,
     sky_far: [4]f32,
+    sky_cover: [4]f32,
+    sky_sizes: [4]f32,
 };
 
 pub const SpherePoolUniforms = extern struct {
@@ -68,6 +70,8 @@ pub const SpherePoolUniforms = extern struct {
     sky: [4]f32,
     drift: [4]f32,
     far: [4]f32,
+    cover: [4]f32,
+    sizes: [4]f32,
 };
 
 /// BILLOW_SCALES.

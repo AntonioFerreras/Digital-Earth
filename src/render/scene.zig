@@ -136,6 +136,26 @@ pub const CloudBench = struct {
     /// The wind along x that carries the sky's clouds, and how long it has blown.
     sky_wind_m_s: f64 = 10,
     sky_time_s: f64 = 0,
+    /// Which sky: another seed lays its clouds out anew.
+    sky_seed: u32 = 0,
+    /// Where the sky's clouds lie: `sky_coverage` of its tiles hold one. Patches
+    /// `sky_patch_m` across, which the wind carries with the clouds, swing that share
+    /// by `sky_patchiness` at the most between their middles and the gaps between
+    /// them, so that clouds gather in places and leave others clear; with none a
+    /// tile is as likely to hold a cloud as the next.
+    sky_coverage: f64 = 0.6,
+    sky_patchiness: f64 = 1.5,
+    sky_patch_m: f64 = 24000,
+    /// The sky's clouds' sizes, as multiples of the first of the config's clouds':
+    /// between the two, and as many fewer of a size as that size to the power, which
+    /// Neggers, Jonker and Siebesma 2003 found 1.7 for the cumulus of a large-eddy
+    /// simulation. A cloud's far distances are as many times farther as it is large.
+    sky_size_min: f64 = 0.5,
+    sky_size_max: f64 = 4,
+    sky_size_power: f64 = 1.7,
+    /// Whether the sky's clouds are all the recipe's own two rows and one tower, or
+    /// each by its seed has its own rows and towers, taller the larger it is.
+    sky_shapes: SkyShapes = .varied,
     /// A cloud of the sky farther than `sky_far_m` from the camera grows the first
     /// `sky_far_spheres` of its spheres alone, which are its largest: every part of a
     /// frame that runs a sphere at a time costs by how many there are, and most of a
@@ -203,6 +223,9 @@ pub const CloudBench = struct {
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const SphereLightRead = enum(u8) { bricks, spheres };
     pub const SunDepthRead = enum(u8) { walk, rays };
+    pub const SkyShapes = enum(u8) { recipe, varied };
+    /// A float of the uniforms holds it whole.
+    pub const sky_seed_max = 9999;
     pub const sky_side_max = 45;
     /// `sky_far_spheres` at most: all a cloud grows (clouds/Spheres.zig's
     /// `cloud_spheres_max`).
@@ -298,6 +321,8 @@ pub const CloudBench = struct {
                 0,
             },
             .sky_far = .{ @floatCast(bench.sky_near_m / metres_per_unit), @floatCast(bench.sky_far_m / metres_per_unit), @floatFromInt(bench.sky_far_spheres), 0 },
+            .sky_cover = .{ @floatCast(bench.sky_coverage), @floatCast(bench.sky_patchiness), @floatCast(bench.sky_patch_m / bench.sky_tile_m), @floatFromInt(@backingInt(bench.sky_shapes)) },
+            .sky_sizes = .{ @floatCast(bench.sky_size_min), @floatCast(@max(bench.sky_size_min, bench.sky_size_max)), @floatCast(bench.sky_size_power), @floatFromInt(bench.sky_seed) },
         };
     }
 };

@@ -56,6 +56,11 @@ pub const ranges = struct {
     pub const bench_octaves: Range = .{ .min = 1, .max = 16 };
     /// Below 0.1 the sixteenth octave's depth is scaled past any cloud's.
     pub const bench_octave_attenuation: Range = .{ .min = 0.1, .max = 1 };
+    pub const bench_sky_coverage: Range = .{ .min = 0, .max = 1 };
+    pub const bench_sky_patchiness: Range = .{ .min = 0, .max = 4 };
+    pub const bench_sky_patch_m: Range = .{ .min = 3000, .max = 96000 };
+    pub const bench_sky_size: Range = .{ .min = 0.25, .max = 4 };
+    pub const bench_sky_size_power: Range = .{ .min = 0, .max = 3 };
     pub const bench_octave_contribution: Range = .{ .min = 0, .max = 1 };
     pub const bench_octave_eccentricity: Range = .{ .min = 0, .max = 1 };
     /// From the ground to the tropopause, where the storms top out.
@@ -319,6 +324,16 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const wind_min: f64 = 0;
     const wind_max: f64 = scene.CloudBench.sky_wind_max_m_s;
     _ = c.ImGui_SliderScalarEx("sky wind m/s", c.ImGuiDataType_Double, &bench.sky_wind_m_s, &wind_min, &wind_max, "%.1f", c.ImGuiSliderFlags_AlwaysClamp);
+    const seed_min: u32 = 0;
+    const seed_max: u32 = scene.CloudBench.sky_seed_max;
+    _ = c.ImGui_SliderScalarEx("sky seed", c.ImGuiDataType_U32, &bench.sky_seed, &seed_min, &seed_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    slider("sky coverage", &bench.sky_coverage, ranges.bench_sky_coverage);
+    slider("sky patchiness", &bench.sky_patchiness, ranges.bench_sky_patchiness);
+    logSlider("sky patch m", &bench.sky_patch_m, ranges.bench_sky_patch_m);
+    logSlider("sky size least", &bench.sky_size_min, ranges.bench_sky_size);
+    logSlider("sky size most", &bench.sky_size_max, ranges.bench_sky_size);
+    slider("sky size power", &bench.sky_size_power, ranges.bench_sky_size_power);
+    enumCombo(scene.CloudBench.SkyShapes, "sky shapes", &bench.sky_shapes);
     // To the corners of the sky's square.
     const far_min: f64 = 0;
     const far_max: f64 = @as(f64, @floatFromInt(bench.sky_side)) * bench.sky_tile_m * std.math.sqrt1_2;

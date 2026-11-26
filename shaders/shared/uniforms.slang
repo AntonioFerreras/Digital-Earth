@@ -135,13 +135,17 @@ public struct CloudBenchUniforms {
     public float4 sky;
     // The sky's far clouds (SpherePoolUniforms' `far`).
     public float4 sky_far;
+    // Where the sky's clouds lie and how large they are (SpherePoolUniforms' `cover`
+    // and `sizes`), and in the sizes' w the sky's seed.
+    public float4 sky_cover;
+    public float4 sky_sizes;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).
 public struct SpherePoolUniforms {
-    // x: the clouds; y: unused; z: the clouds along a side of the sky's square about the
-    // camera, or zero where the host placed the clouds; w: the scales of billows a cloud
-    // of the sky has.
+    // x: the clouds; y: the sky's seed, which its clouds' places, sizes and seeds are
+    // drawn by; z: the clouds along a side of the sky's square about the camera, or zero
+    // where the host placed the clouds; w: the scales of billows a cloud of the sky has.
     public uint4 counts;
     // The sky's clouds, in bench units. x: the edge of the tiles of sky that hold one
     // each; y: the height of their recipes' origins; z: lengths per recipe unit;
@@ -153,6 +157,14 @@ public struct SpherePoolUniforms {
     // one farther than y grows z at most, and one between a count that falls evenly
     // with its distance; w: unused.
     public float4 far;
+    // Where the sky's clouds lie. x: the share of its tiles that hold a cloud; y: how
+    // far that share swings between the middles of the cover's patches and the gaps
+    // between them, none at zero; z: a patch's width, in tiles; w: not zero where the
+    // clouds' shapes vary from the recipe's own.
+    public float4 cover;
+    // The sky's clouds' sizes, as multiples of `sky.z`. x: the least; y: the most;
+    // z: the power of a size that the count of clouds of that size falls as; w: unused.
+    public float4 sizes;
 };
 
 // The billows that displace the clouds' surfaces (clouds/sphere_billows.slang).

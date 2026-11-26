@@ -3,10 +3,12 @@
 // where the host has not placed them, `grow` grows every cloud's spheres, and
 // `measure_bands` finds how far each sphere's billows move its surface.
 //
-// `grow` runs a group of threads to a cloud, from its seed alone: two rows of large
-// spheres, lobes on them, a tower with its own lobes, then small and tiny spheres over
+// `grow` runs a group of threads to a cloud, from its seed alone: rows of large
+// spheres, lobes on them, towers with their own lobes, then small and tiny spheres over
 // the surface, each attached to the surface of one grown before it, its parent, and
-// kept where enough of it sticks out of the cluster. The group's first thread draws
+// kept where enough of it sticks out of the cluster. The recipe's own cloud has two
+// rows and one tower; a cloud whose shape varies draws how many of each and how they
+// lie. The group's first thread draws
 // and decides; all of them probe a drawn sphere's surface at once, a probe each, as
 // one thread alone runs long however idle the GPU is. A seed's cloud is the same on every device up to the last bits of its
 // sines: the generator is xoshiro256++ seeded by splitmix64, read as Zig's
@@ -131,11 +133,51 @@ float3 fibonacci_direction(uint index, uint count)
     return float3(s * cos(azimuth), y, s * sin(azimuth));
 }
 
-// A cloud's spheres as they grow, in recipe units, in its block of the buffers.
+// The spheres of a cloud's rows, in recipe units: their radii, how high their centres
+// lie in their radii, and how far that height varies either way.
+static const float2 ROW_RADII = float2(0.9, 1.25);
+static const float ROW_HEIGHT = 0.55;
+static const float ROW_DIP = 0.1;
+// How far below a recipe's origin its rows may reach.
+static const float ROW_DEPTH = (1.0 - ROW_HEIGHT) * ROW_RADII.y + ROW_DIP;
+
+// In [0, 1), from a word of a hash.
+float hash_unit(uint word)
+{
+    return float(word >> 8) / 16777216.0;
+}
+
+// The cover's patches at `tile` of the sky's grid, from 0 in a gap to 1 in a patch's
+// middle: values drawn at the points of a lattice `width` tiles apart, blended
+// smoothly between them.
+float cover_patch(float2 tile, float width, uint seed)
+{
+    float2 at = tile / width;
+    float2 cell = floor(at);
+    float2 within = at - cell;
+    within = within * within * (3.0 - 2.0 * within);
+    float corners[4];
+    for (uint k = 0; k < 4; k++)
+        corners[k] = hash_unit(pcg4d(uint4(uint2(int2(cell) + int2(k & 1, k >> 1)), 2, seed)).x);
+    return lerp(lerp(corners[0], corners[1], within.x), lerp(corners[2], corners[3], within.x), within.y);
+}
+
+// A size between `sizes.x` and `sizes.y` for `unit` of [0, 1), so that the sizes of
+// many fall as the size to the power -`sizes.z`.
+float drawn_size(float3 sizes, float unit)
+{
+    float power = 1.0 - sizes.z;
+    // To the power -1 the sizes' logarithms are even.
+    if (abs(power) < 1e-3)
+        return sizes.x * pow(sizes.y / sizes.x, unit);
+    return pow(lerp(pow(sizes.x, power), pow(sizes.y, power), unit), 1.0 / power);
+}
+
 // A thread to a tile of the sky's square about the camera: the tiles lie on a grid
-// the wind carries, so that a cloud keeps its tile, and with it its seed and its
-// place there, while the camera and the wind move. The clouds' heights follow the
-// planet's curve away from the bench frame's origin.
+// the wind carries, so that a tile keeps its cloud, and with it the cloud's seed, size
+// and place there, while the camera and the wind move. The clouds' lowest spheres lie
+// level, whatever their sizes, and follow the planet's curve away from the bench
+// frame's origin.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void place_clouds(uint3 thread: SV_DispatchThreadID)
@@ -146,18 +188,26 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float edge = pool.sky.x;
     float2 camera = to_bench(frame.camera_position.xyz).xz;
     int2 tile = sky_tile(camera) - int(side / 2) + int2(thread.x % side, thread.x / side);
-    uint4 hash = pcg4d(uint4(uint2(tile), 0, 0));
+    uint4 hash = pcg4d(uint4(uint2(tile), 0, pool.counts.y));
+    uint4 drawn = pcg4d(uint4(uint2(tile), 1, pool.counts.y));
     float2 at = (float2(tile) + float2(hash.xy) / 4294967296.0) * edge + pool.drift.xy;
     float turn = float(hash.z) / 4294967296.0 * 2.0 * PI;
     float planet = PLANET_RADIUS / bench.origin.w;
+    float size = drawn_size(pool.sizes.xyz, hash_unit(drawn.y));
+    float share = saturate(pool.cover.x + pool.cover.y * (2.0 * cover_patch(float2(tile) + 0.5, pool.cover.z, pool.counts.y) - 1.0));
+    bool holds = hash_unit(drawn.x) < share;
     CloudRecord record;
-    record.place = float4(at.x, pool.sky.y - dot(at, at) / (2.0 * planet), at.y, pool.sky.z);
-    float away = distance(at, camera);
+    float scale = pool.sky.z * size;
+    record.place = float4(at.x, pool.sky.y + ROW_DEPTH * (scale - pool.sky.z) - dot(at, at) / (2.0 * planet), at.y, scale);
+    // A cloud as many times larger looks as large from as many times farther.
+    float away = distance(at, camera) / size;
     float thinned = away <= pool.far.x ? 0.0 : away >= pool.far.y ? 1.0 : (away - pool.far.x) / (pool.far.y - pool.far.x);
     float spheres = lerp(float(CLOUD_SPHERES_MAX), pool.far.z, thinned);
     float whole = ceil(spheres);
     record.turn = float4(cos(turn), sin(turn), 0.0, spheres - (whole - 1.0));
-    record.seed = uint4(hash.w, uint(whole), pool.counts.w, 0);
+    record.seed = uint4(hash.w, holds ? uint(whole) : 0, pool.counts.w, 0);
+    float span = log(pool.sizes.y / pool.sizes.x);
+    record.shape = float4(pool.cover.w, span > 0.0 ? log(size / pool.sizes.x) / span : 0.0, 0.0, 0.0);
     cloud_records_target[thread.x] = record;
 }
 
@@ -172,13 +222,35 @@ struct GrowStep
 };
 
 static const uint GROW_STEPS = 4;
-// Lobes on the rows, lobes on the tower, then small and tiny spheres over all.
+// Lobes on the rows, lobes on the towers, then small and tiny spheres over all: as
+// many as the recipe's own cloud grows.
 static const GrowStep grow_steps[GROW_STEPS] = {
     { 10, float2(0.65, 0.95), 0.35, 0.35 },
     { 6, float2(0.3, 0.5), 0.0, 0.4 },
     { 34, float2(0.3, 0.5), -0.25, 0.4 },
     { 60, float2(0.13, 0.24), -0.3, 0.45 },
 };
+
+// The rows of the recipe's own cloud: how many, how far apart, how far along x they
+// run either way, and how much farther along each starts than the one before.
+static const uint ROWS = 2;
+static const float ROW_APART = 1.8;
+static const float ROW_HALF_LENGTH = 3.2;
+static const float ROW_STAGGER = 0.5;
+// Its tower: three spheres, each on the one below.
+static const uint TOWER_SPHERES = 3;
+static const float4 tower[TOWER_SPHERES] = { float4(0.8, 2.6, 0.2, 0.85), float4(1.0, 3.5, 0.1, 0.7), float4(1.15, 4.25, 0.25, 0.55) };
+// What a varied cloud's towers keep of the recipe's: how high above the origin a
+// tower's lowest sphere rests, and how far above a sphere the next one's centre lies,
+// in the lower one's radii.
+static const float TOWER_REST = tower[0].y - tower[0].w;
+static const float TOWER_RISE = (tower[1].y - tower[0].y) / tower[0].w;
+// A varied cloud's rows, towers and the spheres of one at the most, and all its
+// towers' spheres together.
+static const uint VARIED_ROWS_MAX = 3;
+static const uint VARIED_TOWERS_MAX = 3;
+static const uint VARIED_TOWER_SPHERES_MAX = 6;
+static const uint VARIED_TOWERS_SPHERES_MAX = 12;
 
 struct Cluster
 {
@@ -203,6 +275,52 @@ struct Cluster
     // A sphere of a radius within `step.radii` on the surface of one of the `parents.y`
     // spheres from `parents.x`, or with none of any so far, no lower on it than where
     // its normal's cosine with the vertical is `step.cos_min`; `parent` receives which.
+    // A row of spheres along x from `start` to `stop`, about `z`.
+    [mutating]
+    void row(float start, float stop, float z)
+    {
+        for (float x = start; x < stop;)
+        {
+            float radius = random.uniform(ROW_RADII.x, ROW_RADII.y);
+            float y = ROW_HEIGHT * radius + random.uniform(-ROW_DIP, ROW_DIP);
+            add(float4(x, y, z + random.uniform(-0.3, 0.3), radius), NO_PARENT);
+            x += radius * random.uniform(1.05, 1.35);
+        }
+    }
+
+    // The rows and towers of a cloud whose shape varies, the towers more and taller the
+    // nearer `vigour` is to 1; in x of what is returned its towers' first sphere, and
+    // in y how many spheres they have.
+    [mutating]
+    uint2 vary(float vigour)
+    {
+        uint rows = 1 + random.below(VARIED_ROWS_MAX);
+        float half_length = ROW_HALF_LENGTH * random.uniform(0.45, 1.15);
+        for (uint r = 0; r < rows; r++)
+            row(-half_length + ROW_STAGGER * float(r), half_length, ROW_APART * (float(r) - 0.5 * float(rows - 1)));
+        uint2 towers = uint2(count, 0);
+        uint wanted = min(uint((float(VARIED_TOWERS_MAX) * vigour + 0.5) * random.uniform(0.0, 2.0)), VARIED_TOWERS_MAX);
+        // The towers of a cloud lean one way, as the wind above it shears them.
+        float lean_turn = random.uniform(0.0, 2.0 * PI);
+        float2 lean = float2(cos(lean_turn), sin(lean_turn));
+        for (uint t = 0; t < wanted; t++)
+        {
+            float radius = random.uniform(0.75, 1.0);
+            float taper = random.uniform(0.78, 0.92);
+            float leaning = random.uniform(0.0, 0.5);
+            float3 at = float3(half_length * random.uniform(-0.6, 0.6), TOWER_REST + radius, 0.5 * ROW_APART * float(rows - 1) * random.uniform(-0.6, 0.6));
+            uint spheres = 2 + random.below(2 + uint(float(VARIED_TOWER_SPHERES_MAX - 3) * vigour));
+            for (uint k = 0; k < spheres && towers.y < VARIED_TOWERS_SPHERES_MAX; k++)
+            {
+                add(float4(at, radius), NO_PARENT);
+                towers.y++;
+                at += radius * float3(leaning * lean.x, TOWER_RISE, leaning * lean.y);
+                radius *= taper;
+            }
+        }
+        return towers;
+    }
+
     [mutating]
     float4 draw(GrowStep step, uint2 parents, out uint parent)
     {
@@ -336,33 +454,46 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
     bool leads = probe == 0;
     CloudRecord record = cloud_records[group.x];
     Cluster cluster = { CLOUD_SPHERES_MAX * group.x, 0, min(record.seed.y, CLOUD_SPHERES_MAX), Random(uint64_t(record.seed.x)) };
-    if (leads)
+    bool varied = record.shape.x != 0.0;
+    // The towers' first sphere and how many they have.
+    uint2 towers = 0;
+    // How many spheres each step of a varied cloud grows.
+    float wanted[GROW_STEPS];
+    if (leads && varied)
     {
-        for (uint row = 0; row < 2; row++)
-        {
-            float z = row == 0 ? -0.9 : 0.9;
-            float x = -3.2 + 0.5 * float(row);
-            while (x < 3.2)
-            {
-                float radius = cluster.random.uniform(0.9, 1.25);
-                float y = 0.55 * radius + cluster.random.uniform(-0.1, 0.1);
-                cluster.add(float4(x, y, z + cluster.random.uniform(-0.3, 0.3), radius), NO_PARENT);
-                x += radius * cluster.random.uniform(1.05, 1.35);
-            }
-        }
+        towers = cluster.vary(record.shape.y);
+        // A row's sphere a lobe and a tower's two, as the recipe's own has them, and
+        // small and tiny spheres to the lobes as that has; fewer of each alike where
+        // the cloud's places run out.
+        wanted[0] = float(towers.x);
+        wanted[1] = float(grow_steps[1].wanted / TOWER_SPHERES * towers.y);
+        wanted[2] = (wanted[0] + wanted[1]) * float(grow_steps[2].wanted) / float(grow_steps[0].wanted + grow_steps[1].wanted);
+        wanted[3] = wanted[2] * float(grow_steps[3].wanted) / float(grow_steps[2].wanted);
+        float free = float(cluster.limit - min(cluster.count, cluster.limit));
+        float fit = min(free / (wanted[0] + wanted[1] + wanted[2] + wanted[3]), 1.0);
+        for (uint k = 0; k < GROW_STEPS; k++)
+            wanted[k] *= fit;
+    }
+    else if (leads)
+    {
+        for (uint r = 0; r < ROWS; r++)
+            cluster.row(-ROW_HALF_LENGTH + ROW_STAGGER * float(r), ROW_HALF_LENGTH, ROW_APART * (float(r) - 0.5 * float(ROWS - 1)));
     }
     for (uint index = 0; index < GROW_STEPS; index++)
     {
         GrowStep step = grow_steps[index];
         uint2 parents = 0;
-        if (leads && index == 1)
+        if (leads && index == 1 && !varied)
         {
-            parents.x = cluster.count;
-            cluster.add(float4(0.8, 2.6, 0.2, 0.85), NO_PARENT);
-            cluster.add(float4(1.0, 3.5, 0.1, 0.7), NO_PARENT);
-            cluster.add(float4(1.15, 4.25, 0.25, 0.55), NO_PARENT);
-            parents.y = cluster.count - parents.x;
+            towers.x = cluster.count;
+            for (uint k = 0; k < TOWER_SPHERES; k++)
+                cluster.add(tower[k], NO_PARENT);
+            towers.y = cluster.count - towers.x;
         }
+        if (index == 1)
+            parents = towers;
+        if (leads && varied)
+            step.wanted = uint(wanted[index]);
         uint left = step.wanted;
         uint tries = 0;
         while (true)
@@ -404,7 +535,7 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
     if (!leads)
         return;
     // No sphere grew on the last one, so the others are as they would be without it.
-    if (cluster.count == cluster.limit)
+    if (cluster.count == cluster.limit && cluster.count > 0)
     {
         float4 last = cloud_spheres_target[cluster.first + cluster.count - 1];
         cloud_spheres_target[cluster.first + cluster.count - 1] = float4(last.xyz, record.turn.w * last.w);
@@ -429,7 +560,8 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
         high = max(high, placed.xyz + placed.w);
     }
     cloud_sizes_target[group.x] = cluster.count;
-    cloud_boxes_target[group.x] = float4(0.5 * (low + high), 0.5 * distance(low, high));
+    // A tile with no cloud has a box of no size where its cloud would lie.
+    cloud_boxes_target[group.x] = cluster.count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);
 }
 
 // The points of a sphere's surface that its band is measured over.

@@ -21,6 +21,9 @@ public struct CloudRecord
     // x: its seed; y: the spheres it grows at most, the recipe's first, largest ones;
     // z: the scales of billows that displace its surface, none for the plain union.
     public uint4 seed;
+    // x: not zero where its rows and towers vary from the recipe's own by its seed;
+    // y: how tall it then builds, from 0, a flat cloud, to 1; zw: unused.
+    public float4 shape;
 
     // Where the bench frame's `pos` lies in the cloud's recipe.
     public float3 to_recipe(float3 pos)

@@ -38,6 +38,7 @@ pub const Record = extern struct {
     place: [4]f32,
     turn: [4]f32,
     seed: [4]u32,
+    shape: [4]f32,
 };
 
 /// The globals of shaders/clouds/sphere_pool.slang and modes/cloud_spheres.slang,
@@ -92,7 +93,7 @@ pub fn init(device: gpu.Device) gpu.Kernel.LayoutError!Spheres {
     errdefer grow.deinit();
     const measure_bands: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "measure_bands", &.{});
     return .{
-        .shared = .{ .counts = @splat(0), .sky = @splat(0), .drift = @splat(0), .far = @splat(0) },
+        .shared = .{ .counts = @splat(0), .sky = @splat(0), .drift = @splat(0), .far = @splat(0), .cover = @splat(0), .sizes = @splat(0) },
         .records = records,
         .spheres = spheres,
         .parents = parents,
@@ -132,6 +133,7 @@ pub fn deinit(spheres: Spheres) void {
 pub const Sky = struct {
     /// The clouds along a side of the square about the camera.
     side: u32,
+    seed: u32,
     /// The edge of a cloud's tile, the height of the clouds' recipes' origins and the
     /// lengths per recipe unit, in the frame the spheres are in.
     tile: f32,
@@ -141,19 +143,25 @@ pub const Sky = struct {
     drift: [2]f32,
     /// The scales of billows on every cloud.
     billows: u32,
-    /// SpherePoolUniforms' `far`, but for its unused last.
+    /// SpherePoolUniforms' `far`, but for its unused last, its `cover` and its `sizes`.
     far: [3]f32,
+    cover: [4]f32,
+    sizes: [4]f32,
 };
 
 /// The clouds are `sky`'s from the next `make` on.
 pub fn placeSky(spheres: *Spheres, sky: Sky) void {
     assert(sky.side > 0 and sky.side * sky.side <= clouds_max);
     assert(sky.far[2] >= 1 and sky.far[2] <= cloud_spheres_max);
+    assert(sky.sizes[0] > 0 and sky.sizes[0] <= sky.sizes[1]);
     spheres.shared.counts[0] = sky.side * sky.side;
+    spheres.shared.counts[1] = sky.seed;
     spheres.shared.counts[2] = sky.side;
     spheres.shared.counts[3] = sky.billows;
     spheres.shared.sky = .{ sky.tile, sky.height, sky.scale, 0 };
     spheres.shared.far = .{ sky.far[0], sky.far[1], sky.far[2], 0 };
+    spheres.shared.cover = sky.cover;
+    spheres.shared.sizes = sky.sizes;
     spheres.shared.drift = .{ sky.drift[0], sky.drift[1], 0, 0 };
 }
 
