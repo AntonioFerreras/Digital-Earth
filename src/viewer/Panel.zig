@@ -353,6 +353,7 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     _ = c.ImGui_Checkbox("sphere light", &bench.sphere_light);
     enumCombo(scene.CloudBench.SphereLightRead, "sphere light read from", &bench.sphere_light_read);
     enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);
+    enumCombo(scene.CloudBench.CascadesAbout, "cascades about", &bench.cascades_about);
     {
         const sweeps_min: u32 = 1;
         const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;

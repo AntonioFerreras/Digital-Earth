@@ -45,6 +45,8 @@ sun_bake: Kernel,
 /// The clouds as each frame makes them, and the bricks of voxels it fills from them.
 spheres: Spheres,
 bricks: BrickMap,
+/// The last frame's `BrickMap.voxelPixels`.
+voxel_pixels: f64,
 /// The sphere light's cells, null until a frame first asks for them: they are large.
 graph: ?SphereGraph,
 graph_placeholder: SphereGraph.Placeholder,
@@ -96,7 +98,7 @@ const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 const binding_count_max = std.enums.values(Global).len + std.enums.values(Spheres.Global).len + std.enums.values(BrickMap.Global).len + std.enums.values(SphereGraph.Global).len + std.enums.values(Billows.Global).len;
 
 /// The bricks of voxels: the first cascade's bricks 32 m, so its voxels 4 m, 128
-/// bricks an axis; it reaches 2 km from the camera and the seventh 131 km. The pool
+/// bricks an axis; its box is 4 km across and the seventh's 262 km. The pool
 /// holds 262,144 bricks, and the spheres' lists 4,194,304 words.
 /// The sphere light's neighbours: room for 8 a sphere of the pool's.
 const graph_settings: SphereGraph.Settings = .{ .neighbours = 8 * Spheres.clouds_max * Spheres.cloud_spheres_max };
@@ -362,6 +364,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .atmosphere_stale = true,
         .cloud_shadow_placeholder = cloud_shadow_placeholder,
         .accumulations = null,
+        .voxel_pixels = 0,
         .light_key = null,
         .device = device,
         .laps = laps,
@@ -458,11 +461,20 @@ pub fn record(
             .sizes = frame.cloud_bench.sky_sizes,
         });
     } else try mode.spheres.place(shared.device, clouds.slice());
-    mode.bricks.follow(toBench(bench, frame.uniforms.camera_position), frame.uniforms.sun_direction[0..3].*);
+    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
+    const half_height = frame.uniforms.camera_forward[3];
+    const seen: ?BrickMap.View = if (flags.view_cascades) .{
+        .forward = frame.uniforms.camera_forward[0..3].*,
+        .right = frame.uniforms.camera_right[0..3].*,
+        .up = frame.uniforms.camera_up[0..3].*,
+        .half_width = half_height * frame.uniforms.camera_right[3],
+        .half_height = half_height,
+    } else null;
+    mode.bricks.follow(toBench(bench, frame.uniforms.camera_position), frame.uniforms.sun_direction[0..3].*, seen);
+    mode.voxel_pixels = mode.bricks.voxelPixels(seen, half_height, frame.uniforms.frame[2]);
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
     try mode.spheres.make(run);
     try mode.bricks.build(run, mode.spheres.poolThreads());
-    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     if (flags.sphere_light) {
         if (mode.graph == null) mode.graph = SphereGraph.init(shared.device, graph_settings) catch |err| switch (err) {
             error.LayoutMismatch => @panic("the sphere light's cells do not match their shaders"),

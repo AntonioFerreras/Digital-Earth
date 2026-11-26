@@ -197,6 +197,10 @@ pub const CloudBench = struct {
     /// a walk through the bricks from the step, or from the bricks' sun depths, which
     /// rays a voxel apart make once a frame (shaders/modes/cloud_sun.slang).
     sun_depth_read: SunDepthRead = .rays,
+    /// Where the cascades of bricks lie (clouds/BrickMap.zig): each centred on the
+    /// camera, or each over what the camera sees, which holds the view about twice
+    /// as far in the same bricks and leaves what lies behind the camera coarser.
+    cascades_about: CascadesAbout = .view,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
@@ -223,6 +227,7 @@ pub const CloudBench = struct {
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const SphereLightRead = enum(u8) { bricks, spheres };
     pub const SunDepthRead = enum(u8) { walk, rays };
+    pub const CascadesAbout = enum(u8) { camera, view };
     pub const SkyShapes = enum(u8) { recipe, varied };
     /// A float of the uniforms holds it whole.
     pub const sky_seed_max = 9999;
@@ -305,7 +310,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,

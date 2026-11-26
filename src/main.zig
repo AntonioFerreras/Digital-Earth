@@ -455,6 +455,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
                 std.debug.print("gpu ms a part, over the frames it ran in of {d} timed: {s}\n", .{ mode.laps.total.frames, mode.laps.total.write(&text) });
                 const taken, const room = try mode.brickUsage();
                 std.debug.print("bricks of voxels: {d} of the pool's {d}; sphere lists: {d} cells of {d}, {d} words of {d}\n", .{ taken.slots, room.slots, taken.list_cells, room.list_cells, taken.list_words, room.list_words });
+                std.debug.print("a voxel spans up to {d:.1} pixels where a cascade hands the view to the next\n", .{mode.voxel_pixels});
                 if (taken.brick_spheres > 0) std.debug.print("a brick was reached by {d} spheres, and read from {d}\n", .{ taken.brick_spheres, room.brick_spheres });
                 if (try mode.graphUsage()) |graph| {
                     const cells, const neighbours_max = graph;

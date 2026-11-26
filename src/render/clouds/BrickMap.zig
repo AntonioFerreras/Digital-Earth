@@ -304,14 +304,71 @@ pub fn deinit(map: BrickMap) void {
     map.table.deinit();
 }
 
-/// Centres every cascade on `camera`, two groups of bricks at a time, so that its
-/// voxels stay where they are while the camera moves within a group and its box is
-/// made of whole groups of the next cascade, which lies about it. Each cascade's
-/// lattice of the rays of the sun, which lies towards the unit `sun`, has a ray pass
-/// through the bench frame's origin, so that the rays too stay where they are, and
-/// starts `sun_ray_margin` rays before the box.
-pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32) void {
-    const half: f32 = @floatFromInt(map.shared.size[0] / 2);
+/// What a frame sees from `camera`: `forward`, `right` and `up` are unit, and a point a
+/// unit of depth along `forward` is seen within `half_width` along `right` and
+/// `half_height` along `up`.
+pub const View = struct {
+    forward: [3]f32,
+    right: [3]f32,
+    up: [3]f32,
+    half_width: f32,
+    half_height: f32,
+
+    /// Per axis, how far the view's four corner rays reach below and above the camera
+    /// by a unit of depth, neither past zero as the camera itself is seen from.
+    fn spans(view: View) [3][2]f64 {
+        var reach: [3][2]f64 = @splat(.{ 0, 0 });
+        for ([_]f32{ -view.half_width, view.half_width }) |across| {
+            for ([_]f32{ -view.half_height, view.half_height }) |along| {
+                for (&reach, view.forward, view.right, view.up) |*span, f, r, u| {
+                    const at: f64 = f + across * r + along * u;
+                    span.* = .{ @min(span[0], at), @max(span[1], at) };
+                }
+            }
+        }
+        return reach;
+    }
+};
+
+/// Places every cascade's box, two groups of its bricks at a time, so that its voxels
+/// stay where they are while the camera moves within a group and its box is made of
+/// whole groups of the next cascade, which lies about it. The last is centred on
+/// `camera`, so that what lies behind is held too. The others are centred on it as
+/// well where `view` is null; else each lies over the view, from the camera out to
+/// the greatest depth its box holds all of, the room left along an axis split to
+/// both sides, and then inside the cascade after it. Each cascade's lattice of the
+/// rays of the sun, which lies towards the unit `sun`, has a ray pass through the
+/// bench frame's origin, so that the rays too stay where they are, and starts
+/// `sun_ray_margin` rays before the box.
+pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32, view: ?View) void {
+    const side: f64 = @floatFromInt(map.shared.size[0]);
+    const cascades = map.shared.size[1];
+    // The snapping down takes up to a snap of the box from the side it is on.
+    const fitted = side - 2 * group_bricks;
+    const spans: ?[3][2]f64 = if (view) |seen| seen.spans() else null;
+    var widest: f64 = 0;
+    if (spans) |reach| {
+        for (reach) |span| widest = @max(widest, span[1] - span[0]);
+    }
+    var outer: [3]f64 = undefined;
+    for (0..cascades) |from_last| {
+        const cascade = cascades - 1 - from_last;
+        const edge = @as(f64, map.shared.edge[0]) * @as(f64, @floatFromInt(@as(u32, 1) << @intCast(cascade)));
+        const snap = 2 * group_bricks * edge;
+        for (map.shared.corners[cascade][0..3], camera, 0..) |*lowest, at, axis| {
+            var low = @floor((at - 0.5 * fitted * edge) / snap) * snap;
+            if (from_last > 0) {
+                if (spans) |reach| {
+                    const depth = fitted * edge / widest;
+                    const room = fitted * edge - depth * (reach[axis][1] - reach[axis][0]);
+                    low = @floor((at + depth * reach[axis][0] - 0.5 * room) / snap) * snap;
+                }
+                low = std.math.clamp(low, outer[axis], outer[axis] + side * edge);
+            }
+            outer[axis] = low;
+            lowest.* = @floatCast(low);
+        }
+    }
     // The first direction is across the sun's and the axis the sun's lies least along.
     var least: usize = 0;
     for (sun, 0..) |along, axis| {
@@ -325,11 +382,9 @@ pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32) void {
         break :across .{ first, cross(towards, first) };
     };
     for (&map.shared.sun_across, across) |*shared, direction| shared.* = .{ @floatCast(direction[0]), @floatCast(direction[1]), @floatCast(direction[2]), 0 };
-    const box_voxels: f64 = @floatFromInt(map.shared.size[0] * (brick_samples - 1));
-    for (map.shared.corners[0..map.shared.size[1]], map.shared.sun_corners[0..map.shared.size[1]], 0..) |*corner, *sun_corner, cascade| {
+    const box_voxels: f64 = side * (brick_samples - 1);
+    for (map.shared.corners[0..cascades], map.shared.sun_corners[0..cascades], 0..) |corner, *sun_corner, cascade| {
         const edge = map.shared.edge[0] * @as(f32, @floatFromInt(@as(u32, 1) << @intCast(cascade)));
-        const snap = 2 * group_bricks * edge;
-        for (corner[0..3], camera) |*lowest, at| lowest.* = @floor(at / snap) * snap - half * edge;
         const voxel = @as(f64, edge) / (brick_samples - 1);
         for (sun_corner[0..2], across) |*in_lattice, direction| {
             var at: f64 = 0;
@@ -341,6 +396,21 @@ pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32) void {
             in_lattice.* = @floatCast(at - (@floor(at + lowest) - sun_ray_margin));
         }
     }
+}
+
+/// How many pixels a voxel spans at most where a view `lines` pixels high is handed
+/// from a cascade to the one after it, placed as `follow` places them.
+pub fn voxelPixels(map: *const BrickMap, view: ?View, half_height: f32, lines: u32) f64 {
+    const side: f64 = @floatFromInt(map.shared.size[0]);
+    // A box about the camera holds the view to half its side.
+    var widest: f64 = 2;
+    if (view) |seen| {
+        widest = 0;
+        for (seen.spans()) |span| widest = @max(widest, span[1] - span[0]);
+    }
+    // In voxels of the cascade after, the depth a box holds all of the view to.
+    const depth = 0.5 * (brick_samples - 1) * (side - 2 * group_bricks) / widest;
+    return @as(f64, @floatFromInt(lines)) / (2 * half_height * depth);
 }
 
 fn cross(a: [3]f64, b: [3]f64) [3]f64 {
