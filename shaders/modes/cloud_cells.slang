@@ -6,6 +6,7 @@
 //     count_neighbours  per sphere, how many spheres' balls overlap its own
 //     place_neighbours  each sphere's range of the neighbours' pool
 //     fill_neighbours   the neighbours themselves
+//     place_cuts        the cells of each sphere thick enough to be cut
 //     measure_volumes   each cell's volume, and its field's diffusion through it
 //     measure_faces     the faces a cell shares with its neighbours' cells
 //     measure_fans      a cell's exposed points and what their rays end on, a group of
@@ -13,6 +14,14 @@
 //     solve_cells       each cell's own equations, solved
 //     gather_deposits   what the frame's sun and sky give each cell's equations, a
 //                       group of threads to a cell, a thread to a line towards the sun
+//
+// Every sphere has a whole cell, measured by those; where spheres are cut,
+// `measure_cut_volumes`, `measure_cut_faces`, `measure_cut_fans`, `solve_cut_cells`
+// and `gather_cut_deposits` each follow the kernel they are named after and measure
+// the cut spheres' cells the same way, a group of threads to a cut sphere or to a cut
+// cell. Threads that share out a group's work take it in step, each its own at the
+// same turn of the loop, as a thread waits out the turns in which the others of its
+// group work.
 //
 // A sphere finds the others by the lists (clouds/sphere_lists.slang). Everything of a
 // cell's equations that the cells alone decide is summed and solved for the cell's
@@ -1710,7 +1719,7 @@ void gather_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
 }
 
 // The lines towards the sun through a cut sphere, to `cut_spread` of its cells.
-static const uint CUT_SUN_LINES = 32;
+static const uint CUT_SUN_LINES = 16;
 // The least of a line a cell is given, in the sphere's radii: a cell is found by a
 // point this far into it.
 static const float CUT_PART_MIN = 1e-4;

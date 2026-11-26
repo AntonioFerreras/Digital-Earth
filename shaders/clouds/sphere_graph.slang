@@ -115,7 +115,7 @@ public static const uint FACE_SAMPLES = 7;
 // Those of the disc a face between two cells of one sphere is found on: it lies on
 // the plane midway between the two sites, about the point midway, its radius
 // SPLIT_RADIUS times the sites' distance.
-public static const uint SPLIT_SAMPLES = 61;
+public static const uint SPLIT_SAMPLES = 31;
 public static const float SPLIT_RADIUS = 1.0;
 // A cut cell's slots for faces, and a face's words: one more than the cell past it,
 // zero for an empty slot; a bit per sample of its disc, set where the two cells

@@ -234,6 +234,58 @@ with the lattice, at commit `96d53fb`. With the counts, a limit of 5.2 and two
 stages of 16 weighted and 8 plain sweeps, the six clouds: size 2, 19.4% uncut and
 11.3% cut; size 4, 24.4% and 10.9%.
 
+## The cut on the device
+
+The cut is in the bench behind `sphere_light_cells`, off by default
+(`shaders/modes/cloud_cells.slang`'s `place_cuts` and the kernels named `*_cut_*`,
+`shaders/modes/cloud_light.slang`'s `spread_cells` and `sweep_cut`). A frame's dump
+checks against `sphere_graph_solve.py` part by part, on one cloud of size 2 with the
+billows off, 90 cut cells of 20 spheres: the same spheres cut and the same sites;
+volumes to 6e-8; all 551 faces of the same samples and jump; the cells' own solves
+to 8e-6 at the median; the same exposed points in all 90 cells; the light a cell
+takes from each cell 0.6% off, the cells past the 32 slots a cell keeps; and the
+numbers after both stages 0.08% off the same two stages run here on the dump's
+deposits. With the setting off the preset's picture is as before, to 1 of 255.
+
+Against the bench's reference at 0.2 per metre, 1920x1080, the mean over the cloud's
+pixels of the largest channel's difference, of 255:
+
+| sky | whole cells | cut at 5.2 | cut cells |
+| --- | --- | --- | --- |
+| every cloud of size 1 | 9.1 | 9.2 | none |
+| every cloud of size 2 | 14.1 | 11.6 | 50,359 |
+| the preset's, sizes 0.5 to 4 | 17.0 | 12.8 | 32,719 |
+| every cloud of size 4 | 43.0 | 45.1 | 245,658 wanted of the 65,536 there is room for |
+
+The round patches too bright or too dark on the large clouds go; a sky of size 2 is
+still 2.5 above one of size 1, which the billows, as many times deeper, may be. A
+sky all of size 4 runs out of cut cells and is far off cut or whole, which the
+bricks' pool may be the cause of: not looked into.
+
+In the bench the cut's counts could be lower than the six clouds in NumPy allowed,
+on the skies of size 2 and the preset's:
+
+| | size 2 | preset |
+| --- | --- | --- |
+| 8 sweeps of the cut cells, 61 samples a face between a sphere's cells, 32 lines to the sun | 11.6 | 12.9 |
+| 2 sweeps | 12.0 | 13.0 |
+| 4 sweeps | 11.6 | 12.6 |
+| 16 sweeps | 11.7 | 13.2 |
+| 4 sweeps, 31 samples | 11.5 | 12.6 |
+| 4 sweeps, 15 samples | 11.7 | 12.8 |
+| 4 sweeps, 16 lines | 11.6 | 12.7 |
+| 4 sweeps, 24 points a sphere's surface | 13.1 | 13.4 |
+| 4 sweeps, 4 samples a face between spheres | 11.6 | 12.6 |
+
+So 4 sweeps, 31 samples and 16 lines, which are the defaults now: 11.6 and 12.8.
+
+What the cut's kernels take on the preset's sky, RTX 4090, the least of seven runs,
+while other programs held the GPU 40 to 98% busy and the frame with whole cells read
+39 ms where it is 29 with the GPU free: cuts 0.12 ms, cut volumes 0.19, cut faces
+4.0, cut fans 6.3, cut solve 0.4, cut deposits 0.6, cut sweeps 3.2; 14.8 together,
+about 11 with the GPU free by the frame's ratio. The rays of the cut cells' fans are
+4.6 of their 6.3, the faces between a sphere's cells most of the faces' 4.0.
+
 ## Open
 
 How to keep a cell thin: a real cumulus's extinction, which grows with its depth and

@@ -46,11 +46,11 @@ RAY_STRETCHES = 4
 # of a face between two of its cells, which lie on a disc about the point midway between the two sites, its radius
 # this many times their distance.
 CUT_MEASURE_POINTS = 64
-CUT_SUN_LINES = 32
+CUT_SUN_LINES = 16
 CUT_SURFACE_POINTS = 48
 FACE_SAMPLES = 7
 CUT_FACES_MAX, CUT_FACE_VALUES = 32, 4
-SPLIT_SAMPLES = 61
+SPLIT_SAMPLES = 31
 SPLIT_RADIUS = 1.0
 # shaders/modes/cloud_cells.slang's: by what share of the squared distance a third site is farther from a sample of a
 # face between two.
@@ -587,7 +587,7 @@ def main() -> None:
     parser.add_argument("--sweeps", type=int, default=16, help="the config's sphere_light_sweeps")
     parser.add_argument("--radius", type=float, default=0.95, help="the config's sphere_light_radius")
     parser.add_argument("--cell-depth", type=float, default=0.0, help="the config's sphere_light_cell_depth where its sphere_light_cells is cut")
-    parser.add_argument("--cut-sweeps", type=int, default=8, help="the config's sphere_light_cut_sweeps")
+    parser.add_argument("--cut-sweeps", type=int, default=4, help="the config's sphere_light_cut_sweeps")
     args = parser.parse_args()
     raw = args.dump.read_bytes()
     places, neighbour_count, cut_count, cut_first = (int(v) for v in np.frombuffer(raw[:16], "<u4"))

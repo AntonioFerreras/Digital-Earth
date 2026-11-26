@@ -1,10 +1,20 @@
 # The sphere light's cells cut on the device: outline
 
-Proposed 2026-11-26, not approved. The sphere light is wrong on optically large
-spheres, and cutting a sphere's cell into smaller ones mends it
-(`docs/research/20261126_2-sphere-light-large-clouds.md`); the NumPy solve does so
-(`python/clouds/sphere_graph_solve.py`, `build`'s `limit`). This is how the frame's
-cells on the device would, and what it would cost.
+Proposed 2026-11-26 and built the same day behind `sphere_light_cells`, off by
+default. The sphere light is wrong on optically large spheres, and cutting a sphere's
+cell into smaller ones mends it (`docs/research/20261126_2-sphere-light-large-clouds.md`,
+which has what the built cut measures against the reference and what it costs); the
+NumPy solve does so (`python/clouds/sphere_graph_solve.py`, `build`'s `limit`). This
+is how the frame's cells on the device do, and what it was thought to cost.
+
+Built otherwise than below: the cut cells lie past the sphere pool's places in the
+cells' own buffers, counted out by `place_cuts`; a cell keeps 32 slots for faces,
+each a cell past it and a bit a sample; no table of the faces inside a sphere, each
+pair of sites is sampled every frame; a fan's stretch names the cut cell its light
+leaves, in the whole cells' exchanges too, where the first stage reads that cell's
+sphere; and in the bench 4 sweeps of the cut cells, 31 samples of a face between a
+sphere's cells and 16 lines to the sun, to the cells' count to the two thirds, do
+as well as the counts found in NumPy.
 
 ## What is cut
 
@@ -141,8 +151,11 @@ pool of half as many is 0.4 GB.
    stages with 8 plain sweeps 11.3 and 10.9%, with 16, 11.0 and 10.7%, and none of
    the six grows.
 2. The cut cells on the device with those counts, behind a setting, off by default;
-   the dump checked against NumPy.
+   the dump checked against NumPy. Done.
 3. The bench against its reference on skies of size 2 and 4 at 0.2 per metre, cut
-   and uncut, and the frame's parts timed. The estimate above and the billows'
-   question are settled here.
-4. The table refitted if step 3 shows it matters.
+   and uncut, and the frame's parts timed. Done for size 2 and the preset's sky,
+   17.0 to 12.8 of 255 on the latter; the cut's kernels take about 11 ms where 8 was
+   the estimate, timed on a busy GPU. A sky all of size 4 has more cut cells than
+   there is room for.
+4. The table refitted if step 3 shows it matters. Not done: a sky of size 2 is
+   still 2.5 of 255 above one of size 1.

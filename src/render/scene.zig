@@ -211,7 +211,7 @@ pub const CloudBench = struct {
     sphere_light_cell_depth: f64 = 5.2,
     /// The sweeps of the cut cells and the whole ones about them, unweighted, on from
     /// the solve of every sphere's whole cell.
-    sphere_light_cut_sweeps: u32 = 8,
+    sphere_light_cut_sweeps: u32 = 4,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
