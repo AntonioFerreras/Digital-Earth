@@ -95,6 +95,9 @@ public static const uint CLOUD_BENCH_SPHERE_LIGHT_DIRECT = 1u << 4;
 public static const uint CLOUD_BENCH_SUN_RAYS = 1u << 5;
 // The sun's table corrects the sphere light of whole spheres alone, not of cut ones.
 public static const uint CLOUD_BENCH_CUT_SKIPS_TABLE = 1u << 7;
+// A whole sphere's light is read no lower near its surface than the diffusion allows
+// there (clouds/sphere_light.slang's `surface_floor`).
+public static const uint CLOUD_BENCH_SURFACE_FLOOR = 1u << 8;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {

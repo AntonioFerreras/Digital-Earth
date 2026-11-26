@@ -65,6 +65,9 @@ BASIS = 10
 GOLDEN_ANGLE = np.pi * (3.0 - np.sqrt(5.0))
 # What clouds/sphere_light.slang's read snapped a point to, in its sphere's radii.
 SNAP_RADIUS = 0.995
+# In transport mean free paths: the depth below a free surface past which the diffusion's field holds, the transport
+# mean free path being the length the diffusion resolves no finer than.
+SURFACE_LAYER = 1.0
 # shaders/clouds/sphere_graph.slang's layout of a dump.
 RANGE_VALUES, NEIGHBOUR_VALUES, CELL_VALUES, EXCHANGES_MAX, EXCHANGE_VALUES, UNKNOWNS = 5, 3, 40, 32, 12, 7
 RANGE_CUT_FIRST, RANGE_CUT_COUNT = 3, 4
@@ -458,11 +461,12 @@ def solve(geo: dict, sweeps: int) -> tuple[np.ndarray, np.ndarray]:
     return u, leaving
 
 
-def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray, chunk: int = 4000) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray, chunk: int = 4000, floored: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The sun's fluence at `points` and its derivative along `direction`, blended across the spheres within a
     transport mean free path of the nearest, each read no farther out than SNAP_RADIUS of its radius, and a cut
     sphere's over its cells within two of the nearest site; and the share of each point's blend that whole spheres
-    give, all the sun's table corrects where the config's sphere_light_cut_skips_table is set."""
+    give, all the sun's table corrects where the config's sphere_light_cut_skips_table is set. `floored` reads a
+    whole sphere no lower than `surface_floor` allows, as the config's sphere_light_surface_floor does."""
     transport, spheres, first, each, valid, sites = geo["transport"], geo["spheres"], geo["first"], geo["each"], geo["valid"], geo["sites"]
     held = np.nonzero(geo["holds"])[0]
     value, slope, whole = np.zeros(len(points)), np.zeros(len(points)), np.zeros(len(points))
@@ -494,12 +498,35 @@ def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray
                     continue
                 values, gradients = basis(here[used] - sites[cell])
                 weight = outer[near[used], column] * inner[used, k]
-                total_value[near[used]] += weight * (values @ u[cell])
-                total_slope[near[used]] += weight * ((gradients @ direction) @ u[cell])
+                field, field_slope = values @ u[cell], (gradients @ direction) @ u[cell]
+                if floored and each[i] == 1:
+                    field, field_slope = surface_floor(spheres[i], sites[cell], u[cell], here[used], direction, transport, field, field_slope)
+                total_value[near[used]] += weight * field
+                total_slope[near[used]] += weight * field_slope
         value[start : start + chunk] = total_value / outer.sum(1)
         slope[start : start + chunk] = total_slope / outer.sum(1)
         whole[start : start + chunk] = total_whole / outer.sum(1)
     return value, slope, whole
+
+def surface_floor(sphere: np.ndarray, site: np.ndarray, u: np.ndarray, points: np.ndarray, direction: np.ndarray, transport: float,
+                  value: np.ndarray, slope: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """A whole sphere's field at `points` within a transport mean free path of its surface, no lower than the
+    diffusion allows there: with nothing arriving, the surface condition phi = 2 D dphi/dz at depth z = 0, and no
+    absorption and no negative source between, the fluence lies above the line through the field's value one
+    transport mean free path in on the same radius that meets zero 2 D outside the surface. Where that line is
+    higher it is the read, and its slope the derivative along `direction`."""
+    centre, radius = sphere[:3], sphere[3]
+    offset = points - centre
+    rho = np.maximum(np.linalg.norm(offset, axis=1), 1e-30)
+    normal = offset / rho[:, None]
+    depth = radius - rho
+    anchor_depth = min(SURFACE_LAYER / transport, radius)
+    two_d = 2.0 / (3.0 * transport)
+    anchor = (basis(centre + normal * (radius - anchor_depth) - site)[0] @ u)
+    line = anchor * (depth + two_d) / (anchor_depth + two_d)
+    raised = (depth < anchor_depth) & (line > value)
+    return np.where(raised, line, value), np.where(raised, -anchor / (anchor_depth + two_d) * (normal @ direction), slope)
+
 
 def operators(inverse, deposit, faces, exchanges, exposed) -> tuple:
     """A sweep of the sun's numbers as z -> T z + c, z the cells' coefficients and then the light leaving each, given

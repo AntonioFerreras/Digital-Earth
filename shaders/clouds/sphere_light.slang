@@ -40,6 +40,9 @@ public static const uint TABLE_NODES = 24;
 public static const float SERIES_DEPTH_MAX = 90.0;
 // A point outside a sphere reads its light this far in from its surface, in radii.
 static const float SNAP_RADIUS = 0.995;
+// In transport mean free paths: the depth below a free surface past which the
+// diffusion's field holds, the length the diffusion resolves no finer than.
+static const float SURFACE_LAYER = 1.0;
 
 // A cell's light, as the last sweep left it.
 struct CellField
@@ -72,6 +75,32 @@ struct CellField
         return phi;
     }
 };
+
+// Whole sphere `sphere`'s field `value` at `pos`, of slopes `gradient`, no lower than
+// the diffusion allows within SURFACE_LAYER of its surface. With nothing arriving
+// there, the surface condition phi = 2 D dphi/dz at depth z = 0, and neither
+// absorption nor a negative source above, the fluence is concave in z and so lies above
+// the line through the field's value SURFACE_LAYER in on the same radius that meets
+// zero 2 D outside the surface. One field over a thick sphere lit through its faces
+// falls through that line below the free surface it lights from inside.
+float4 surface_floor(CellField field, float4 sphere, float3 pos, float transport, float4 value, inout float4 gradient[3])
+{
+    float3 offset = pos - sphere.xyz;
+    float rho = length(offset);
+    float layer = min(SURFACE_LAYER / transport, sphere.w);
+    float depth = sphere.w - rho;
+    if (depth >= layer || !(rho > 0.0))
+        return value;
+    float3 normal = offset / rho;
+    float extrapolated = 2.0 / (3.0 * transport);
+    float4 unused[3];
+    float4 anchor = field.at(sphere.xyz + normal * (sphere.w - layer), unused);
+    float4 line = anchor * (depth + extrapolated) / (layer + extrapolated);
+    bool4 raised = line > value;
+    for (uint axis = 0; axis < 3; axis++)
+        gradient[axis] = select(raised, -anchor * normal[axis] / (layer + extrapolated), gradient[axis]);
+    return select(raised, line, value);
+}
 
 // A cut sphere's cells, those of its range `cells` of the cut cells, x the first and y
 // how many: the fluence at `pos` and its derivative along each axis, every cell with
@@ -119,8 +148,9 @@ float4 cut_fluence(uint2 cells, float3 pos, float transport, out float4 gradient
 // surface where `pos` is outside it: the diffusion's fluence varies no faster, and two
 // spheres' fields differ where their surfaces meet. The slopes blend, as the blend's
 // own slope is not the field's. A cut sphere is read by `cut_fluence`; `whole` is the
-// share of the blend that whole spheres give. The spheres are those the cells that
-// hold `brick` of `cascade` list.
+// share of the blend that whole spheres give. A whole sphere is read by
+// `surface_floor` where CLOUD_BENCH_SURFACE_FLOOR is set. The spheres are those the
+// cells that hold `brick` of `cascade` list.
 public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transport, out float4 gradient[3], out float whole)
 {
     for (uint axis = 0; axis < 3; axis++)
@@ -146,6 +176,7 @@ public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transpo
     float4 fluence = 0.0;
     float weights = 0.0;
     float whole_weights = 0.0;
+    bool floored = (bench.options.z & CLOUD_BENCH_SURFACE_FLOOR) != 0;
     for (uint level = 0; level < LIST_LEVELS; level++)
     {
         uint listed = list_spheres[lists[level]];
@@ -162,7 +193,17 @@ public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transpo
             float3 at = rho > SNAP_RADIUS * sphere.w ? sphere.xyz + SNAP_RADIUS * sphere.w * d / rho : pos;
             float4 sphere_gradient[3];
             uint2 cells = graph.reach.z > 0.0 ? uint2(graph_ranges[RANGE_VALUES * index + RANGE_CUT_FIRST], graph_ranges[RANGE_VALUES * index + RANGE_CUT_COUNT]) : 0;
-            fluence += weight * (cells.y > 0 ? cut_fluence(cells, at, transport, sphere_gradient) : CellField(index, sphere.xyz).at(at, sphere_gradient));
+            float4 read;
+            if (cells.y > 0)
+                read = cut_fluence(cells, at, transport, sphere_gradient);
+            else
+            {
+                CellField field = CellField(index, sphere.xyz);
+                read = field.at(at, sphere_gradient);
+                if (floored)
+                    read = surface_floor(field, sphere, at, transport, read, sphere_gradient);
+            }
+            fluence += weight * read;
             for (uint axis = 0; axis < 3; axis++)
                 gradient[axis] += weight * sphere_gradient[axis];
             weights += weight;
