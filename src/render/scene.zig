@@ -214,7 +214,7 @@ pub const CloudBench = struct {
     sphere_light_cut_sweeps: u32 = 4,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
-    sphere_light_reach_m: f64 = 2000,
+    sphere_light_reach_m: f64 = 1000,
     /// The approximation's steps along the view, as a multiple of those its march would
     /// take at MARCH_STEP_VOXELS (modes/cloud_bench.slang): fewer leave the converged
     /// image as it is, the march being jittered, and add a little noise.

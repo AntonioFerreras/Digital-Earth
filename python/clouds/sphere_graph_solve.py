@@ -594,7 +594,7 @@ def main() -> None:
     parser.add_argument("--cos-zenith", type=float, required=True)
     parser.add_argument("--azimuth", type=float, required=True, help="degrees")
     parser.add_argument("--extinction", type=float, required=True, help="per metre")
-    parser.add_argument("--reach", type=float, default=2000.0, help="the config's sphere_light_reach_m")
+    parser.add_argument("--reach", type=float, default=1000.0, help="the config's sphere_light_reach_m")
     parser.add_argument("--sweeps", type=int, default=16, help="the config's sphere_light_sweeps")
     parser.add_argument("--radius", type=float, default=0.95, help="the config's sphere_light_radius")
     parser.add_argument("--cell-depth", type=float, default=0.0, help="the config's sphere_light_cell_depth where its sphere_light_cells is cut")

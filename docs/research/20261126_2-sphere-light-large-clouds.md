@@ -308,7 +308,18 @@ held 30 to 100% busy by other programs: the cells' and light's parts 20.9 ms who
 which their set-up is about 1 and the rest their rays, which walk the bricks as far
 as `sphere_light_reach_m`: at 1000 m rather than 2000 the fans of both kinds are
 about a quarter cheaper, and the preset's sky 13.2 of 255 cut rather than 12.8, 17.2
-whole rather than 17.0. Left at 2000.
+whole rather than 17.0.
+
+The reach is 1000 m now. On a quieter GPU, whole and cut interleaved, the least of
+seven each:
+
+| reach | fans, whole | cut fans | cells and light, whole | cut | frame, whole | cut |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2000 m | 5.9 | 4.7 | 17.5 | 26.1 | 31.8 | 39.6 |
+| 1000 m | 4.8 | 3.5 | 16.4 | 23.3 | 30.6 | 37.4 |
+
+Against the reference at 1000 m: size 1, 9.0 whole and cut; size 2, 14.0 whole and
+11.9 cut; the preset's sky, 17.2 whole and 13.2 cut.
 
 ## Open
 
