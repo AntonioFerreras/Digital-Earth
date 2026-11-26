@@ -161,6 +161,70 @@ The solve alone does not follow the product so closely: at 2.72 it is 12.3, 16.6
 So a cell's radius at most 3 transport mean free paths: 16.5 m over the extinction
 per metre, 83 m at 0.2 and 165 m at 0.1.
 
+## Spheres cut into cells
+
+The cut of the first sphere light (`20261121-sphere-graph-light.md`), which the port
+to the device dropped, put back in `python/clouds/sphere_graph_solve.py` (`build`'s
+`limit`): a sphere whose cell, taken as a ball of the sphere's volume over the
+count, is more than the limit of transport mean free paths in radius is cut about
+7, 15 or 27 sites, or past 27 about a body-centred lattice's; the faces between a
+sphere's cells lie on the planes midway between sites; the lines of the sun's
+deposit, the surface's points and the faces' samples grow with the count to the two
+thirds. With no limit it is the solve as it was, to rounding, and the dump of a
+frame's cells checks against it as before.
+
+The clouds of the test above at 0.2 per metre, their spheres 2 and 4 times larger,
+the equations solved exactly, the table in use:
+
+| size | limit | cells | solve alone | with the table |
+| --- | --- | --- | --- | --- |
+| 2, four clouds | none | 124 | 25.0% | 19.3% |
+| 2 | 5.2 | 190 | 15.3% | 10.5% |
+| 2 | 2.6 | 540 | 10.9% | 7.8% |
+| 2 | 1.8 | 1,030 | 9.8% | 7.5% |
+| 4, two clouds | none | 124 | 28.7% | 24.3% |
+| 4 | 5.2 | 530 | 14.7% | 10.2% |
+| 4 | 2.6 | 2,640 | 13.1% | 9.0% |
+
+A limit of 5.2 does what the lattice of small spheres did at 3: the recipe's spheres
+overlap, so a sphere's own part of the cloud, and with it each of its cells, is
+smaller than the ball the limit counts with.
+
+### The sweeps
+
+The bench's sweeps, weighted by Chebyshev's recurrence for eigenvalues within 0.95
+of zero and started from nothing, grow without bound on cut cells: at a limit of 5.2
+on one cloud of six, slowly, at 2.6 on three of six, at 1.8 on all four tried. The
+equations are sound, the exact solve is the table above, and plain sweeps always
+settle. A sweep's eigenvalues on the cloud that grew, cut to 532 cells: the largest
+0.929, the farthest off the real line 0.30 + 0.56i, where the uncut cloud's are 0.880
+and 0.19i; the recurrence shrinks only what lies near the real line. They come from
+the faces, 0.57i with the faces alone and 0.09i with the light across the air alone,
+whose flux term is not matched by its mirror image. Adding the mirror image is no
+cure at this jump weight: the sweep's largest eigenvalue is then 39, and 0.97 with
+the jump's weight at 6 on the faces inside spheres, with 0.75i off the line. The best
+focus for the recurrence there, 0.71, shrinks an error by 0.896 a sweep against the
+plain sweep's 0.929.
+
+What works is two stages: the spheres uncut, 16 weighted sweeps as the bench runs
+them, their fields spread over the cells (`spread`), then plain sweeps of the cut
+cells (`swept`). The error with the table, the mean over the clouds, by the sweeps
+of the cut cells:
+
+| size, limit, cells | sweeps | weighted 0.95 from nothing | plain from nothing | plain from the uncut solve | exact |
+| --- | --- | --- | --- | --- | --- |
+| 2, 5.2, 190 | 8 | 16.3% | 23.7% | 11.0% | 10.5% |
+| 2, 2.6, 540 | 8 | 15.5% | 39.5% | 8.7% | 7.8% |
+| 2, 2.6, 540 | 16 | 8.4% | 19.7% | 8.1% | 7.8% |
+| 4, 5.2, 530 | 8 | 19.8% | 32.9% | 10.3% | 10.2% |
+| 4, 2.6, 2,640 | 8 | 21.2% | 52.9% | 9.8% | 9.0% |
+| 4, 2.6, 2,640 | 16 | 11.0% | 32.7% | 8.3% | 9.0% |
+| 4, 2.6, 2,640 | 64 | grown without bound | 8.9% | 8.9% | 9.0% |
+
+None of the twelve grows. The second stage weighted at 0.7 is a point better at 8
+sweeps on the largest and held on all twelve, though the eigenvalues put the cloud
+above at the edge of what 0.8 holds.
+
 ## Open
 
 How to keep a cell thin: a real cumulus's extinction, which grows with its depth and
