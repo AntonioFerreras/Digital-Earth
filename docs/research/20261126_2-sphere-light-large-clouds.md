@@ -98,6 +98,26 @@ are as small as a small one's: it is the cell's optical size that counts, not th
 cloud's. The lattice has no small spheres on its surface, so it tests the light and
 not the look.
 
+## Larger spheres on the same lattice
+
+Whether a sphere may be larger than its cell: the size-2 shape at 0.2 per metre, the
+lattice of the 100 m spheres, 181 sites, with larger spheres at them.
+
+| spheres | a cell owns, of its 128 measuring points | with the table |
+| --- | --- | --- |
+| 100 m, four clouds | | 11.1% |
+| 125 m, one cloud | 73 | 11.5% |
+| 150 m | 52 | the solve stops: a singular matrix |
+| 200 m | 30 | the same |
+| 200 m at 25 to 30 sites, two clouds | 67 to 72 | 19.6% |
+
+The solve has one cell to a sphere, the part of its ball nearer it than any other by
+the power distance, so it cannot split a sphere: a small sphere inside one four times
+its radius owns nothing nearer that one's centre than 97% of its radius. Spheres a
+quarter larger than their cells are as good as spheres of the cells' size; those half
+as large again or more break the solve as it is written, which tells nothing of
+whether cells apart from the spheres would work.
+
 ## Open
 
 How to keep a cell thin: a real cumulus's extinction, which grows with its depth and
