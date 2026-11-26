@@ -51,16 +51,16 @@ const sum_values = 56;
 const group_row = 1 << 10;
 
 /// shaders/modes/cloud_cells.slang's entries in the order they run, and what each runs
-/// over: a thread or a group to a place of the sphere pool, or a thread to a cut cell
-/// the pool of them has room for.
-const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_groups, cut_cells }, lap: ?[]const u8 }{
+/// over: a thread or a group to a place of the sphere pool; `cut` marks those that
+/// run only where spheres are cut.
+const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_groups }, cut: bool = false, lap: ?[]const u8 }{
     .{ .entry = "clear_cells", .over = .spheres, .lap = null },
     .{ .entry = "count_neighbours", .over = .spheres, .lap = null },
     .{ .entry = "place_neighbours", .over = .spheres, .lap = null },
     .{ .entry = "fill_neighbours", .over = .spheres, .lap = "cells: neighbours" },
-    .{ .entry = "place_cuts", .over = .spheres, .lap = "cells: cuts" },
+    .{ .entry = "place_cuts", .over = .spheres, .cut = true, .lap = "cells: cuts" },
     .{ .entry = "measure_volumes", .over = .spheres, .lap = "cells: volumes" },
-    .{ .entry = "measure_cut_volumes", .over = .cut_cells, .lap = "cells: cut volumes" },
+    .{ .entry = "measure_cut_volumes", .over = .sphere_groups, .cut = true, .lap = "cells: cut volumes" },
     .{ .entry = "measure_faces", .over = .spheres, .lap = "cells: faces" },
     .{ .entry = "measure_fans", .over = .sphere_groups, .lap = "cells: fans" },
     .{ .entry = "solve_cells", .over = .spheres, .lap = "cells: solve" },
@@ -239,10 +239,10 @@ pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach:
     graph.shared.reach[0] = reach;
     graph.shared.reach[2] = cell_depth;
     for (graph.kernels, steps) |kernel, step| {
+        if (step.cut and cell_depth == 0) continue;
         try run.dispatch(kernel, switch (step.over) {
             .spheres => kernel.groups(Spheres.rows(pool_threads)),
             .sphere_groups => .{ @min(pool_threads, group_row), std.math.divCeil(u32, pool_threads, group_row) catch unreachable, 1 },
-            .cut_cells => if (cell_depth > 0) kernel.groups(Spheres.rows(graph.shared.capacities[1])) else continue,
         });
         if (step.lap) |name| try run.lap(name);
     }

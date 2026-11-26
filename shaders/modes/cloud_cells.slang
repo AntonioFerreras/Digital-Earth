@@ -378,88 +378,117 @@ void measure_volumes(uint3 thread: SV_DispatchThreadID)
         graph_sums[SUM_VALUES * cell + value] = 0.0;
 }
 
-// A cut sphere's cell, as it is measured: the part of the sphere's own cell nearest
-// its site of the sphere's sites.
-struct CutCell
+// The diffusion of a field through a cell, per unit of volume a point and of the
+// diffusion constant: the monomials' gradients' products summed over the cell's points,
+// from the monomials summed over them, as each product is a sum of monomials.
+void diffusion_block(float moments[BASIS], out float block[BASIS * BASIS])
 {
-    // Its place among all cells.
-    uint cell;
-    Sphere sphere;
-    // Which of its sphere's cut cells it is, and how many they are.
-    uint own;
-    uint count;
-    float3 sites[CUT_SITES_MAX];
-
-    __init(uint cut)
+    for (uint entry = 0; entry < BASIS * BASIS; entry++)
+        block[entry] = 0.0;
+    // The first of a pair, the second, the monomial their product is of and how many
+    // times; a second monomial where the product is of two.
+    static const uint PRODUCTS = 25;
+    static const uint4 products[PRODUCTS] = {
+        uint4(1, 1, 0, 1), uint4(2, 2, 0, 1), uint4(3, 3, 0, 1), uint4(1, 4, 1, 2), uint4(1, 7, 2, 1), uint4(1, 9, 3, 1), uint4(2, 5, 2, 2),
+        uint4(2, 7, 1, 1), uint4(2, 8, 3, 1), uint4(3, 6, 3, 2), uint4(3, 8, 2, 1), uint4(3, 9, 1, 1), uint4(4, 4, 4, 4), uint4(4, 7, 7, 2),
+        uint4(4, 9, 9, 2), uint4(5, 5, 5, 4), uint4(5, 7, 7, 2), uint4(5, 8, 8, 2), uint4(6, 6, 6, 4), uint4(6, 8, 8, 2), uint4(6, 9, 9, 2),
+        uint4(7, 8, 9, 1), uint4(7, 9, 8, 1), uint4(8, 9, 7, 1), uint4(7, 7, 4, 1),
+    };
+    for (uint k = 0; k < PRODUCTS; k++)
     {
-        uint word = graph_cut_owners_target[cut];
-        sphere = Sphere(word & ((1u << CUT_OWNER_SITE_SHIFT) - 1));
-        uint first = graph_ranges_target[RANGE_VALUES * sphere.index + RANGE_CUT_FIRST];
-        count = graph_ranges_target[RANGE_VALUES * sphere.index + RANGE_CUT_COUNT];
-        own = cut - first;
-        cell = graph.capacities.z + cut;
-        for (uint k = 0; k < count; k++)
-        {
-            uint sibling = graph_cut_owners_target[first + k];
-            sites[k] = sphere.placed.xyz + sphere.placed.w * cut_site(sibling >> CUT_OWNER_COUNT_SHIFT, (sibling >> CUT_OWNER_SITE_SHIFT) & ((1u << (CUT_OWNER_COUNT_SHIFT - CUT_OWNER_SITE_SHIFT)) - 1));
-        }
+        float value = float(products[k].w) * moments[products[k].z];
+        block[BASIS * products[k].x + products[k].y] = value;
+        block[BASIS * products[k].y + products[k].x] = value;
     }
-
-    // Whether its site is the nearest of its sphere's to `pos`, the earlier of two as
-    // near.
-    bool nearest(float3 pos)
-    {
-        float3 d = pos - sites[own];
-        float mine = dot(d, d);
-        for (uint k = 0; k < count; k++)
-        {
-            float3 from = pos - sites[k];
-            float other = dot(from, from);
-            if (k != own && (other < mine || (other == mine && k < own)))
-                return false;
-        }
-        return true;
-    }
-};
-
-// Whether `cut` is one of the frame's cut cells.
-bool cut_placed(uint cut)
-{
-    return cut < min(graph_counters_target[COUNTER_CUT_CELLS], graph.capacities.y);
+    // The products of two monomials: xy with itself, yz and zx.
+    block[BASIS * 7 + 7] += moments[5];
+    block[BASIS * 8 + 8] = moments[6] + moments[5];
+    block[BASIS * 9 + 9] = moments[6] + moments[4];
 }
 
-// A cut cell's volume, and the diffusion of its field through it: of the points that
-// measure its sphere, those its sphere's cell holds nearest its site.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void measure_cut_volumes(uint3 thread: SV_DispatchThreadID)
+// A monomial of a point of the sphere of radius `radius` over that of the unit vector
+// to it.
+float monomial_scale(uint monomial, float radius)
 {
-    uint cut = thread_index(thread);
-    if (!cut_placed(cut))
+    return monomial == 0 ? 1.0 : monomial < GRAPH_LINEAR ? radius : radius * radius;
+}
+
+// What a cut sphere's group holds while it measures the sphere's cells: their sites, in
+// the sphere's radii from its centre; how many of the sphere's points each got; and
+// those points' monomials about its site, in radii, summed in steps.
+static groupshared float3 cut_sites_held[CUT_SITES_MAX];
+static groupshared uint cut_tally[CUT_SITES_MAX];
+static groupshared uint cut_moments[CUT_SITES_MAX * BASIS];
+// A point lies within two radii of a site, so its monomials are 4 at most: steps that
+// let the sum over every point of a sphere fit a word.
+static const float MOMENT_STEPS = float(1u << 31) / (4.0 * float(CUT_MEASURE_POINTS * CUT_SITES_MAX));
+
+// A cut sphere's cells' volumes, and the diffusion of each's field through it: the
+// points that measure the sphere, each given to the cell whose site is nearest, the
+// first of two as near. A thread takes every CUT_MEASURE_POINTS-th point, then a cell.
+[shader("compute")]
+[numthreads(CUT_MEASURE_POINTS, 1, 1)]
+void measure_cut_volumes(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    uint index = group.y * GROUP_ROW + group.x;
+    if (!sphere_grown(index))
         return;
-    CutCell own = CutCell(cut);
-    uint points = CUT_MEASURE_POINTS * own.count;
-    uint tally = 0;
-    float block[BASIS * BASIS] = {};
-    for (uint k = 0; k < points; k++)
+    uint first = graph_ranges_target[RANGE_VALUES * index + RANGE_CUT_FIRST];
+    uint count = graph_ranges_target[RANGE_VALUES * index + RANGE_CUT_COUNT];
+    if (count == 0)
+        return;
+    Sphere sphere = Sphere(index);
+    if (thread < CUT_SITES_MAX)
     {
-        float3 pos = own.sphere.placed.xyz + own.sphere.placed.w * ball_point(k, points);
-        if (!own.nearest(pos) || !own.sphere.none_nearer(own.sphere.index, pos, own.sphere.power(pos), false))
-            continue;
-        tally++;
-        Monomials at = Monomials(pos - own.sites[own.own]);
+        uint word = graph_cut_owners_target[first + min(thread, count - 1)];
+        cut_sites_held[thread] = cut_site(word >> CUT_OWNER_COUNT_SHIFT, (word >> CUT_OWNER_SITE_SHIFT) & ((1u << (CUT_OWNER_COUNT_SHIFT - CUT_OWNER_SITE_SHIFT)) - 1));
+        cut_tally[thread] = 0;
         for (uint row = 0; row < BASIS; row++)
-            for (uint column = 0; column < BASIS; column++)
-                block[BASIS * row + column] += dot(at.slope[row], at.slope[column]);
+            cut_moments[BASIS * thread + row] = 0;
     }
-    float weight = 4.0 / 3.0 * PI * own.sphere.placed.w * own.sphere.placed.w * own.sphere.placed.w / float(points);
-    bool kept = tally >= CELL_POINTS_MIN;
-    graph_cells_target[GRAPH_CELL_VALUES * own.cell + CELL_SITE] = float4(own.sites[own.own], kept ? weight * float(tally) : 0.0);
+    GroupMemoryBarrierWithGroupSync();
+    uint points = CUT_MEASURE_POINTS * count;
+    for (uint k = thread; k < points; k += CUT_MEASURE_POINTS)
+    {
+        float3 unit = ball_point(k, points);
+        float3 pos = sphere.placed.xyz + sphere.placed.w * unit;
+        if (!sphere.none_nearer(index, pos, sphere.power(pos), false))
+            continue;
+        uint site = 0;
+        float least = FLOAT_MAX;
+        for (uint other = 0; other < count; other++)
+        {
+            float3 from = unit - cut_sites_held[other];
+            float distance = dot(from, from);
+            if (distance < least)
+            {
+                least = distance;
+                site = other;
+            }
+        }
+        InterlockedAdd(cut_tally[site], 1);
+        Monomials at = Monomials(unit - cut_sites_held[site]);
+        for (uint row = 0; row < BASIS; row++)
+            InterlockedAdd(cut_moments[BASIS * site + row], uint(int(round(at.value[row] * MOMENT_STEPS))));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread >= count)
+        return;
+    uint cell = graph.capacities.z + first + thread;
+    float radius = sphere.placed.w;
+    float weight = 4.0 / 3.0 * PI * radius * radius * radius / float(points);
+    bool kept = cut_tally[thread] >= CELL_POINTS_MIN;
+    graph_cells_target[GRAPH_CELL_VALUES * cell + CELL_SITE] = float4(sphere.placed.xyz + radius * cut_sites_held[thread], kept ? weight * float(cut_tally[thread]) : 0.0);
+    float moments[BASIS];
+    for (uint row = 0; row < BASIS; row++)
+        moments[row] = float(int(cut_moments[BASIS * thread + row])) / MOMENT_STEPS * monomial_scale(row, radius);
+    float block[BASIS * BASIS];
+    diffusion_block(moments, block);
     float diffusion = 1.0 / (3.0 * graph_transport());
     for (uint entry = 0; entry < BASIS * BASIS; entry++)
-        graph_blocks[BASIS * BASIS * own.cell + entry] = kept ? diffusion * weight * block[entry] : 0.0;
+        graph_blocks[BASIS * BASIS * cell + entry] = kept ? diffusion * weight * block[entry] : 0.0;
     for (uint value = 0; value < SUM_VALUES; value++)
-        graph_sums[SUM_VALUES * own.cell + value] = 0.0;
+        graph_sums[SUM_VALUES * cell + value] = 0.0;
 }
 
 // The disc a sphere shares with one of its neighbours, as its cell's face is measured.
@@ -790,13 +819,6 @@ uint steps(float value)
 float summed(uint sum)
 {
     return float(int(sum)) / SHARE_STEPS;
-}
-
-// A monomial of a point of the sphere of radius `radius` over that of the unit vector
-// to it.
-float monomial_scale(uint monomial, float radius)
-{
-    return monomial == 0 ? 1.0 : monomial < GRAPH_LINEAR ? radius : radius * radius;
 }
 
 // The exposed points of a cell and their fans. A ray goes on through the spheres it
