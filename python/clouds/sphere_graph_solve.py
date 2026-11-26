@@ -42,9 +42,16 @@ FAN_RAYS = 4
 FAN_SET = 16
 RAY_STRETCHES = 4
 CUT_SAMPLES = 7
-# Of a face that a cut sphere has a side of, and of one between two cells of a sphere: here alone.
-FACE_SAMPLES = 61
-SPLIT_SAMPLES = 244
+# A cut sphere's counts, here alone: the points that measure it, a site; its lines towards the sun, its surface's
+# points and the samples of a face it has a side of, each times its sites' count to the two thirds; and the samples
+# of a face between two of its cells, which lie on a disc about the point midway between the two sites, its radius
+# this many times their distance.
+CUT_MEASURE_POINTS = 64
+CUT_SUN_LINES = 32
+CUT_SURFACE_POINTS = 48
+FACE_SAMPLES = 7
+SPLIT_SAMPLES = 61
+SPLIT_RADIUS = 1.0
 SUN_LINES = 64
 GAUSS_NODES = 4
 JUMP_WEIGHT = 2.0
@@ -110,20 +117,11 @@ def pattern(count: int) -> np.ndarray:
 
 
 def sites_of(radius: float, transport: float, limit: float) -> np.ndarray:
-    """A sphere's sites as offsets from its centre: as few as leave a cell, taken as a ball of the sphere's volume
-    over their count, no more than `limit` transport mean free paths in radius."""
+    """A sphere's sites as offsets from its centre: the fewest of `pattern`'s counts that leave a cell, taken as a
+    ball of the sphere's volume over the count, no more than `limit` transport mean free paths in radius, and the
+    most of them where none does."""
     need = (transport * radius / limit) ** 3
-    if need <= 1.0:
-        return np.zeros((1, 3))
-    if need <= 27.0:
-        return radius * pattern(min(k for k in (7, 15, 27) if k >= need))
-    # A body-centred lattice, two sites to a cube of its edge.
-    edge = np.cbrt(8.0 * np.pi / 3.0) * radius / np.cbrt(need)
-    steps = np.arange(-math.ceil(radius / edge) - 1, math.ceil(radius / edge) + 2) * edge
-    corner = np.stack(np.meshgrid(steps, steps, steps, indexing="ij"), -1).reshape(-1, 3)
-    lattice = np.concatenate([corner, corner + 0.5 * edge])
-    return lattice[np.linalg.norm(lattice, axis=1) < radius - 0.2 * edge]
-
+    return np.zeros((1, 3)) if need <= 1.0 else radius * pattern(min((k for k in (7, 15, 27) if k >= need), default=27))
 
 def ball(count: int) -> np.ndarray:
     return np.cbrt((0.5 + np.arange(count) * R1_STEP) % 1.0)[:, None] * fibonacci(count)
@@ -230,7 +228,7 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
     volume = np.zeros(m)
     block, deposit = np.zeros((m, BASIS, BASIS)), np.zeros((m, BASIS))
     for i in range(n):
-        count = MEASURE_POINTS * each[i]
+        count = MEASURE_POINTS if each[i] == 1 else CUT_MEASURE_POINTS * each[i]
         points = c[i] + r[i] * ball(count)
         points = points[owned_by(points, i)]
         cells = cell_at(points, i)
@@ -248,7 +246,7 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
     # nearest site changes, the squared distance to a site being the line's own square plus a line in t.
     gauss_x, gauss_w = np.polynomial.legendre.leggauss(GAUSS_NODES)
     for i in np.nonzero(holds)[0]:
-        lines = SUN_LINES * spread[i]
+        lines = SUN_LINES if each[i] == 1 else CUT_SUN_LINES * spread[i]
         across = r[i] * local_to_world(disc(lines), sun)
         half = np.sqrt(np.maximum(r[i] ** 2 - (across**2).sum(1), 0.0))
         low, high = -half.copy(), half.copy()
@@ -345,11 +343,8 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
             along = middle @ normal
             if abs(along) >= r[i]:
                 continue
-            if each[i] <= 27:
-                centre, radius = along * normal, np.sqrt(r[i] ** 2 - along * along)
-            else:
-                centre, radius = middle, 1.5 * between[a_local, b_local]
-            local = centre + local_to_world(radius * disc(SPLIT_SAMPLES), normal)
+            radius = SPLIT_RADIUS * between[a_local, b_local]
+            local = middle + local_to_world(radius * disc(SPLIT_SAMPLES), normal)
             local = local[(local**2).sum(1) < r[i] ** 2]
             if not len(local):
                 continue
@@ -364,9 +359,10 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
 
     fan_set = fibonacci(2 * FAN_SET)[: FAN_SET]
     exposed = [[] for _ in range(m)]
-    point_area = (4.0 * np.pi * r**2 / (SURFACE_POINTS * spread))[sphere_of]
+    surface_points = np.where(each == 1, SURFACE_POINTS, CUT_SURFACE_POINTS * spread)
+    point_area = (4.0 * np.pi * r**2 / surface_points)[sphere_of]
     for i in np.nonzero(holds)[0]:
-        for point_index, normal in enumerate(fibonacci(SURFACE_POINTS * spread[i])):
+        for point_index, normal in enumerate(fibonacci(surface_points[i])):
             pos = c[i] + r[i] * normal
             pw = power(pos[None, :], spheres)[0]
             pw[i] = 0.0

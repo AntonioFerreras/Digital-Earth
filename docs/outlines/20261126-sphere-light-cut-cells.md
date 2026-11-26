@@ -13,8 +13,8 @@ is 5.2: at 0.2 per metre it takes clouds 2 and 4 times the recipe's size from 19
 and 24% off the traced light to 10%, where a cloud of the recipe's size is 11%.
 Half the limit gains one to two points more for five times the cells.
 
-At that limit no sphere of a cloud up to 4 times the size at 0.2 per metre needs
-more than 27 cells, so a sphere is cut about the fixed sites the first sphere light
+At that limit a sphere of a cloud up to 4 times the size at 0.2 per metre keeps no
+more than 27 cells once it has given up the sites other spheres hold, so a sphere is cut about the fixed sites the first sphere light
 had: 1, 7, 15 or 27 of them, the fewest that bring a cell, taken as a ball of the
 sphere's volume over the count, under the limit. Sites of fixed patterns, tried
 against the lattice the research used for larger counts: 10.2 and 10.0% on the two
@@ -70,35 +70,60 @@ light nodes, not at the march's steps.
 `sphere_graph_solve.py` rebuilds them with its `limit`, as it checks the uncut
 cells today.
 
+## The samples a cut sphere takes
+
+Found in NumPy (step 1 below), each kind lowered alone and then together, on four
+clouds of size 2 and two of size 4 at 0.2 per metre. With the counts the research
+cut with, the cut clouds are 10.1% off; with these, 10.9 and 11.0%, where uncut
+they are 19.4 and 24.4%:
+
+| kind | an uncut sphere | a sphere cut in k | lowered further |
+| --- | --- | --- | --- |
+| points that measure it | 128 | 64 k | 32 k: 11.8%, cells lost |
+| lines towards the sun | 64 | 32 k^(2/3) | 8 k^(2/3): 11.9% |
+| surface points, 4 rays each | 48 | 48 k^(2/3) | 24 k^(2/3): 12.1%; 12: 20.8% |
+| samples of a face with another sphere | 7 | 7 k^(2/3) | 2 k^(2/3): 11.1% |
+| samples of a face between two of its cells | | 61, on a disc about the sites' middle of their distance in radius | 31: 10.7%; 15: 11.8% |
+
+The surface's points are what the cut is most sensitive to, and twice as many gain
+0.4 of a point. Too few samples of the faces inside a sphere leave a cell with no
+face at all, whose equations cannot be solved: 15 on the larger disc did, on both
+clouds of size 4.
+
+The faces inside a sphere are the largest count: its pairs of sites near one another
+are 21, 98 and 170 for 7, 15 and 27 sites, 1,281, 5,978 and 10,370 samples, of which
+180, 414 and 1,322 lie on a face. Which do is the pattern's alone, so a table every
+cloud shares would hold each pattern's samples that lie on its faces, in the
+sphere's radii, and a frame would ask of each only whether another sphere holds it.
+
 ## What it would cost
 
 Estimated, not measured: today's parts on `presets/sky-clouds.zon` (0.2 per metre,
-1920x1080, RTX 4090, 29 ms a frame) scaled by the counts above. A cut sphere is
-measured twice, uncut for the first stage and cut for the second, so the cut is
-added to today's work.
+1920x1080, RTX 4090, 29 ms a frame) scaled by the counts above over the sky's
+sizes, every sphere taken to keep all its pattern's sites. A cut sphere is measured
+twice, uncut for the first stage and cut for the second, so the cut is added to
+today's work.
 
 | part | today, ms | added, ms | by |
 | --- | --- | --- | --- |
-| volumes and the cells' own solves | 2.1 | 0.9 | the cut spheres' cells, 0.41 a sphere |
-| fans and the sun's deposits | 7.5 | 1.7 | their surface work, 0.23 a sphere |
-| faces | 1.4 | 0.6 or more | the samples a cut face needs, not settled |
-| sweeps | 4.0 | 2.7 | 8 plain sweeps of 1.35 x the cells |
-| all | 29 | about 6 | |
+| volumes | 1.3 | 0.4 | 0.30 x the measuring points |
+| the cells' own solves | 0.9 | 0.5 | 0.59 x the cells |
+| faces between spheres | 1.4 | 0.8 | 0.58 x the samples |
+| faces inside spheres | | 0.8 | 0.54 x today's samples, with the table; 4.3 x, 6 ms, without |
+| fans | 5.9 | 1.7 | 0.29 x the surface points |
+| the sun's deposits | 1.6 | 0.3 | 0.15 x the lines, each cut by the sites |
+| sweeps | 4.0 | 3.2 | 8 plain sweeps of 1.59 x the cells |
+| all | 29 | about 8 | |
 
-At 0.1 per metre about 2.5 ms, nearly all the second stage; at 0.07 the same unless
-a frame with nothing cut skips it. A cloud of size 4 at the camera has 4.5 x its
-cells.
+At 0.1 per metre the counts are a seventh of these, and the second stage's sweeps,
+2 ms, are most of what is added unless a frame with nothing cut skips them. A cloud
+of size 4 at the camera has 5.5 x its cells.
 
 Memory: a cell's records are 3.1 kB and the pool holds 262,144, 0.8 GB. A second
 pool of half as many is 0.4 GB.
 
 ## Not known
 
-- **The samples a cut cell needs.** The NumPy solve cuts with many: 128 measuring
-  points a cell, 61 samples a face times the count to the two thirds, 48 surface
-  points and 64 lines likewise. The first sphere light's faces at 61 samples took
-  338 ms for 126,000 spheres; today's take 7. How few keep the 10% is the first
-  thing to find, in NumPy, before a kernel is written.
 - **The billows.** Every test here is of plain spheres. The first sphere light's
   cut gained nothing in the bench at the recipe's size, 19.3% for 18.8%, because the
   billows, 30 to 44 m deep, were the larger error. Whether they still are on spheres
@@ -112,7 +137,9 @@ pool of half as many is 0.4 GB.
 ## Order
 
 1. In NumPy, the fewest samples of each kind that keep the cut clouds at 10%, and
-   the two stages with them.
+   the two stages with them. Done: the counts above, which leave them at 11%; in two
+   stages with 8 plain sweeps 11.3 and 10.9%, with 16, 11.0 and 10.7%, and none of
+   the six grows.
 2. The cut cells on the device with those counts, behind a setting, off by default;
    the dump checked against NumPy.
 3. The bench against its reference on skies of size 2 and 4 at 0.2 per metre, cut

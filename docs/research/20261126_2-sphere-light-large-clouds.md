@@ -225,6 +225,15 @@ None of the twelve grows. The second stage weighted at 0.7 is a point better at 
 sweeps on the largest and held on all twelve, though the eigenvalues put the cloud
 above at the edge of what 0.8 holds.
 
+### The counts a cut sphere needs
+
+`docs/outlines/20261126-sphere-light-cut-cells.md` has them and how each was found.
+`sphere_graph_solve.py` now cuts with those counts and about the fixed patterns
+alone, 27 sites at most, the lattice gone: the limits of 2.6 and 1.8 above were run
+with the lattice, at commit `96d53fb`. With the counts, a limit of 5.2 and two
+stages of 16 weighted and 8 plain sweeps, the six clouds: size 2, 19.4% uncut and
+11.3% cut; size 4, 24.4% and 10.9%.
+
 ## Open
 
 How to keep a cell thin: a real cumulus's extinction, which grows with its depth and
