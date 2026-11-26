@@ -202,9 +202,12 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
                 high = np.where(at_zero < 0.0, low, high)
         past = union_chord(c[i] + across + half[:, None] * sun, spheres, sun)
         for k in np.nonzero(high > low)[0]:
-            middle, span = 0.5 * (low[k] + high[k]), 0.5 * (high[k] - low[k])
-            t = middle + span * gauss_x
-            rate = np.pi * r[i] ** 2 / SUN_LINES * transport * np.exp(-transport * past[k]) * span * gauss_w * np.exp(-transport * (half[k] - t))
+            # The nodes are Gauss-Legendre's in the share of the light a cell all of cloud has taken by a depth, which
+            # puts them where the light is whatever the line's length.
+            taken = 1.0 - np.exp(-transport * (high[k] - low[k]))
+            depth = -np.log1p(-0.5 * taken * (1.0 + gauss_x))
+            t = high[k] - depth / transport
+            rate = np.pi * r[i] ** 2 / SUN_LINES * 0.5 * taken * gauss_w * np.exp(depth - transport * (past[k] + half[k] - t))
             deposit[i] += rate @ basis(across[k] + t[:, None] * sun)[0]
 
     # Per cell, its faces: the cell beyond, what that cell's unknowns give this one's equations, the samples kept and

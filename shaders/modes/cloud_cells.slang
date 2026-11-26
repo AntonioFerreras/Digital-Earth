@@ -1105,22 +1105,26 @@ void gather_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     float deposit[BASIS] = {};
     if (high > low && (bench.options.z & CLOUD_BENCH_SUN) != 0)
     {
-        float middle = 0.5 * (low + high);
-        float reach = 0.5 * (high - low);
         // The line's share of the disc.
         float share = PI * sphere.placed.w * sphere.placed.w / float(SUN_LINES);
+        // The deposit falls off within a transport mean free path of the cell's end
+        // towards the sun, a small part of a line through a large sphere: the nodes
+        // are Gauss-Legendre's in the share of the light a cell all of cloud has taken
+        // by a depth, which puts them where the light is whatever the line's length.
+        float taken = 1.0 - exp(-transport * (high - low));
         // From the node nearest the sun back: the cloud ahead of each is that ahead of
         // the one before and what lies between the two.
         float ahead = 0.0;
         float before = FLOAT_MAX;
         for (uint back = 0; back < GAUSS_NODES && ahead <= bench.medium.w; back++)
         {
-            float2 node = GAUSS[GAUSS_NODES - 1 - back];
-            float t = middle + reach * node.x;
+            float2 node = GAUSS[back];
+            float depth = -log(1.0 - 0.5 * taken * (1.0 + node.x));
+            float t = high - depth / transport;
             float3 offset = across + t * sun;
             ahead += brick_optical_depth(sphere.placed.xyz + offset, sun, 0, transport, before - t, bench.medium.w - ahead, 0.5);
             before = t;
-            float rate = share * reach * node.y * transport * exp(-ahead);
+            float rate = share * 0.5 * taken * node.y * exp(depth - ahead);
             Monomials at = Monomials(offset);
             for (uint row = 0; row < BASIS; row++)
                 deposit[row] += rate * at.value[row];
