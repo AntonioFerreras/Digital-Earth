@@ -54,10 +54,34 @@ share of the light taken by a depth. Size 2: 14.5 to 14.1; the varied sky: 18.2 
 `python/clouds/sphere_graph_solve.py` has the same change; the sun's table was fitted
 before it and is not refitted.
 
+## One cloud, by its thickness, in the Python solve
+
+`python/clouds/sphere_graph_table.py`'s clouds and photon trace, 24 clouds, each under
+five extinctions; a table fitted on 14, its smoothness chosen on 4, the error on the
+other 6. The error is the fluence's mean absolute difference over its sum.
+
+| extinction, per m | as a size at 0.2 | solve alone | the table in use | refitted over all five | fitted at this one alone |
+| --- | --- | --- | --- | --- | --- |
+| 0.1 | 0.5 | 16.4% | 9.4% | 9.6% | 9.2% |
+| 0.2 | 1 | 17.0% | 11.0% | 12.0% | 10.9% |
+| 0.4 | 2 | 20.0% | 15.3% | 14.6% | 13.8% |
+| 0.8 | 4 | 25.8% | 21.7% | 19.7% | 17.7% |
+| 1.6 | 8 | 52.5% | 47.4% | 31.8% | 29.3% |
+
+One cloud alone shows what the bench shows, so it is the solve, not the bricks or the
+clouds about it. No table mends it: one fitted to a thickness alone leaves 17.7% at
+size 4 where the table in use leaves 21.7%. At size 4, by the transport depth towards
+the sun: at 1 to 4 the fluence is 2.2 to 2.4, the solve's 1.6 and flat; past 16, 61%
+of the points, whole cells are off, the largest spheres by up to 38% of their mean.
+A cell's one polynomial does not hold the light of a sphere tens of transport mean
+free paths across.
+
+The varied sky in the bench, by the one extinction all its clouds have: 17.0 of 255
+at 0.2, 12.6 at 0.1, 10.7 at 0.07; the old sky at 0.2 is 8.6.
+
 ## Open
 
-What makes a thick sphere's light wrong is not found. A guess, not tested: a cell's
-fluence is one polynomial of the second order over the sphere, and in a thick sphere
-the sun's light stays within a few mean free paths of the lit surface, which that
-polynomial spreads through the sphere; the sun's table was fitted on clouds of one
-size.
+How to keep a cell thin: a real cumulus's extinction, which grows with its depth and
+is 0.03 to 0.13 per metre where the preset has 0.2; a large cloud of more spheres no
+larger than a small one's; or a cell that holds the lit surface's layer apart from
+its polynomial.
