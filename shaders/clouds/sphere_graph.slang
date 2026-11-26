@@ -161,6 +161,16 @@ public float3 cut_site(uint count, uint index)
     return (count == 7 ? 0.84 : count == 15 ? 0.8 : 0.45) * towards;
 }
 
+// What a cut sphere's counts of samples over a surface grow by with its `cells`: their
+// count to the two thirds, rounded up.
+public uint cut_spread(uint cells)
+{
+    uint spread = 1;
+    while (spread * spread * spread < cells * cells)
+        spread++;
+    return spread;
+}
+
 // A cut cell's word: its sphere's place, its site in the pattern from
 // CUT_OWNER_SITE_SHIFT, and the pattern's count from CUT_OWNER_COUNT_SHIFT.
 public static const uint CUT_OWNER_SITE_SHIFT = 20;

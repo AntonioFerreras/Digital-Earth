@@ -414,11 +414,32 @@ float monomial_scale(uint monomial, float radius)
 }
 
 // What a cut sphere's group holds while it measures the sphere's cells: their sites, in
-// the sphere's radii from its centre; how many of the sphere's points each got; and
-// those points' monomials about its site, in radii, summed in steps.
+// the sphere's radii from its centre; how many of the sphere's samples each got; and
+// per monomial about its site, in radii, what those samples add up to, in steps.
 static groupshared float3 cut_sites_held[CUT_SITES_MAX];
 static groupshared uint cut_tally[CUT_SITES_MAX];
-static groupshared uint cut_moments[CUT_SITES_MAX * BASIS];
+static groupshared uint cut_sums[CUT_SITES_MAX * BASIS];
+// The threads of a cut sphere's group.
+static const uint CUT_THREADS = 64;
+
+// A cut sphere's range of the cut cells: x the first, y how many.
+uint2 cut_cells_of(uint sphere)
+{
+    return uint2(graph_ranges_target[RANGE_VALUES * sphere + RANGE_CUT_FIRST], graph_ranges_target[RANGE_VALUES * sphere + RANGE_CUT_COUNT]);
+}
+
+// Thread `thread` of a cut sphere's group takes up a site of the sphere's cells,
+// `cells` as `cut_cells_of` gives them, with nothing summed.
+void hold_cut_site(uint2 cells, uint thread)
+{
+    if (thread >= CUT_SITES_MAX)
+        return;
+    uint word = graph_cut_owners_target[cells.x + min(thread, cells.y - 1)];
+    cut_sites_held[thread] = cut_site(word >> CUT_OWNER_COUNT_SHIFT, (word >> CUT_OWNER_SITE_SHIFT) & ((1u << (CUT_OWNER_COUNT_SHIFT - CUT_OWNER_SITE_SHIFT)) - 1));
+    cut_tally[thread] = 0;
+    for (uint row = 0; row < BASIS; row++)
+        cut_sums[BASIS * thread + row] = 0;
+}
 // A point lies within two radii of a site, so its monomials are 4 at most: steps that
 // let the sum over every point of a sphere fit a word.
 static const float MOMENT_STEPS = float(1u << 31) / (4.0 * float(CUT_MEASURE_POINTS * CUT_SITES_MAX));
@@ -433,19 +454,13 @@ void measure_cut_volumes(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     uint index = group.y * GROUP_ROW + group.x;
     if (!sphere_grown(index))
         return;
-    uint first = graph_ranges_target[RANGE_VALUES * index + RANGE_CUT_FIRST];
-    uint count = graph_ranges_target[RANGE_VALUES * index + RANGE_CUT_COUNT];
+    uint2 cells = cut_cells_of(index);
+    uint first = cells.x;
+    uint count = cells.y;
     if (count == 0)
         return;
     Sphere sphere = Sphere(index);
-    if (thread < CUT_SITES_MAX)
-    {
-        uint word = graph_cut_owners_target[first + min(thread, count - 1)];
-        cut_sites_held[thread] = cut_site(word >> CUT_OWNER_COUNT_SHIFT, (word >> CUT_OWNER_SITE_SHIFT) & ((1u << (CUT_OWNER_COUNT_SHIFT - CUT_OWNER_SITE_SHIFT)) - 1));
-        cut_tally[thread] = 0;
-        for (uint row = 0; row < BASIS; row++)
-            cut_moments[BASIS * thread + row] = 0;
-    }
+    hold_cut_site(cells, thread);
     GroupMemoryBarrierWithGroupSync();
     uint points = CUT_MEASURE_POINTS * count;
     for (uint k = thread; k < points; k += CUT_MEASURE_POINTS)
@@ -469,7 +484,7 @@ void measure_cut_volumes(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         InterlockedAdd(cut_tally[site], 1);
         Monomials at = Monomials(unit - cut_sites_held[site]);
         for (uint row = 0; row < BASIS; row++)
-            InterlockedAdd(cut_moments[BASIS * site + row], uint(int(round(at.value[row] * MOMENT_STEPS))));
+            InterlockedAdd(cut_sums[BASIS * site + row], uint(int(round(at.value[row] * MOMENT_STEPS))));
     }
     GroupMemoryBarrierWithGroupSync();
     if (thread >= count)
@@ -481,7 +496,7 @@ void measure_cut_volumes(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     graph_cells_target[GRAPH_CELL_VALUES * cell + CELL_SITE] = float4(sphere.placed.xyz + radius * cut_sites_held[thread], kept ? weight * float(cut_tally[thread]) : 0.0);
     float moments[BASIS];
     for (uint row = 0; row < BASIS; row++)
-        moments[row] = float(int(cut_moments[BASIS * thread + row])) / MOMENT_STEPS * monomial_scale(row, radius);
+        moments[row] = float(int(cut_sums[BASIS * thread + row])) / MOMENT_STEPS * monomial_scale(row, radius);
     float block[BASIS * BASIS];
     diffusion_block(moments, block);
     float diffusion = 1.0 / (3.0 * graph_transport());
@@ -1211,6 +1226,44 @@ void clip(inout float low, inout float high, float at_zero, float slope)
         high = low;
 }
 
+// The sun's deposit along the part [low, high] of the line through `through` towards
+// the sun that a cell holds. It falls off within a transport mean free path of the
+// part's end towards the sun, a small part of a line through a large sphere: the nodes
+// are Gauss-Legendre's in the share of the light a cell all of cloud has taken by a
+// depth, which puts them where the light is whatever the part's length. Per node,
+// from the one nearest the sun back: x where along the line it lies, and y the light
+// it stands for per unit of the line's share of the sun's disc, zero where the cloud
+// ahead lets none in. The cloud ahead of a node is that ahead of the one before and
+// what lies between the two: `walked` holds in x the cloud ahead of the line's last
+// node, and in y where that node lies, FLOAT_MAX before the line's first.
+void deposit_nodes(float3 through, float low, float high, float transport, inout float2 walked, out float2 nodes[GAUSS_NODES])
+{
+    float3 sun = frame.sun_direction.xyz;
+    float taken = 1.0 - exp(-transport * (high - low));
+    for (uint back = 0; back < GAUSS_NODES; back++)
+    {
+        nodes[back] = 0.0;
+        if (!(walked.x <= bench.medium.w))
+            continue;
+        float2 node = GAUSS[back];
+        float depth = -log(1.0 - 0.5 * taken * (1.0 + node.x));
+        float t = high - depth / transport;
+        walked.x += brick_optical_depth(through + t * sun, sun, 0, transport, walked.y - t, bench.medium.w - walked.x, 0.5);
+        walked.y = t;
+        nodes[back] = float2(t, 0.5 * taken * node.y * exp(depth - walked.x));
+    }
+}
+
+// The sky's part of row `row` of what the frame gives `cell`'s equations, in yzw: its
+// radiance to order 2 on the cell's exposed points, zero where it is off.
+float4 sky_given(uint cell, uint row)
+{
+    float4 given = 0.0;
+    for (uint h = 0; h < HARMONICS && row <= UNKNOWN_LEAVING && (bench.options.z & CLOUD_BENCH_SKY) != 0; h++)
+        given.yzw += graph_sums[SUM_VALUES * cell + (row < UNKNOWN_LEAVING ? SUM_SKY + HARMONICS * row : SUM_ARRIVING) + h] * bench_sun.Load(int3(1 + h, 0, 0)).rgb;
+    return given;
+}
+
 // What the frame gives a cell's equations. The sun's deposit times each monomial, over
 // the cell: along lines towards the sun that share the sphere's disc as the sun sees
 // it evenly, spread over it by a Fibonacci spiral. The cell is the part of the
@@ -1249,27 +1302,14 @@ void gather_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     {
         // The line's share of the disc.
         float share = PI * sphere.placed.w * sphere.placed.w / float(SUN_LINES);
-        // The deposit falls off within a transport mean free path of the cell's end
-        // towards the sun, a small part of a line through a large sphere: the nodes
-        // are Gauss-Legendre's in the share of the light a cell all of cloud has taken
-        // by a depth, which puts them where the light is whatever the line's length.
-        float taken = 1.0 - exp(-transport * (high - low));
-        // From the node nearest the sun back: the cloud ahead of each is that ahead of
-        // the one before and what lies between the two.
-        float ahead = 0.0;
-        float before = FLOAT_MAX;
-        for (uint back = 0; back < GAUSS_NODES && ahead <= bench.medium.w; back++)
+        float2 walked = float2(0.0, FLOAT_MAX);
+        float2 nodes[GAUSS_NODES];
+        deposit_nodes(sphere.placed.xyz + across, low, high, transport, walked, nodes);
+        for (uint node = 0; node < GAUSS_NODES; node++)
         {
-            float2 node = GAUSS[back];
-            float depth = -log(1.0 - 0.5 * taken * (1.0 + node.x));
-            float t = high - depth / transport;
-            float3 offset = across + t * sun;
-            ahead += brick_optical_depth(sphere.placed.xyz + offset, sun, 0, transport, before - t, bench.medium.w - ahead, 0.5);
-            before = t;
-            float rate = share * 0.5 * taken * node.y * exp(depth - ahead);
-            Monomials at = Monomials(offset);
+            Monomials at = Monomials(across + nodes[node].x * sun);
             for (uint row = 0; row < BASIS; row++)
-                deposit[row] += rate * at.value[row];
+                deposit[row] += share * nodes[node].y * at.value[row];
         }
     }
     for (uint row = 0; row < BASIS; row++)
@@ -1283,8 +1323,114 @@ void gather_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     for (uint part = 0; part < (thread < UNKNOWN_LEAVING ? 1 : 3) && thread != UNKNOWN_LEAVING; part++)
         for (uint line = 0; line < SUN_LINES; line++)
             given[part] += line_deposit[BASIS * line + first + part];
-    // The sky's radiance to order 2, zero where it is off.
-    for (uint h = 0; h < HARMONICS && thread <= UNKNOWN_LEAVING && (bench.options.z & CLOUD_BENCH_SKY) != 0; h++)
-        given.yzw += graph_sums[SUM_VALUES * cell + (thread < UNKNOWN_LEAVING ? SUM_SKY + HARMONICS * thread : SUM_ARRIVING) + h] * bench_sun.Load(int3(1 + h, 0, 0)).rgb;
-    graph_given_target[GRAPH_UNKNOWNS * cell + thread] = given;
+    graph_given_target[GRAPH_UNKNOWNS * cell + thread] = given + sky_given(cell, thread);
+}
+
+// The lines towards the sun through a cut sphere, to `cut_spread` of its cells.
+static const uint CUT_SUN_LINES = 32;
+// The least of a line a cell is given, in the sphere's radii: a cell is found by a
+// point this far into it.
+static const float CUT_PART_MIN = 1e-4;
+
+// What the frame gives the equations of a cut sphere's cells: the sun's deposit along
+// lines through the sphere as through a whole one, the part of each in the sphere's
+// own cloud shared out among the cells, a cell's the part nearest its site, which the
+// planes midway to the other sites bound. A line's parts are taken from the sun's end
+// back, so that the cloud ahead is walked once for them all and no farther than light
+// goes. A thread takes every CUT_THREADS-th line and adds what its nodes give each
+// cell to the group's sums, the monomials in radii; a row of a cell's is then a
+// thread's.
+[shader("compute")]
+[numthreads(CUT_THREADS, 1, 1)]
+void gather_cut_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    uint index = group.y * GROUP_ROW + group.x;
+    if (!sphere_grown(index))
+        return;
+    uint2 cells = cut_cells_of(index);
+    if (cells.y == 0)
+        return;
+    Sphere sphere = Sphere(index);
+    hold_cut_site(cells, thread);
+    GroupMemoryBarrierWithGroupSync();
+    float3 sun = frame.sun_direction.xyz;
+    float transport = graph_transport();
+    float radius = sphere.placed.w;
+    uint lines = CUT_SUN_LINES * cut_spread(cells.y);
+    // A node stands for no more light than its weight over one less its place, with no
+    // cloud ahead of a cell so deep that it takes all, and a monomial is 4 at most, a
+    // point lying within two radii of a site: steps that let the sum over every line
+    // fit a word.
+    float most = 0.0;
+    for (uint node = 0; node < GAUSS_NODES; node++)
+        most += GAUSS[node].y / (1.0 - GAUSS[node].x);
+    float steps = float(1u << 31) / (4.0 * most * float(lines));
+    for (uint line = thread; line < lines && (bench.options.z & CLOUD_BENCH_SUN) != 0; line += CUT_THREADS)
+    {
+        float3 unit = local_to_world(disc_point(line, lines), sun);
+        float3 across = radius * unit;
+        float half = sqrt(max(radius * radius - dot(across, across), 0.0));
+        float low = -half;
+        float high = half;
+        float power = dot(across, across) - radius * radius;
+        for (uint n = 0; n < sphere.count; n++)
+        {
+            float4 other = cloud_spheres[sphere.neighbour(n)];
+            float3 to = sphere.placed.xyz + across - other.xyz;
+            clip(low, high, dot(to, to) - other.w * other.w - power, 2.0 * dot(sun, sphere.placed.xyz - other.xyz));
+        }
+        float2 walked = float2(0.0, FLOAT_MAX);
+        // In radii along the line: what is left of it, from its end away from the sun.
+        float2 left = float2(low, high) / radius;
+        while (left.y - left.x > CUT_PART_MIN && walked.x <= bench.medium.w)
+        {
+            // The cell the line is in just short of what is left of it.
+            float3 probe = unit + (left.y - CUT_PART_MIN) * sun;
+            uint site = 0;
+            float least = FLOAT_MAX;
+            for (uint other = 0; other < cells.y; other++)
+            {
+                float3 to = probe - cut_sites_held[other];
+                if (dot(to, to) < least)
+                {
+                    least = dot(to, to);
+                    site = other;
+                }
+            }
+            // The squared distance to a site along the line is the line's own square
+            // and a line in t, so one site is the nearer of two on one side of a t.
+            float3 from = unit - cut_sites_held[site];
+            float2 part = left;
+            for (uint other = 0; other < cells.y; other++)
+            {
+                float3 from_other = unit - cut_sites_held[other];
+                if (other != site)
+                    clip(part.x, part.y, dot(from_other, from_other) - dot(from, from), 2.0 * dot(cut_sites_held[site] - cut_sites_held[other], sun));
+            }
+            part.x = min(part.x, left.y - CUT_PART_MIN);
+            float2 nodes[GAUSS_NODES];
+            deposit_nodes(sphere.placed.xyz + across, radius * part.x, radius * left.y, transport, walked, nodes);
+            for (uint node = 0; node < GAUSS_NODES; node++)
+            {
+                Monomials at = Monomials(from + nodes[node].x / radius * sun);
+                for (uint row = 0; row < BASIS; row++)
+                    InterlockedAdd(cut_sums[BASIS * site + row], uint(int(round(nodes[node].y * at.value[row] * steps))));
+            }
+            left.y = part.x;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float share = PI * radius * radius / float(lines);
+    for (uint job = thread; job < GRAPH_UNKNOWNS * cells.y; job += CUT_THREADS)
+    {
+        uint site = job / GRAPH_UNKNOWNS;
+        uint row = job % GRAPH_UNKNOWNS;
+        uint cell = graph.capacities.z + cells.x + site;
+        float4 given = 0.0;
+        // The sun's numbers of the row: one up to UNKNOWN_LEAVING, three past it.
+        uint first = row < UNKNOWN_LEAVING ? row : 3 * row - 11;
+        for (uint part = 0; part < (row < UNKNOWN_LEAVING ? 1 : 3) && row != UNKNOWN_LEAVING; part++)
+            given[part] = share * monomial_scale(first + part, radius) * float(int(cut_sums[BASIS * site + first + part])) / steps;
+        graph_given_target[GRAPH_UNKNOWNS * cell + row] = volume_of(cell) > 0.0 ? given + sky_given(cell, row) : 0.0;
+    }
 }

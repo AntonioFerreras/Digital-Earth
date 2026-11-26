@@ -65,6 +65,7 @@ const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_gro
     .{ .entry = "measure_fans", .over = .sphere_groups, .lap = "cells: fans" },
     .{ .entry = "solve_cells", .over = .spheres, .lap = "cells: solve" },
     .{ .entry = "gather_deposits", .over = .sphere_groups, .lap = "cells: deposits" },
+    .{ .entry = "gather_cut_deposits", .over = .sphere_groups, .cut = true, .lap = "cells: cut deposits" },
 };
 
 /// TABLE_NODES in shaders/clouds/sphere_light.slang.
@@ -348,7 +349,7 @@ pub fn usage(graph: *const SphereGraph, device: gpu.Device) gpu.Error!Usage {
 /// for python/clouds/sphere_graph_solve.py: the places' count, the neighbours' and the
 /// cut cells', then `spheres`, every buffer of the cells that a sweep reads and the
 /// numbers the frame's sweeps left, each whole for those places, and the cut cells'
-/// words and their own of the cells' buffer.
+/// words and their own of each of those buffers that is by the cell.
 pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, device: gpu.Device, spheres: gpu.Buffer, pool_threads: u32) !void {
     try device.waitIdle();
     const taken = try graph.usage(device);
@@ -366,6 +367,9 @@ pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: 
         .{ .source = graph.solution[graph.latest], .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
         .{ .source = graph.buffer(.graph_cut_owners_target), .size = @as(u64, header[2]) * @sizeOf(u32) },
         .{ .source = graph.buffer(.graph_cells_target), .size = @as(u64, header[2]) * cell_values * @sizeOf([4]f32), .offset = @as(u64, places) * cell_values * @sizeOf([4]f32) },
+        .{ .source = graph.buffer(.graph_exchanges_target), .size = @as(u64, header[2]) * exchanges_max * exchange_values * @sizeOf(f32), .offset = @as(u64, places) * exchanges_max * exchange_values * @sizeOf(f32) },
+        .{ .source = graph.buffer(.graph_given_target), .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, places) * unknowns * @sizeOf([4]f32) },
+        .{ .source = graph.solution[graph.latest], .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, places) * unknowns * @sizeOf([4]f32) },
     };
     for (parts) |part| {
         const start = bytes.items.len;

@@ -601,6 +601,9 @@ def main() -> None:
     solution = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
     part("<u4", cut_count)
     cut_cells = part("<f4", 4 * CELL_VALUES * cut_count).reshape(cut_count, CELL_VALUES, 4).astype(np.float64)
+    cut_slots = part("<f4", EXCHANGES_MAX * EXCHANGE_VALUES * cut_count).reshape(cut_count, EXCHANGES_MAX, EXCHANGE_VALUES)
+    cut_given = part("<f4", 4 * UNKNOWNS * cut_count).reshape(cut_count, UNKNOWNS, 4).astype(np.float64)
+    cut_solution = part("<f4", 4 * UNKNOWNS * cut_count).reshape(cut_count, UNKNOWNS, 4).astype(np.float64)
     assert at == len(raw)
 
     grown = np.nonzero(placed[:, 3] > 0.0)[0]
@@ -690,6 +693,9 @@ def main() -> None:
         theirs = np.concatenate([ranges[i, RANGE_CUT_FIRST] + np.arange(count) for i, count, agreed in zip(grown, counts, same) if agreed and count > 1])
         mine = np.concatenate([first + np.arange(count) for count, first, agreed in zip(counts, cut["first"], same) if agreed and count > 1])
         print(f"cut cells: {int((cut_cells[theirs, 0, 3] > 0).sum())} with a volume in the dump, {int(cut['valid'][mine].sum())} here; volume {relative(cut_cells[theirs, 0, 3], cut['volume'][mine]):.2e}")
+        cut_deposit = np.concatenate([cut_given[theirs, :4, 0], cut_given[theirs, 5, :3], cut_given[theirs, 6, :3]], 1)
+        print(f"cut cells' deposit: value {relative(cut_deposit[:, 0], cut['deposit'][mine, 0]):.2e}, all monomials {relative(cut_deposit, cut['deposit'][mine]):.2e}; "
+              f"summed {cut_deposit[:, 0].sum():.4e} in the dump, {cut['deposit'][mine, 0].sum():.4e} here")
 
 
 if __name__ == "__main__":
