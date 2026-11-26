@@ -103,7 +103,8 @@ public struct SphereGraphUniforms {
     // x: how far a ray from a cell's exposed point is followed, bench units, past
     // which it counts as seeing the sky; y: the weight of the sweep being run with the
     // one before it; z: the radius in transport mean free paths past which a sphere
-    // is cut into cells, zero for none cut; w: unused.
+    // is cut into cells, zero for none cut; w: not zero for a sweep of the cut cells
+    // and the whole ones about them, zero for one of every sphere's whole cell.
     public float4 reach;
 };
 
@@ -126,7 +127,7 @@ public struct CloudBenchUniforms {
     // units; z: the sweeps of its solve; w: the radius their weights take.
     public float4 march;
     // x: the view (CLOUD_BENCH_VIEW_*), y: bounces per path, z: CLOUD_BENCH_* flags;
-    // w: unused.
+    // w: the sphere light's sweeps of its cut cells.
     public uint4 options;
     // x: the reference's samples before this frame, y: the approximation's; zw: unused.
     public uint4 samples;

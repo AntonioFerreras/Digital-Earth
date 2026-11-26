@@ -209,6 +209,9 @@ pub const CloudBench = struct {
     /// of its size (docs/outlines/20261126-sphere-light-cut-cells.md).
     sphere_light_cells: SphereLightCells = .whole,
     sphere_light_cell_depth: f64 = 5.2,
+    /// The sweeps of the cut cells and the whole ones about them, unweighted, on from
+    /// the solve of every sphere's whole cell.
+    sphere_light_cut_sweeps: u32 = 8,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
@@ -325,7 +328,7 @@ pub const CloudBench = struct {
             .origin = origin,
             .centre = @splat(0),
             .march = .{ @floatCast(bench.view_steps), @floatCast(bench.sphere_light_reach_m / metres_per_unit), @floatFromInt(bench.sphere_light_sweeps), @floatCast(bench.sphere_light_radius) },
-            .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), 0 },
+            .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), bench.sphere_light_cut_sweeps },
             .samples = @splat(0),
             .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
             .sky = .{

@@ -989,6 +989,10 @@ uint next_entered(float3 origin, float3 dir, uint self, Sphere near, HeldLists l
 
 // A cell's rays, a thread each: FAN_RAYS to each of its sphere's SURFACE_POINTS.
 static const uint FAN_THREADS = SURFACE_POINTS * FAN_RAYS;
+// The points of a cut sphere's surface, to `cut_spread` of its cells, and the most a
+// sphere has: CUT_SITES_MAX to the two thirds of them.
+static const uint CUT_SURFACE_POINTS = 48;
+static const uint SURFACE_POINTS_MAX = 9 * CUT_SURFACE_POINTS;
 // The stretches a ray is followed through: the last takes all the light left, as a
 // wall.
 static const uint RAY_STRETCHES = 4;
@@ -1001,20 +1005,46 @@ static const float SHARE_STEPS = float(1u << 31) / (float(FAN_THREADS) * FAN_WEI
 // none.
 static groupshared uint slot_source[EXCHANGES_MAX];
 // Per slot, and then for the light whose source found no slot: its share of the light
-// arriving at the points it reaches, times each monomial of the unit vector to the
-// point, the first being one.
+// arriving at the points it reaches, times each monomial of the vector to the point
+// from the cell's site, in radii, the first being one.
 static const uint SLOT_SPILLED = EXCHANGES_MAX;
 static groupshared uint slot_sums[(EXCHANGES_MAX + 1) * BASIS];
-// Per first-order monomial of the unit vector to an exposed point, and harmonic: the
-// rays' shares of a sky of that harmonic there, short of pi.
+// Per first-order monomial of that vector, and harmonic: the rays' shares of a sky of
+// that harmonic there, short of pi.
 static groupshared uint sky_sums[GRAPH_LINEAR * HARMONICS];
-// A bit a surface point, set where it is exposed.
-static const uint POINT_WORDS = (SURFACE_POINTS + 31) / 32;
+// A bit a point of the sphere's surface, set where it is exposed and the cell's.
+static const uint POINT_WORDS = (SURFACE_POINTS_MAX + 31) / 32;
 static groupshared uint exposed_points[POINT_WORDS];
 
 bool exposed(uint point)
 {
     return (exposed_points[point / 32] >> point % 32 & 1) != 0;
+}
+
+uint exposed_count()
+{
+    uint count = 0;
+    for (uint word = 0; word < POINT_WORDS; word++)
+        count += countbits(exposed_points[word]);
+    return count;
+}
+
+// The `n`-th of the exposed points, in their order.
+uint nth_exposed(uint n)
+{
+    for (uint word = 0; word < POINT_WORDS; word++)
+    {
+        uint bits = exposed_points[word];
+        if (n >= countbits(bits))
+        {
+            n -= countbits(bits);
+            continue;
+        }
+        for (; n > 0; n--)
+            bits &= bits - 1;
+        return 32 * word + firstbitlow(bits);
+    }
+    return 0;
 }
 
 // The threads that each write one thing of a cell once its rays are walked: a slot
@@ -1034,36 +1064,22 @@ float4 fan_ray(uint ray, float3 normal)
     return float4(local_to_world(fibonacci(of_set, 2 * FAN_SET), normal), (1.0 - (2.0 * float(of_set) + 1.0) / float(2 * FAN_SET)) * FAN_WEIGHT_MAX);
 }
 
-// `value` in a sum's steps: one below zero wraps, as a sum of them wraps back.
-uint steps(float value)
+// `value` in a sum's steps, `per_unit` to the unit: one below zero wraps, as a sum of
+// them wraps back.
+uint steps(float value, float per_unit)
 {
-    return uint(int(round(value * SHARE_STEPS)));
+    return uint(int(round(value * per_unit)));
 }
 
-float summed(uint sum)
+float summed(uint sum, float per_unit)
 {
-    return float(int(sum)) / SHARE_STEPS;
+    return float(int(sum)) / per_unit;
 }
 
-// The exposed points of a cell and their fans. A ray goes on through the spheres it
-// meets, each stretch of it in the part of the sphere nearest by the power distance: a
-// stretch gives what a medium of the transport extinction emits along it and passes
-// what lies before it, and the sky what is left. A thread walks one ray and adds what
-// it finds to the cell's sums, so that it keeps little and many are in flight.
-[shader("compute")]
-[numthreads(FAN_THREADS, 1, 1)]
-void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+// A thread's share of emptying a cell's group before its rays: the sums, the points
+// and the held spheres; and the lists the group holds for the cell's `sphere`.
+HeldLists fans_begin(Sphere sphere, uint thread)
 {
-    uint cell = group.y * GROUP_ROW + group.x;
-    uint slots = EXCHANGE_VALUES * EXCHANGES_MAX * cell;
-    if (!sphere_grown(cell) || !(volume_of(cell) > 0.0))
-    {
-        if (thread < EXCHANGES_MAX && cell < pool.counts.x * CLOUD_SPHERES_MAX)
-            graph_exchanges_target[slots + EXCHANGE_VALUES * thread] = 0.0;
-        return;
-    }
-    Sphere sphere = Sphere(cell);
-    float transport = graph_transport();
     if (thread < EXCHANGES_MAX)
         slot_source[thread] = 0;
     for (uint sum = thread; sum < (EXCHANGES_MAX + 1) * BASIS; sum += FAN_THREADS)
@@ -1085,11 +1101,14 @@ void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         held_first[thread] = head + 1;
         held_count[thread] = list_spheres[head];
     }
+    return lists;
+}
+
+// A thread's share of holding the spheres `sphere`'s rays may meet: the listed spheres
+// are shared out among the threads, list after list.
+void fans_hold(Sphere sphere, uint thread)
+{
     float start = (1.0 + FAN_OFFSET) * sphere.placed.w;
-    GroupMemoryBarrierWithGroupSync();
-    if (thread < SURFACE_POINTS && sphere.none_nearer(sphere.index, sphere.placed.xyz + sphere.placed.w * fibonacci(thread, SURFACE_POINTS), 0.0, false))
-        InterlockedOr(exposed_points[thread / 32], 1u << thread % 32);
-    // The listed spheres are shared out among the threads, list after list.
     uint list = 0;
     uint before = 0;
     for (uint listed = thread;; listed += FAN_THREADS)
@@ -1118,119 +1137,162 @@ void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         if (tried == HELD_MAX)
             InterlockedOr(held_short, 1u << list);
     }
-    GroupMemoryBarrierWithGroupSync();
-    lists.short = held_short;
-    if (thread < BINS)
+}
+
+// A thread's share of sorting the held spheres into the bins of directions out of
+// `sphere` that may meet them.
+void fans_bin(Sphere sphere, uint thread)
+{
+    if (thread >= BINS)
+        return;
+    float start = (1.0 + FAN_OFFSET) * sphere.placed.w;
+    float4 cone = bin_cone(thread);
+    float cone_sine = sqrt(1.0 - cone.w * cone.w);
+    for (uint word = 0; word < BIN_WORDS; word++)
     {
-        float4 cone = bin_cone(thread);
-        float cone_sine = sqrt(1.0 - cone.w * cone.w);
-        for (uint word = 0; word < BIN_WORDS; word++)
+        uint bits = 0;
+        for (uint bit = 0; bit < 32; bit++)
         {
-            uint bits = 0;
-            for (uint bit = 0; bit < 32; bit++)
-            {
-                if (held_index[32 * word + bit] == NO_SPHERE)
-                    continue;
-                // A ray from `start` off the site that meets the sphere runs within
-                // `start` of the ray from the site alongside it, which then meets the
-                // sphere widened by as much.
-                float4 placed = held_sphere[32 * word + bit];
-                float3 towards = placed.xyz - sphere.placed.xyz;
-                float apart = length(towards);
-                float sine = (placed.w + start) / apart;
-                bool met = !(sine < 1.0) || dot(cone.xyz, towards) >= apart * (sqrt(1.0 - sine * sine) * cone.w - sine * cone_sine - BIN_SLACK);
-                bits |= met ? 1u << bit : 0;
-            }
-            held_towards[BIN_WORDS * thread + word] = bits;
+            if (held_index[32 * word + bit] == NO_SPHERE)
+                continue;
+            // A ray from `start` off the site that meets the sphere runs within
+            // `start` of the ray from the site alongside it, which then meets the
+            // sphere widened by as much.
+            float4 placed = held_sphere[32 * word + bit];
+            float3 towards = placed.xyz - sphere.placed.xyz;
+            float apart = length(towards);
+            float sine = (placed.w + start) / apart;
+            bool met = !(sine < 1.0) || dot(cone.xyz, towards) >= apart * (sqrt(1.0 - sine * sine) * cone.w - sine * cone_sine - BIN_SLACK);
+            bits |= met ? 1u << bit : 0;
+        }
+        held_towards[BIN_WORDS * thread + word] = bits;
+    }
+}
+
+// The cell that the light a ray's stretch through the sphere `owner` gives comes
+// from: the sphere's whole one, or of a cut sphere's that with a volume whose site is
+// nearest `pos`, where the stretch's light comes from at the mean; the nearest of all
+// where none has a volume.
+uint stretch_source(uint owner, float3 pos)
+{
+    uint2 cells = graph.reach.z > 0.0 ? cut_cells_of(owner) : 0;
+    uint source = owner;
+    float2 least = FLOAT_MAX;
+    for (uint site = 0; site < cells.y; site++)
+    {
+        float4 placed = graph_cells_target[GRAPH_CELL_VALUES * (graph.capacities.z + cells.x + site) + CELL_SITE];
+        float3 to = pos - placed.xyz;
+        float2 apart = float2(placed.w > 0.0 ? 0.0 : 1.0, dot(to, to));
+        if (apart.x < least.x || (apart.x == least.x && apart.y < least.y))
+        {
+            least = apart;
+            source = graph.capacities.z + cells.x + site;
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-    if (exposed(thread / FAN_RAYS))
+    return source;
+}
+
+// Walks ray `ray` of the fan of the point of `sphere`'s surface along `normal`, for
+// the cell whose field's monomials at the point, the vector from its site in radii,
+// are `unit`: the ray goes on through the spheres it meets, each stretch of it in the
+// part of the sphere nearest by the power distance. A stretch gives what a medium of
+// the transport extinction emits along it and passes what lies before it, and the sky
+// what is left; all of it is added to the group's sums, `per_unit` steps to the unit.
+void walk_fan_ray(Sphere sphere, HeldLists lists, float3 normal, uint ray_index, Monomials unit, float per_unit)
+{
+    float transport = graph_transport();
+    float3 origin = sphere.placed.xyz + (1.0 + FAN_OFFSET) * sphere.placed.w * normal;
+    float4 ray = fan_ray(ray_index, normal);
+    float3 dir = ray.xyz;
+    float t = 0.0;
+    float passed = 1.0;
+    uint owner = NO_SPHERE;
+    Sphere held = sphere;
+    for (uint stretch = 0; stretch < RAY_STRETCHES; stretch++)
     {
-        float3 normal = fibonacci(thread / FAN_RAYS, SURFACE_POINTS);
-        Monomials unit = Monomials(normal);
-        float3 origin = sphere.placed.xyz + start * normal;
-        float4 ray = fan_ray(thread, normal);
-        float3 dir = ray.xyz;
-        float t = 0.0;
-        float passed = 1.0;
-        uint owner = NO_SPHERE;
-        Sphere held = sphere;
-        for (uint stretch = 0; stretch < RAY_STRETCHES; stretch++)
+        if (owner == NO_SPHERE)
         {
+            owner = next_entered(origin, dir, sphere.index, held, lists, t);
             if (owner == NO_SPHERE)
+                break;
+        }
+        held = Sphere(owner);
+        Crossed own_crossing = Crossed(held.placed, origin, dir);
+        // The stretch ends where the ray leaves the sphere, or sooner where
+        // another's power distance falls below its own: the two differ by a line
+        // in t, and only a sphere that overlaps this one can cross it inside.
+        float end = own_crossing.exit;
+        uint taker = NO_SPHERE;
+        for (uint n = 0; n < held.count; n++)
+        {
+            uint other = held.neighbour(n);
+            Crossed crossed = Crossed(cloud_spheres[other], origin, dir);
+            if (other == sphere.index || !crossed.hit || !(crossed.slope < own_crossing.slope))
+                continue;
+            float crossing = (crossed.offset - own_crossing.offset) / (own_crossing.slope - crossed.slope);
+            if (crossing > t && crossing < end)
             {
-                owner = next_entered(origin, dir, sphere.index, held, lists, t);
-                if (owner == NO_SPHERE)
-                    break;
+                end = crossing;
+                taker = other;
             }
-            held = Sphere(owner);
-            Crossed own_crossing = Crossed(held.placed, origin, dir);
-            // The stretch ends where the ray leaves the sphere, or sooner where
-            // another's power distance falls below its own: the two differ by a line
-            // in t, and only a sphere that overlaps this one can cross it inside.
-            float end = own_crossing.exit;
-            uint taker = NO_SPHERE;
+        }
+        float depth = transport * (end - t);
+        float kept = stretch + 1 < RAY_STRETCHES ? exp(-depth) : 0.0;
+        // Where the stretch's light comes from at the mean, as a share of its length:
+        // 1 / depth - 1 / (exp(depth) - 1), by its series where that cancels.
+        float mean = depth < 0.1 ? 0.5 - depth / 12.0 : 1.0 / depth - 1.0 / (exp(depth) - 1.0);
+        uint source = stretch_source(owner, origin + (t + mean * (end - t)) * dir);
+        // The stretch's cell takes a slot: the first from its hash's that is free or
+        // already its own.
+        uint slot = (source * HASH_STEP >> 16) % EXCHANGES_MAX;
+        uint tried = 0;
+        for (; tried < EXCHANGES_MAX; tried++)
+        {
+            uint held_before;
+            InterlockedCompareExchange(slot_source[slot], 0, source + 1, held_before);
+            if (held_before == 0 || held_before == source + 1)
+                break;
+            slot = (slot + 1) % EXCHANGES_MAX;
+        }
+        slot = tried < EXCHANGES_MAX ? slot : SLOT_SPILLED;
+        float share = ray.w * passed * (1.0 - kept);
+        for (uint row = 0; row < BASIS; row++)
+            InterlockedAdd(slot_sums[BASIS * slot + row], steps(share * unit.value[row], per_unit));
+        passed *= kept;
+        t = end;
+        owner = taker;
+        if (taker == NO_SPHERE)
+        {
+            // Left through its surface, where its power distance is zero: into
+            // the sphere nearest there, if any holds the point.
+            float least = own_crossing.slope * t + own_crossing.offset;
             for (uint n = 0; n < held.count; n++)
             {
                 uint other = held.neighbour(n);
                 Crossed crossed = Crossed(cloud_spheres[other], origin, dir);
-                if (other == sphere.index || !crossed.hit || !(crossed.slope < own_crossing.slope))
-                    continue;
-                float crossing = (crossed.offset - own_crossing.offset) / (own_crossing.slope - crossed.slope);
-                if (crossing > t && crossing < end)
+                float distance = crossed.slope * t + crossed.offset;
+                if (other != sphere.index && crossed.hit && crossed.entry < t && t < crossed.exit && distance < least)
                 {
-                    end = crossing;
-                    taker = other;
-                }
-            }
-            float kept = stretch + 1 < RAY_STRETCHES ? exp(-transport * (end - t)) : 0.0;
-            // The stretch's sphere takes a slot: the first from its hash's that is
-            // free or already its own.
-            uint slot = (owner * HASH_STEP >> 16) % EXCHANGES_MAX;
-            uint tried = 0;
-            for (; tried < EXCHANGES_MAX; tried++)
-            {
-                uint held_before;
-                InterlockedCompareExchange(slot_source[slot], 0, owner + 1, held_before);
-                if (held_before == 0 || held_before == owner + 1)
-                    break;
-                slot = (slot + 1) % EXCHANGES_MAX;
-            }
-            slot = tried < EXCHANGES_MAX ? slot : SLOT_SPILLED;
-            float share = ray.w * passed * (1.0 - kept);
-            for (uint row = 0; row < BASIS; row++)
-                InterlockedAdd(slot_sums[BASIS * slot + row], steps(share * unit.value[row]));
-            passed *= kept;
-            t = end;
-            owner = taker;
-            if (taker == NO_SPHERE)
-            {
-                // Left through its surface, where its power distance is zero: into
-                // the sphere nearest there, if any holds the point.
-                float least = own_crossing.slope * t + own_crossing.offset;
-                for (uint n = 0; n < held.count; n++)
-                {
-                    uint other = held.neighbour(n);
-                    Crossed crossed = Crossed(cloud_spheres[other], origin, dir);
-                    float distance = crossed.slope * t + crossed.offset;
-                    if (other != sphere.index && crossed.hit && crossed.entry < t && t < crossed.exit && distance < least)
-                    {
-                        least = distance;
-                        owner = other;
-                    }
+                    least = distance;
+                    owner = other;
                 }
             }
         }
-        // What is left of the ray sees the sky.
-        float harmonics[HARMONICS] = sh_basis<2>(dir);
-        float4 tested = float4(1.0, normal);
-        for (uint row = 0; row < GRAPH_LINEAR; row++)
-            for (uint harmonic = 0; harmonic < HARMONICS; harmonic++)
-                InterlockedAdd(sky_sums[HARMONICS * row + harmonic], steps(ray.w * passed * tested[row] * harmonics[harmonic]));
     }
-    GroupMemoryBarrierWithGroupSync();
-    float area = 4.0 * PI * sphere.placed.w * sphere.placed.w / float(SURFACE_POINTS);
+    // What is left of the ray sees the sky.
+    float harmonics[HARMONICS] = sh_basis<2>(dir);
+    for (uint row = 0; row < GRAPH_LINEAR; row++)
+        for (uint harmonic = 0; harmonic < HARMONICS; harmonic++)
+            InterlockedAdd(sky_sums[HARMONICS * row + harmonic], steps(ray.w * passed * unit.value[row] * harmonics[harmonic], per_unit));
+}
+
+// A thread's share of writing what the group's sums hold for `cell`, of `sphere`,
+// whose site lies `site` radii from the sphere's centre, the sphere's surface having
+// `points` points: a thread a job.
+void write_fans(uint cell, Sphere sphere, float3 site, uint points, uint thread, float per_unit)
+{
+    uint slots = EXCHANGE_VALUES * EXCHANGES_MAX * cell;
+    float area = 4.0 * PI * sphere.placed.w * sphere.placed.w / float(points);
     if (thread < EXCHANGES_MAX)
     {
         // Past the most a cell keeps, the light counts as leaving the cell it sees
@@ -1249,7 +1311,7 @@ void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         uint at = slots + EXCHANGE_VALUES * taken.x;
         for (uint row = 0; row < (slot_source[thread] != 0 ? BASIS : 0); row++)
         {
-            float sum = summed(slot_sums[BASIS * thread + row] + (thread == most ? slot_sums[BASIS * SLOT_SPILLED + row] : 0));
+            float sum = summed(slot_sums[BASIS * thread + row] + (thread == most ? slot_sums[BASIS * SLOT_SPILLED + row] : 0), per_unit);
             graph_exchanges_target[at + 1 + row] = 2.0 * area * monomial_scale(row, sphere.placed.w) * sum;
             if (row == 0)
             {
@@ -1265,8 +1327,8 @@ void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         // Pi times the cosine-weighted mean radiance is the light arriving.
         uint harmonic = thread - JOB_SKY;
         for (uint row = 0; row < GRAPH_LINEAR; row++)
-            graph_sums[SUM_VALUES * cell + SUM_SKY + HARMONICS * row + harmonic] = 2.0 * area * monomial_scale(row, sphere.placed.w) * PI * summed(sky_sums[HARMONICS * row + harmonic]);
-        graph_sums[SUM_VALUES * cell + SUM_ARRIVING + harmonic] = PI * summed(sky_sums[harmonic]);
+            graph_sums[SUM_VALUES * cell + SUM_SKY + HARMONICS * row + harmonic] = 2.0 * area * monomial_scale(row, sphere.placed.w) * PI * summed(sky_sums[HARMONICS * row + harmonic], per_unit);
+        graph_sums[SUM_VALUES * cell + SUM_ARRIVING + harmonic] = PI * summed(sky_sums[harmonic], per_unit);
     }
     else if (thread < JOB_EXPOSED)
     {
@@ -1274,14 +1336,15 @@ void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         uint row = thread - JOB_LEAK;
         float leak[BASIS] = {};
         float sum = 0.0;
-        for (uint leaking = 0; leaking < SURFACE_POINTS; leaking++)
+        for (uint word = 0; word < POINT_WORDS; word++)
         {
-            if (!exposed(leaking))
-                continue;
-            Monomials at = Monomials(sphere.placed.w * fibonacci(leaking, SURFACE_POINTS));
-            for (uint column = 0; column < BASIS; column++)
-                leak[column] += at.value[row] * 0.5 * area * at.value[column];
-            sum += at.value[row];
+            for (uint bits = exposed_points[word]; bits != 0; bits &= bits - 1)
+            {
+                Monomials at = Monomials(sphere.placed.w * (fibonacci(32 * word + firstbitlow(bits), points) - site));
+                for (uint column = 0; column < BASIS; column++)
+                    leak[column] += at.value[row] * 0.5 * area * at.value[column];
+                sum += at.value[row];
+            }
         }
         for (uint column = 0; column < BASIS; column++)
             graph_blocks[BASIS * (BASIS * cell + row) + column] += leak[column];
@@ -1289,11 +1352,106 @@ void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     }
     else if (thread == JOB_EXPOSED)
     {
-        uint count = 0;
-        for (uint word = 0; word < POINT_WORDS; word++)
-            count += countbits(exposed_points[word]);
-        graph_sums[SUM_VALUES * cell + SUM_EXPOSED] = float(count);
+        graph_sums[SUM_VALUES * cell + SUM_EXPOSED] = float(exposed_count());
     }
+}
+
+// The exposed points of a cell and their fans, a thread to a ray, which adds what it
+// finds to the cell's sums, so that it keeps little and many are in flight.
+[shader("compute")]
+[numthreads(FAN_THREADS, 1, 1)]
+void measure_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    uint cell = group.y * GROUP_ROW + group.x;
+    if (!sphere_grown(cell) || !(volume_of(cell) > 0.0))
+    {
+        if (thread < EXCHANGES_MAX && cell < pool.counts.x * CLOUD_SPHERES_MAX)
+            graph_exchanges_target[EXCHANGE_VALUES * (EXCHANGES_MAX * cell + thread)] = 0.0;
+        return;
+    }
+    Sphere sphere = Sphere(cell);
+    HeldLists lists = fans_begin(sphere, thread);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < SURFACE_POINTS && sphere.none_nearer(sphere.index, sphere.placed.xyz + sphere.placed.w * fibonacci(thread, SURFACE_POINTS), 0.0, false))
+        InterlockedOr(exposed_points[thread / 32], 1u << thread % 32);
+    fans_hold(sphere, thread);
+    GroupMemoryBarrierWithGroupSync();
+    lists.short = held_short;
+    fans_bin(sphere, thread);
+    GroupMemoryBarrierWithGroupSync();
+    if (exposed(thread / FAN_RAYS))
+    {
+        float3 normal = fibonacci(thread / FAN_RAYS, SURFACE_POINTS);
+        walk_fan_ray(sphere, lists, normal, thread, Monomials(normal), SHARE_STEPS);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    write_fans(cell, sphere, 0.0, SURFACE_POINTS, thread, SHARE_STEPS);
+}
+
+// A cut cell among its sphere's.
+struct CutCell
+{
+    // Its sphere's place, that sphere's cut cells as `cut_cells_of` gives them, and
+    // which of them it is.
+    uint sphere;
+    uint2 cells;
+    uint own;
+    // Whether the frame made it.
+    bool found;
+
+    // The cut cells' `cut`-th.
+    __init(uint cut)
+    {
+        uint word = graph_cut_owners_target[min(cut, graph.capacities.y - 1)];
+        sphere = min(word & ((1u << CUT_OWNER_SITE_SHIFT) - 1), graph.capacities.z - 1);
+        cells = cut_cells_of(sphere);
+        own = cut - cells.x;
+        // A word a frame before this one left names a sphere whose cells are others now.
+        found = cut < min(graph_counters_target[COUNTER_CUT_CELLS], graph.capacities.y) && sphere_grown(sphere) && own < cells.y;
+    }
+};
+
+// The exposed points of a cut cell and their fans, a group to the cell: of the points
+// of its sphere's surface, those nearest its site among the sphere's that no other
+// sphere holds. Its rays are its points' in their order, a thread taking every
+// FAN_THREADS-th, so that the threads walk theirs together.
+[shader("compute")]
+[numthreads(FAN_THREADS, 1, 1)]
+void measure_cut_fans(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    uint cut = group.y * GROUP_ROW + group.x;
+    CutCell placed = CutCell(cut);
+    uint cell = graph.capacities.z + cut;
+    if (!placed.found || !(volume_of(cell) > 0.0))
+        return;
+    Sphere sphere = Sphere(placed.sphere);
+    hold_cut_site(placed.cells, thread);
+    HeldLists lists = fans_begin(sphere, thread);
+    GroupMemoryBarrierWithGroupSync();
+    uint points = CUT_SURFACE_POINTS * cut_spread(placed.cells.y);
+    float3 site = cut_sites_held[placed.own];
+    for (uint point = thread; point < points; point += FAN_THREADS)
+    {
+        float3 normal = fibonacci(point, points);
+        if (cut_cell_at(normal, placed.cells.y) == placed.own && sphere.none_nearer(sphere.index, sphere.placed.xyz + sphere.placed.w * normal, 0.0, false))
+            InterlockedOr(exposed_points[point / 32], 1u << point % 32);
+    }
+    fans_hold(sphere, thread);
+    GroupMemoryBarrierWithGroupSync();
+    lists.short = held_short;
+    fans_bin(sphere, thread);
+    GroupMemoryBarrierWithGroupSync();
+    // Every point of the sphere may be the cell's, and a monomial is 4 at most, a
+    // point lying within two radii of a site.
+    float per_unit = float(1u << 31) / (4.0 * float(FAN_RAYS * points) * FAN_WEIGHT_MAX);
+    for (uint ray = thread; ray < FAN_RAYS * exposed_count(); ray += FAN_THREADS)
+    {
+        uint point = nth_exposed(ray / FAN_RAYS);
+        float3 normal = fibonacci(point, points);
+        walk_fan_ray(sphere, lists, normal, FAN_RAYS * point + ray % FAN_RAYS, Monomials(normal - site), per_unit);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    write_fans(cell, sphere, site, points, thread, per_unit);
 }
 
 // The inverse of the first `size` rows and columns of `block`, in place, by
@@ -1362,20 +1520,13 @@ uint row_place(uint column)
     return column < GRAPH_LINEAR + 3 ? column : column + 1;
 }
 
-// A cell's equations solved: what a unit given to each gives each of the cell's
-// numbers. The light leaving is half the fluence's mean over the exposed points, less
-// the mean light arriving there, which a sweep takes off.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void solve_cells(uint3 thread: SV_DispatchThreadID)
+// `cell`'s equations solved, its sphere of `radius` and of `points` points over its
+// surface: what a unit given to each gives each of the cell's numbers. The light
+// leaving is half the fluence's mean over the exposed points, less the mean light
+// arriving there, which a sweep takes off.
+void solve_cell(uint cell, float radius, uint points)
 {
-    uint cell = thread_index(thread);
     uint statics = GRAPH_CELL_VALUES * cell;
-    for (uint value = CELL_SOLVE; value < GRAPH_CELL_VALUES; value++)
-        graph_cells_target[statics + value] = 0.0;
-    if (!sphere_grown(cell) || !(volume_of(cell) > 0.0))
-        return;
-    float radius = cloud_spheres[cell].w;
     float scale[BASIS] = { 1.0, radius, radius, radius, radius * radius, radius * radius, radius * radius, radius * radius, radius * radius, radius * radius };
     float exposed = graph_sums[SUM_VALUES * cell + SUM_EXPOSED];
     // The sky's equations first, then the sun's, each in the one copy of the block.
@@ -1409,7 +1560,30 @@ void solve_cells(uint3 thread: SV_DispatchThreadID)
         graph_cells_target[statics + CELL_SOLVE + GRAPH_ROW_VALUES * UNKNOWN_LEAVING + at / 4][at % 4] = leaving;
     }
     float radius_squared = radius * radius;
-    graph_cells_target[statics + CELL_EXPOSED] = float4(exposed > 0.0 ? 1.0 / exposed : 0.0, 4.0 * PI * radius_squared / float(SURFACE_POINTS), 0.0, 0.0);
+    graph_cells_target[statics + CELL_EXPOSED] = float4(exposed > 0.0 ? 1.0 / exposed : 0.0, 4.0 * PI * radius_squared / float(points), 0.0, 0.0);
+}
+
+// A thread to a place of the pool.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void solve_cells(uint3 thread: SV_DispatchThreadID)
+{
+    uint cell = thread_index(thread);
+    for (uint value = CELL_SOLVE; value < GRAPH_CELL_VALUES; value++)
+        graph_cells_target[GRAPH_CELL_VALUES * cell + value] = 0.0;
+    if (sphere_grown(cell) && volume_of(cell) > 0.0)
+        solve_cell(cell, cloud_spheres[cell].w, SURFACE_POINTS);
+}
+
+// A thread to a cut cell.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void solve_cut_cells(uint3 thread: SV_DispatchThreadID)
+{
+    uint cut = thread_index(thread);
+    CutCell placed = CutCell(cut);
+    if (cut < graph.capacities.y && placed.found && volume_of(graph.capacities.z + cut) > 0.0)
+        solve_cell(graph.capacities.z + cut, cloud_spheres[placed.sphere].w, CUT_SURFACE_POINTS * cut_spread(placed.cells.y));
 }
 
 // The lines towards the sun through a sphere that its cell's deposit is summed along,

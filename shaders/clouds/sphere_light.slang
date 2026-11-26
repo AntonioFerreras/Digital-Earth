@@ -21,6 +21,8 @@ import common.constants;
 import shared.bindings;
 import shared.uniforms;
 
+// Per sphere, RANGE_VALUES.
+public StructuredBuffer<uint> graph_ranges;
 // Per cell, GRAPH_CELL_VALUES.
 public StructuredBuffer<float4> graph_cells;
 // Per cell, GRAPH_UNKNOWNS: its numbers.
@@ -71,14 +73,53 @@ struct CellField
     }
 };
 
+// A cut sphere's cells, those of its range `cells` of the cut cells, x the first and y
+// how many: the fluence at `pos` and its derivative along each axis, every cell with
+// a volume counting whose site lies within two transport mean free paths of the
+// nearest one's, by the square of what is left of that distance. Zero where none has
+// a volume.
+float4 cut_fluence(uint2 cells, float3 pos, float transport, out float4 gradient[3])
+{
+    for (uint axis = 0; axis < 3; axis++)
+        gradient[axis] = 0.0;
+    uint first = GRAPH_CELL_VALUES * (graph.capacities.z + cells.x) + CELL_SITE;
+    float least = FLOAT_MAX;
+    for (uint cut = 0; cut < cells.y; cut++)
+    {
+        float4 placed = graph_cells[first + GRAPH_CELL_VALUES * cut];
+        if (placed.w > 0.0)
+            least = min(least, distance(pos, placed.xyz));
+    }
+    float4 fluence = 0.0;
+    float weights = 0.0;
+    for (uint cut = 0; cut < cells.y; cut++)
+    {
+        float4 placed = graph_cells[first + GRAPH_CELL_VALUES * cut];
+        float weight = 1.0 - 0.5 * (distance(pos, placed.xyz) - least) * transport;
+        if (weight <= 0.0 || !(placed.w > 0.0))
+            continue;
+        weight *= weight;
+        float4 cell_gradient[3];
+        fluence += weight * CellField(graph.capacities.z + cells.x + cut, placed.xyz).at(pos, cell_gradient);
+        for (uint axis = 0; axis < 3; axis++)
+            gradient[axis] += weight * cell_gradient[axis];
+        weights += weight;
+    }
+    if (!(weights > 0.0))
+        return 0.0;
+    for (uint axis = 0; axis < 3; axis++)
+        gradient[axis] /= weights;
+    return fluence / weights;
+}
+
 // The solve's fluence at `pos`, near cascade `near`, x the sun's per unit of its
 // irradiance and yzw the sky's, and its derivative along each axis. Every solved
 // sphere counts whose surface lies within a transport mean free path of the nearest
 // one's, by the square of what is left of that path, each read at `pos` or at its
 // surface where `pos` is outside it: the diffusion's fluence varies no faster, and two
 // spheres' fields differ where their surfaces meet. The slopes blend, as the blend's
-// own slope is not the field's. The spheres are those the cells that hold `brick` of
-// `cascade` list.
+// own slope is not the field's. A cut sphere is read by `cut_fluence`. The spheres
+// are those the cells that hold `brick` of `cascade` list.
 public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transport, out float4 gradient[3])
 {
     for (uint axis = 0; axis < 3; axis++)
@@ -117,7 +158,8 @@ public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transpo
             weight *= weight;
             float3 at = rho > SNAP_RADIUS * sphere.w ? sphere.xyz + SNAP_RADIUS * sphere.w * d / rho : pos;
             float4 sphere_gradient[3];
-            fluence += weight * CellField(index, sphere.xyz).at(at, sphere_gradient);
+            uint2 cells = graph.reach.z > 0.0 ? uint2(graph_ranges[RANGE_VALUES * index + RANGE_CUT_FIRST], graph_ranges[RANGE_VALUES * index + RANGE_CUT_COUNT]) : 0;
+            fluence += weight * (cells.y > 0 ? cut_fluence(cells, at, transport, sphere_gradient) : CellField(index, sphere.xyz).at(at, sphere_gradient));
             for (uint axis = 0; axis < 3; axis++)
                 gradient[axis] += weight * sphere_gradient[axis];
             weights += weight;

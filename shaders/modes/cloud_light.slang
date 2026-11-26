@@ -2,7 +2,11 @@
 // modes/cloud_cells.slang), from nothing each frame:
 //
 //     clear_solution  every cell's numbers are zero
-//     sweep           one sweep over the cells, as many times as the frame sweeps
+//     sweep           one sweep over the spheres' whole cells, as many times as the
+//                     frame sweeps
+//     spread_cells    where spheres are cut, their cells' numbers from the whole ones'
+//     sweep, sweep_cut  one sweep over the cut cells and the whole ones about them,
+//                     as many times as the frame sweeps those
 //     light_bricks    the light at the nodes of every brick that holds cloud
 //
 // A sweep gives every cell what the frame, the unknowns of the cells past its faces
@@ -10,7 +14,9 @@
 // cells' kernels have solved for its own numbers: block-Jacobi. Each sweep is weighted
 // with the one before it (Chebyshev's semi-iteration), new = w (swept - before) +
 // before, which takes a second copy of the numbers and no sum over them; the host
-// hands each sweep its w. `bake_series` fills the forward series' table once, as it
+// hands each sweep its w. The cut cells' sweeps are not weighted, w = 1: weighted from
+// nothing they grow without bound, while from the whole cells' numbers plain ones
+// have only what is near the surface to mend. `bake_series` fills the forward series' table once, as it
 // depends on the phase alone.
 
 import atmosphere.phase;
@@ -24,10 +30,11 @@ import common.constants;
 import shared.bindings;
 import shared.uniforms;
 
-// Per sphere, RANGE_VALUES.
-StructuredBuffer<uint> graph_ranges;
 // Per neighbour, NEIGHBOUR_VALUES.
 StructuredBuffer<uint> graph_neighbours;
+// Per cut cell, its word, and CUT_FACES_MAX faces of CUT_FACE_VALUES.
+StructuredBuffer<uint> graph_cut_owners;
+StructuredBuffer<uint> graph_cut_faces;
 // Per cell, EXCHANGES_MAX slots of EXCHANGE_VALUES.
 StructuredBuffer<float> graph_exchanges;
 // Per cell, GRAPH_UNKNOWNS: what the frame gives its equations.
@@ -66,22 +73,9 @@ float[BASIS] sun_numbers(uint cell)
     return numbers;
 }
 
-// A thread to a cell.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void sweep(uint3 thread: SV_DispatchThreadID)
+// What the frame gives `cell`'s equations: the sun's, and the sky's in each colour.
+void given_to(uint cell, out float sun[BASIS], out float3 sky[GRAPH_LINEAR])
 {
-    uint cell = thread_index(thread);
-    uint statics = GRAPH_CELL_VALUES * cell;
-    float4 placed = graph_cells[statics + CELL_SITE];
-    if (!sphere_grown(cell) || !(placed.w > 0.0))
-        return;
-    float radius = cloud_spheres[cell].w;
-    float diffusion = 1.0 / (3.0 * graph_transport());
-    // What the frame and the other cells give each equation: the sun's, and the sky's
-    // in each colour.
-    float sun[BASIS];
-    float3 sky[GRAPH_LINEAR];
     for (uint row = 0; row < GRAPH_UNKNOWNS; row++)
     {
         float4 given = graph_given[GRAPH_UNKNOWNS * cell + row];
@@ -96,53 +90,96 @@ void sweep(uint3 thread: SV_DispatchThreadID)
                 sun[3 * row - 11 + part] = given[part];
         }
     }
-    // The light arriving at the exposed points, summed: x the sun's, yzw the sky's.
-    float4 arriving = float4(0.0, graph_given[GRAPH_UNKNOWNS * cell + UNKNOWN_LEAVING].yzw);
+}
 
-    uint first = graph_ranges[RANGE_VALUES * cell];
-    uint count = graph_ranges[RANGE_VALUES * cell + 1];
-    for (uint n = 0; n < count; n++)
+// The cell past a face, as the sweep before left it.
+struct PastCell
+{
+    float3 site;
+    float sun[BASIS];
+    float3 sky[GRAPH_LINEAR];
+
+    __init(uint cell)
     {
-        uint at = NEIGHBOUR_VALUES * (first + n);
-        uint samples = graph_neighbours[at + NEIGHBOUR_SAMPLES];
-        if (samples == 0)
-            continue;
-        uint other = graph_neighbours[at];
-        float jump = asfloat(graph_neighbours[at + NEIGHBOUR_JUMP]);
-        float4 beyond = cloud_spheres[other];
-        FaceDisc face = FaceDisc(float4(placed.xyz, radius), cell, beyond, other, FACE_SAMPLES);
-        float weight = diffusion * face.weight();
-        float past_sun[BASIS] = sun_numbers(other);
-        float3 past_sky[GRAPH_LINEAR];
+        site = graph_cells[GRAPH_CELL_VALUES * cell + CELL_SITE].xyz;
+        sun = sun_numbers(cell);
         for (uint column = 0; column < GRAPH_LINEAR; column++)
-            past_sky[column] = graph_solution[GRAPH_UNKNOWNS * other + column].yzw;
-        // The flux through the face that the cell past it gives: its fluence times the
-        // jump's weight and half its slope, at each sample the two cells share.
-        for (uint k = 0; k < FACE_SAMPLES; k++)
-        {
-            if ((samples >> k & 1) == 0)
-                continue;
-            float3 pos = face.sample(k);
-            Monomials past = Monomials(pos - beyond.xyz);
-            float of_sun = 0.0;
-            float3 of_sky = 0.0;
-            for (uint column = 0; column < BASIS; column++)
-            {
-                float passed = jump * past.value[column] + 0.5 * dot(past.slope[column], face.normal);
-                of_sun += passed * past_sun[column];
-                if (column < GRAPH_LINEAR)
-                    of_sky += passed * past_sky[column];
-            }
-            Monomials tested = Monomials(pos - placed.xyz);
-            for (uint row = 0; row < BASIS; row++)
-            {
-                sun[row] += weight * tested.value[row] * of_sun;
-                if (row < GRAPH_LINEAR)
-                    sky[row] += weight * tested.value[row] * of_sky;
-            }
-        }
+            sky[column] = graph_solution[GRAPH_UNKNOWNS * cell + column].yzw;
     }
 
+    // The flux it gives through a face at `pos`, x the sun's and yzw the sky's: its
+    // fluence times the jump's weight and half its slope along `normal`, out of the
+    // cell this side.
+    float4 passed(float3 pos, float3 normal, float jump)
+    {
+        Monomials past = Monomials(pos - site);
+        float4 flux = 0.0;
+        for (uint column = 0; column < BASIS; column++)
+        {
+            float through = jump * past.value[column] + 0.5 * dot(past.slope[column], normal);
+            flux.x += through * sun[column];
+            if (column < GRAPH_LINEAR)
+                flux.yzw += through * sky[column];
+        }
+        return flux;
+    }
+};
+
+// Gives a cell's equations the `flux` through a face's sample, `offset` from the
+// cell's site, that stands for `weight` of the face times the diffusion constant.
+void take(float3 offset, float weight, float4 flux, inout float sun[BASIS], inout float3 sky[GRAPH_LINEAR])
+{
+    Monomials tested = Monomials(offset);
+    for (uint row = 0; row < BASIS; row++)
+    {
+        sun[row] += weight * tested.value[row] * flux.x;
+        if (row < GRAPH_LINEAR)
+            sky[row] += weight * tested.value[row] * flux.yzw;
+    }
+}
+
+uint2 cut_cells_of(uint sphere)
+{
+    return uint2(graph_ranges[RANGE_VALUES * sphere + RANGE_CUT_FIRST], graph_ranges[RANGE_VALUES * sphere + RANGE_CUT_COUNT]);
+}
+
+// The sphere a cut cell's `word` names.
+uint cut_owner(uint word)
+{
+    return word & ((1u << CUT_OWNER_SITE_SHIFT) - 1);
+}
+
+static const uint NO_CELL = 0xffffffff;
+
+// Of the cut cells `cells`, x the first and y how many, the one with a volume whose
+// site is nearest `pos`, NO_CELL where none has one.
+uint cut_cell_near(uint2 cells, float3 pos)
+{
+    uint nearest = NO_CELL;
+    float least = FLOAT_MAX;
+    for (uint cut = 0; cut < cells.y; cut++)
+    {
+        float4 placed = graph_cells[GRAPH_CELL_VALUES * (graph.capacities.z + cells.x + cut) + CELL_SITE];
+        float3 to = pos - placed.xyz;
+        if (placed.w > 0.0 && dot(to, to) < least)
+        {
+            least = dot(to, to);
+            nearest = graph.capacities.z + cells.x + cut;
+        }
+    }
+    return nearest;
+}
+
+// The rest of a sweep of `cell`, from what the frame and its faces gave its
+// equations: what the cells its exposed points see give them, and its own equations,
+// solved, their numbers of all they were given. The light leaving is half the
+// fluence's mean over the exposed points, which its row holds, less the mean light
+// arriving there.
+void finish_sweep(uint cell, float sun[BASIS], float3 sky[GRAPH_LINEAR])
+{
+    uint statics = GRAPH_CELL_VALUES * cell;
+    // The light arriving at the exposed points, summed: x the sun's, yzw the sky's.
+    float4 arriving = float4(0.0, graph_given[GRAPH_UNKNOWNS * cell + UNKNOWN_LEAVING].yzw);
     uint slots = EXCHANGE_VALUES * EXCHANGES_MAX * cell;
     for (uint slot = 0; slot < EXCHANGES_MAX; slot++)
     {
@@ -150,7 +187,11 @@ void sweep(uint3 thread: SV_DispatchThreadID)
         uint source = asuint(graph_exchanges[at]);
         if (source == 0)
             break;
-        float4 leaving = graph_solution[GRAPH_UNKNOWNS * (source - 1) + UNKNOWN_LEAVING];
+        // While every sphere is whole, a cut cell's light is its sphere's.
+        uint from = source - 1;
+        if (graph.reach.w == 0.0 && from >= graph.capacities.z)
+            from = cut_owner(graph_cut_owners[from - graph.capacities.z]);
+        float4 leaving = graph_solution[GRAPH_UNKNOWNS * from + UNKNOWN_LEAVING];
         for (uint row = 0; row < BASIS; row++)
         {
             float given = graph_exchanges[at + 1 + row];
@@ -160,10 +201,6 @@ void sweep(uint3 thread: SV_DispatchThreadID)
         }
         arriving += graph_exchanges[at + EXCHANGE_SHARE] * leaving;
     }
-
-    // The cell's own equations, solved: its numbers of what they were given. The light
-    // leaving is half the fluence's mean over the exposed points, which its row holds,
-    // less the mean light arriving there.
     float per_point = graph_cells[statics + CELL_EXPOSED].x;
     float weight = graph.reach.y;
     for (uint row = 0; row < GRAPH_UNKNOWNS; row++)
@@ -188,6 +225,138 @@ void sweep(uint3 thread: SV_DispatchThreadID)
         float4 before = graph_solution_target[GRAPH_UNKNOWNS * cell + row];
         graph_solution_target[GRAPH_UNKNOWNS * cell + row] = weight * (swept - before) + before;
     }
+}
+
+// A thread to a sphere's whole cell. Once the cut cells are swept, a cut sphere's is
+// left as it is, and a whole one takes through the face it has with a cut sphere the
+// flux of that sphere's cell nearest each sample.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void sweep(uint3 thread: SV_DispatchThreadID)
+{
+    uint cell = thread_index(thread);
+    float4 placed = graph_cells[GRAPH_CELL_VALUES * cell + CELL_SITE];
+    bool cut = graph.reach.w != 0.0;
+    if (!sphere_grown(cell) || !(placed.w > 0.0) || (cut && cut_cells_of(cell).y > 0))
+        return;
+    float radius = cloud_spheres[cell].w;
+    float diffusion = 1.0 / (3.0 * graph_transport());
+    float sun[BASIS];
+    float3 sky[GRAPH_LINEAR];
+    given_to(cell, sun, sky);
+    uint first = graph_ranges[RANGE_VALUES * cell];
+    uint count = graph_ranges[RANGE_VALUES * cell + 1];
+    for (uint n = 0; n < count; n++)
+    {
+        uint at = NEIGHBOUR_VALUES * (first + n);
+        uint samples = graph_neighbours[at + NEIGHBOUR_SAMPLES];
+        if (samples == 0)
+            continue;
+        uint other = graph_neighbours[at];
+        float jump = asfloat(graph_neighbours[at + NEIGHBOUR_JUMP]);
+        FaceDisc face = FaceDisc(float4(placed.xyz, radius), cell, cloud_spheres[other], other, FACE_SAMPLES);
+        float weight = diffusion * face.weight();
+        uint2 past_cells = cut ? cut_cells_of(other) : 0;
+        PastCell past = PastCell(other);
+        for (uint k = 0; k < FACE_SAMPLES; k++)
+        {
+            if ((samples >> k & 1) == 0)
+                continue;
+            float3 pos = face.sample(k);
+            uint nearest = cut_cell_near(past_cells, pos);
+            if (past_cells.y > 0 && nearest == NO_CELL)
+                continue;
+            if (past_cells.y > 0)
+                past = PastCell(nearest);
+            take(pos - placed.xyz, weight, past.passed(pos, face.normal, jump), sun, sky);
+        }
+    }
+    finish_sweep(cell, sun, sky);
+}
+
+// The disc of the face that the cut cell about `site`, cell `own` of the `cells` of
+// the pool's sphere `sphere`, shares with the cell `other` about `other_site`:
+// between the two sites where that is the sphere's own too, or else where the sphere's
+// surface meets that of the other's sphere.
+FaceDisc cut_face_disc(uint sphere, uint2 cells, uint own, float3 site, uint other, float3 other_site)
+{
+    uint sibling = other - graph.capacities.z - cells.x;
+    if (sibling < cells.y)
+        return FaceDisc(site, other_site, own < sibling);
+    uint beside = other < graph.capacities.z ? other : cut_owner(graph_cut_owners[other - graph.capacities.z]);
+    return FaceDisc(cloud_spheres[sphere], sphere, cloud_spheres[beside], beside, face_samples(cells.y, cut_cells_of(beside).y));
+}
+
+// A thread to a cut cell: a sweep of it, by its faces' slots.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void sweep_cut(uint3 thread: SV_DispatchThreadID)
+{
+    uint cut = thread_index(thread);
+    if (cut >= graph.capacities.y)
+        return;
+    uint sphere = min(cut_owner(graph_cut_owners[cut]), graph.capacities.z - 1);
+    uint2 cells = cut_cells_of(sphere);
+    uint own = cut - cells.x;
+    uint cell = graph.capacities.z + cut;
+    float4 placed = graph_cells[GRAPH_CELL_VALUES * cell + CELL_SITE];
+    // A word a frame before this one left names a sphere whose cells are others now.
+    if (!sphere_grown(sphere) || !(own < cells.y) || !(placed.w > 0.0))
+        return;
+    float diffusion = 1.0 / (3.0 * graph_transport());
+    float sun[BASIS];
+    float3 sky[GRAPH_LINEAR];
+    given_to(cell, sun, sky);
+    for (uint slot = 0; slot < CUT_FACES_MAX; slot++)
+    {
+        uint at = CUT_FACE_VALUES * (CUT_FACES_MAX * cut + slot);
+        uint key = graph_cut_faces[at];
+        if (key == 0)
+            continue;
+        float jump = asfloat(graph_cut_faces[at + CUT_FACE_JUMP]);
+        PastCell past = PastCell(key - 1);
+        FaceDisc face = cut_face_disc(sphere, cells, own, placed.xyz, key - 1, past.site);
+        float weight = diffusion * face.weight();
+        for (uint k = 0; k < face.samples; k++)
+        {
+            if ((graph_cut_faces[at + CUT_FACE_SAMPLES + k / 32] >> k % 32 & 1) == 0)
+                continue;
+            float3 pos = face.sample(k);
+            take(pos - placed.xyz, weight, past.passed(pos, face.normal, jump), sun, sky);
+        }
+    }
+    finish_sweep(cell, sun, sky);
+}
+
+// A thread to a cut cell: its numbers are its sphere's whole cell's, the field moved
+// to its own site, from which the cut cells' sweeps go on. Reads and writes the one
+// copy of the numbers.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void spread_cells(uint3 thread: SV_DispatchThreadID)
+{
+    uint cut = thread_index(thread);
+    if (cut >= graph.capacities.y)
+        return;
+    uint sphere = min(cut_owner(graph_cut_owners[cut]), graph.capacities.z - 1);
+    uint2 cells = cut_cells_of(sphere);
+    uint cell = graph.capacities.z + cut;
+    float4 placed = graph_cells[GRAPH_CELL_VALUES * cell + CELL_SITE];
+    if (!sphere_grown(sphere) || !(cut - cells.x < cells.y) || !(placed.w > 0.0))
+        return;
+    float3 d = placed.xyz - cloud_spheres[sphere].xyz;
+    float4 whole[GRAPH_UNKNOWNS];
+    for (uint row = 0; row < GRAPH_UNKNOWNS; row++)
+        whole[row] = graph_solution_target[GRAPH_UNKNOWNS * sphere + row];
+    float3 square = whole[UNKNOWN_SQUARE].xyz;
+    float3 mixed = whole[UNKNOWN_MIXED].xyz;
+    float3 bend = 2.0 * square * d + mixed * d.yzx + mixed.zxy * d.zxy;
+    whole[0] += d.x * whole[1] + d.y * whole[2] + d.z * whole[3];
+    whole[0].x += dot(square, d * d) + dot(mixed, d * d.yzx);
+    for (uint axis = 0; axis < 3; axis++)
+        whole[1 + axis].x += bend[axis];
+    for (uint row = 0; row < GRAPH_UNKNOWNS; row++)
+        graph_solution_target[GRAPH_UNKNOWNS * cell + row] = whole[row];
 }
 
 // The groups of `light_bricks` lie in rows of this many, as modes/cloud_bricks.slang's

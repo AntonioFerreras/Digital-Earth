@@ -10,9 +10,9 @@ tested by each of the field's ten monomials (shaders/clouds/sphere_graph.slang).
 correction against them.
 
 With a `limit` `build` cuts a sphere whose cell is thicker than it into cells about
-sites inside the sphere, each with a field of its own, which the shaders do not do.
-A cut cloud is solved in two stages: its spheres uncut, as the shaders solve them,
-then `spread` over the cells and `swept` plainly on from there.
+sites inside the sphere, each with a field of its own, as the shaders do where the
+config's sphere_light_cells is cut. A cut cloud is solved in two stages: its spheres
+whole, then `spread` over the cells and `swept` plainly on from there.
 
 Run as a script it reads what `earth render --out-graph` dumped of a frame's cells
 (src/render/clouds/SphereGraph.zig's `save`), rebuilds them from the dump's spheres
@@ -198,8 +198,8 @@ def face_samples(spheres: np.ndarray, i: int, j: int) -> tuple[np.ndarray, np.nd
 def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool = True, reach: float = np.inf, limit: float = np.inf) -> dict:
     """The cells of `spheres` as shaders/modes/cloud_cells.slang measures them, and the sun's deposit in each. A ray
     from a cell's exposed point is followed as far as `reach`. A sphere whose cell would be more than `limit` transport
-    mean free paths in radius is cut into cells about `sites_of`'s sites, which the shaders do not do: cell
-    `first[i] + a` is sphere i's a-th, and with no limit cell i is sphere i's."""
+    mean free paths in radius is cut into cells about `sites_of`'s sites: cell `first[i] + a` is sphere i's a-th, and
+    with no limit cell i is sphere i's."""
     n = len(spheres)
     c, r = spheres[:, :3], spheres[:, 3]
     apart = np.linalg.norm(c[:, None, :] - c[None, :, :], axis=2)
@@ -587,6 +587,7 @@ def main() -> None:
     parser.add_argument("--sweeps", type=int, default=16, help="the config's sphere_light_sweeps")
     parser.add_argument("--radius", type=float, default=0.95, help="the config's sphere_light_radius")
     parser.add_argument("--cell-depth", type=float, default=0.0, help="the config's sphere_light_cell_depth where its sphere_light_cells is cut")
+    parser.add_argument("--cut-sweeps", type=int, default=8, help="the config's sphere_light_cut_sweeps")
     args = parser.parse_args()
     raw = args.dump.read_bytes()
     places, neighbour_count, cut_count, cut_first = (int(v) for v in np.frombuffer(raw[:16], "<u4"))
@@ -605,7 +606,7 @@ def main() -> None:
     slots = part("<f4", EXCHANGES_MAX * EXCHANGE_VALUES * places).reshape(places, EXCHANGES_MAX, EXCHANGE_VALUES)
     given = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
     solution = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
-    part("<u4", cut_count)
+    cut_owners = part("<u4", cut_count)
     cut_cells = part("<f4", 4 * CELL_VALUES * cut_count).reshape(cut_count, CELL_VALUES, 4).astype(np.float64)
     cut_faces = part("<u4", CUT_FACE_VALUES * CUT_FACES_MAX * cut_count).reshape(cut_count, CUT_FACES_MAX, CUT_FACE_VALUES)
     cut_slots = part("<f4", EXCHANGES_MAX * EXCHANGE_VALUES * cut_count).reshape(cut_count, EXCHANGES_MAX, EXCHANGE_VALUES)
@@ -658,12 +659,15 @@ def main() -> None:
     exchanges, exposed, shares = [], [], []
     for a, i in enumerate(grown):
         used = slots[i][slots[i, :, 0].view("<u4") != 0]
-        exchanges.append([(index[int(slot[:1].view("<u4")[0]) - 1], slot[1 : 1 + BASIS].astype(np.float64), float(slot[EXCHANGE_VALUES - 1])) for slot in used])
+        # A slot names the cell its light leaves, a cut sphere's by its cut cell: here the spheres are whole.
+        sources = np.array([int(slot[:1].view("<u4")[0]) - 1 for slot in used], int)
+        sources = index[np.where(sources < cut_first, sources, cut_owners[np.maximum(sources - cut_first, 0) % max(cut_count, 1)] & 0xFFFFF if cut_count else sources)]
+        exchanges.append([(source, used[sources == source, 1 : 1 + BASIS].astype(np.float64).sum(0), float(used[sources == source, EXCHANGE_VALUES - 1].sum())) for source in np.unique(sources)])
         count = round(1.0 / cells[i, CELL_EXPOSED, 0]) if cells[i, CELL_EXPOSED, 0] > 0 else 0
         surface = geo["surface"][a]
         exposed.append((count, np.zeros(BASIS) if surface is None else surface[0].sum(0)))
         if surface is not None:
-            shares.append((sum(share for _, _, share in exchanges[-1]), surface[3].sum(), count, len(surface[0]), len(used), len(np.unique(surface[2]))))
+            shares.append((sum(share for _, _, share in exchanges[-1]), surface[3].sum(), count, len(surface[0]), len(exchanges[-1]), len(np.unique(surface[2]))))
     shares = np.array(shares)
     print(f"exposed points: {int(shares[:, 2].sum())} in the dump, {int(shares[:, 3].sum())} here; the light they take from cells {relative(shares[:, 0], shares[:, 1]):.2e}; "
           f"cells taken from, a cell: {shares[:, 4].mean():.1f} in the dump, {shares[:, 5].mean():.1f} here, {int(shares[:, 5].max())} at most, "
@@ -684,9 +688,11 @@ def main() -> None:
     swept_leaving = solution[grown, 4, 0]
     same_u, same_leaving = numbers(weighted(T, c, args.sweeps, args.radius))
     final_u, final_leaving = numbers(converged(T, c))
-    print(f"the dump's numbers after its {args.sweeps} sweeps: off the same sweeps here by {relative(swept_u[lit], same_u[lit]):.2e}, the light leaving by "
-          f"{relative(swept_leaving[lit], same_leaving[lit]):.2e}; off its cells' converged values by "
-          f"{relative((geo['volume'] * swept_u[:, 0])[lit], (geo['volume'] * final_u[:, 0])[lit]):.2e} summed by volume")
+    # Where spheres are cut the dump's numbers are those of the cut cells' sweeps, compared below.
+    if cut_count == 0:
+        print(f"the dump's numbers after its {args.sweeps} sweeps: off the same sweeps here by {relative(swept_u[lit], same_u[lit]):.2e}, the light leaving by "
+              f"{relative(swept_leaving[lit], same_leaving[lit]):.2e}; off its cells' converged values by "
+              f"{relative((geo['volume'] * swept_u[:, 0])[lit], (geo['volume'] * final_u[:, 0])[lit]):.2e} summed by volume")
 
     if args.cell_depth > 0.0:
         cut = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT, limit=args.cell_depth)
@@ -715,9 +721,53 @@ def main() -> None:
                 samples, weight = found.get(int(b), (0, 0.0))
                 faces_agree += samples == sum(1 << int(k) for k in which) and abs(weight - jump) <= 1e-4 * jump
         print(f"cut cells' faces: {dump_faces} in the dump, {face_count} here, {faces_agree} of the same samples and jump")
+        # Every cell's exchanges, the whole spheres' cells among them: their sources are the cut build's cells.
+        off, total, most = 0.0, 0.0, 0
+        for table, a in [(slots[i], cut["first"][n]) for n, i in enumerate(grown) if cut["each"][n] == 1] + [(cut_slots[their], a) for their, a in zip(theirs, mine)]:
+            if not cut["valid"][a]:
+                continue
+            got = {}
+            for slot in table[table[:, 0].view("<u4") != 0]:
+                source = int(to_mine(int(slot[:1].view("<u4")[0]) - 1))
+                got[source] = got.get(source, 0.0) + float(slot[EXCHANGE_VALUES - 1])
+            surface = cut["surface"][a]
+            want = {} if surface is None else {int(source): float(surface[3][surface[2] == source].sum()) for source in np.unique(surface[2])}
+            off += sum(abs(got.get(source, 0.0) - want.get(source, 0.0)) for source in set(got) | set(want))
+            total += sum(want.values())
+            most = max(most, len(want))
+        print(f"the cut build's exchanges: the light a cell takes from each cell off by {off / total:.2e} of all; {most} cells taken from at most")
         cut_deposit = np.concatenate([cut_given[theirs, :4, 0], cut_given[theirs, 5, :3], cut_given[theirs, 6, :3]], 1)
         print(f"cut cells' deposit: value {relative(cut_deposit[:, 0], cut['deposit'][mine, 0]):.2e}, all monomials {relative(cut_deposit, cut['deposit'][mine]):.2e}; "
               f"summed {cut_deposit[:, 0].sum():.4e} in the dump, {cut['deposit'][mine, 0].sum():.4e} here")
+        kept = cut["valid"][mine]
+        cut_rows = cut_cells[theirs, CELL_SOLVE : CELL_SOLVE + 3 * 11].reshape(len(theirs), 11, 12)[:, :, ROW_PLACES][:, COEFFICIENT_ROWS]
+        off = [np.abs(cut_rows[k] - cut["inverse"][a]).sum() / np.abs(cut["inverse"][a]).sum() for k, a in enumerate(mine) if cut["valid"][a]]
+        points = [(round(1.0 / cut_cells[their, CELL_EXPOSED, 0]) if cut_cells[their, CELL_EXPOSED, 0] > 0 else 0, 0 if cut["surface"][a] is None else len(cut["surface"][a][0]))
+                  for their, a in zip(theirs[kept], mine[kept])]
+        print(f"cut cells' inverses: off by {np.median(off):.2e} at the median, {np.max(off):.2e} at most; their exposed points: {sum(p[0] for p in points)} in the dump, "
+              f"{sum(p[1] for p in points)} here, {sum(p[0] == p[1] for p in points)} of {len(points)} cells the same")
+        # The two stages here, on the dump's deposits: the whole cells' sweeps, spread, then the cut cells' plain ones.
+        whole_geo = dict(geo, deposit=deposit)
+        whole_u, whole_leaving = numbers(weighted(*operators(*model_parts(whole_geo)), args.sweeps, args.radius))
+        stays = np.nonzero(cut["each"] == 1)[0]
+        both = cut["deposit"].copy()
+        both[cut["first"][stays]] = deposit[stays]
+        both[mine] = cut_deposit
+        both[~cut["valid"]] = 0.0
+        cut_geo = dict(cut, deposit=both)
+        T, c = operators(*model_parts(cut_geo))
+        want_u, want_leaving = numbers(swept(T, c, spread(cut_geo, whole_u, whole_leaving), args.cut_sweeps))
+        final_u, _ = numbers(converged(T, c))
+        got_u, got_leaving = np.zeros_like(want_u), np.zeros_like(want_leaving)
+        got_u[cut["first"][stays]] = swept_u[stays]
+        got_leaving[cut["first"][stays]] = swept_leaving[stays]
+        got_u[mine] = np.concatenate([cut_solution[theirs, :4, 0], cut_solution[theirs, 5, :3], cut_solution[theirs, 6, :3]], 1)
+        got_leaving[mine] = cut_solution[theirs, 4, 0]
+        lit = cut["valid"] & (final_u[:, 0] > 0)
+        by_volume = lambda u: (cut["volume"] * u[:, 0])[lit]
+        print(f"the dump's numbers after its {args.cut_sweeps} sweeps of the cut cells: off the same two stages here by {relative(by_volume(got_u), by_volume(want_u)):.2e} summed by volume, "
+              f"the light leaving by {relative(got_leaving[lit], want_leaving[lit]):.2e}; off the cut cells' converged values by {relative(by_volume(got_u), by_volume(final_u)):.2e}, "
+              f"where the two stages here are off them by {relative(by_volume(want_u), by_volume(final_u)):.2e}")
 
 
 if __name__ == "__main__":

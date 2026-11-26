@@ -23,6 +23,8 @@ solution: [2]gpu.Buffer,
 latest: u1,
 clear: CloudBench.Kernel,
 sweep: CloudBench.Kernel,
+spread: CloudBench.Kernel,
+sweep_cut: CloudBench.Kernel,
 light_bricks: CloudBench.Kernel,
 /// The sun's correction and the forward series (shaders/clouds/sphere_light.slang).
 sun_table: gpu.Texture,
@@ -54,9 +56,9 @@ const sum_values = 56;
 const group_row = 1 << 10;
 
 /// shaders/modes/cloud_cells.slang's entries in the order they run, and what each runs
-/// over: a thread or a group to a place of the sphere pool; `cut` marks those that
-/// run only where spheres are cut.
-const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_groups }, cut: bool = false, lap: ?[]const u8 }{
+/// over: a thread or a group to a place of the sphere pool, or to a cut cell; `cut`
+/// marks those that run only where spheres are cut.
+const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_groups, cut_cells, cut_cell_groups }, cut: bool = false, lap: ?[]const u8 }{
     .{ .entry = "clear_cells", .over = .spheres, .lap = null },
     .{ .entry = "count_neighbours", .over = .spheres, .lap = null },
     .{ .entry = "place_neighbours", .over = .spheres, .lap = null },
@@ -67,7 +69,9 @@ const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_gro
     .{ .entry = "measure_faces", .over = .spheres, .lap = "cells: faces" },
     .{ .entry = "measure_cut_faces", .over = .sphere_groups, .cut = true, .lap = "cells: cut faces" },
     .{ .entry = "measure_fans", .over = .sphere_groups, .lap = "cells: fans" },
+    .{ .entry = "measure_cut_fans", .over = .cut_cell_groups, .cut = true, .lap = "cells: cut fans" },
     .{ .entry = "solve_cells", .over = .spheres, .lap = "cells: solve" },
+    .{ .entry = "solve_cut_cells", .over = .cut_cells, .cut = true, .lap = "cells: cut solve" },
     .{ .entry = "gather_deposits", .over = .sphere_groups, .lap = "cells: deposits" },
     .{ .entry = "gather_cut_deposits", .over = .sphere_groups, .cut = true, .lap = "cells: cut deposits" },
 };
@@ -185,6 +189,10 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
     errdefer clear.deinit();
     const sweep: CloudBench.Kernel = try .init(device, "modes/cloud_light", "sweep", &.{});
     errdefer sweep.deinit();
+    const spread: CloudBench.Kernel = try .init(device, "modes/cloud_light", "spread_cells", &.{});
+    errdefer spread.deinit();
+    const sweep_cut: CloudBench.Kernel = try .init(device, "modes/cloud_light", "sweep_cut", &.{});
+    errdefer sweep_cut.deinit();
     const light_bricks: CloudBench.Kernel = try .init(device, "modes/cloud_light", "light_bricks", &.{});
     errdefer light_bricks.deinit();
     const series_bake: CloudBench.Kernel = try .init(device, "modes/cloud_light", "bake_series", &.{});
@@ -218,6 +226,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         .latest = 0,
         .clear = clear,
         .sweep = sweep,
+        .spread = spread,
+        .sweep_cut = sweep_cut,
         .light_bricks = light_bricks,
         .sun_table = sun_table,
         .series = series,
@@ -231,6 +241,8 @@ pub fn deinit(graph: SphereGraph) void {
     graph.sun_table.deinit();
     graph.series_bake.deinit();
     graph.light_bricks.deinit();
+    graph.sweep_cut.deinit();
+    graph.spread.deinit();
     graph.sweep.deinit();
     graph.clear.deinit();
     for (graph.solution) |held| held.deinit();
@@ -251,15 +263,19 @@ pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach:
         try run.dispatch(kernel, switch (step.over) {
             .spheres => kernel.groups(Spheres.rows(pool_threads)),
             .sphere_groups => .{ @min(pool_threads, group_row), std.math.divCeil(u32, pool_threads, group_row) catch unreachable, 1 },
+            .cut_cells => kernel.groups(Spheres.rows(graph.shared.capacities[1])),
+            .cut_cell_groups => .{ @min(graph.shared.capacities[1], group_row), std.math.divCeil(u32, graph.shared.capacities[1], group_row) catch unreachable, 1 },
         });
         if (step.lap) |name| try run.lap(name);
     }
 }
 
-/// Solves the cells `build` made, from nothing: `sweeps` sweeps, each weighted with the
-/// one before it by Chebyshev's recurrence for an iteration whose eigenvalues lie
-/// within `radius` of zero.
-pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32) gpu.Error!void {
+/// Solves the cells `build` made, from nothing: `sweeps` sweeps of the spheres' whole
+/// cells, each weighted with the one before it by Chebyshev's recurrence for an
+/// iteration whose eigenvalues lie within `radius` of zero; then, where `build` cut
+/// spheres, `cut_sweeps` plain sweeps of their cells and the whole ones about them,
+/// on from the whole cells' numbers.
+pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32, cut_sweeps: u32) gpu.Error!void {
     if (pool_threads == 0) return;
     if (!graph.series_baked) {
         try run.dispatch(graph.series_bake, graph.series_bake.groups(.{ series_size[0], series_size[1], 1 }));
@@ -270,6 +286,7 @@ pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps
         try run.dispatch(graph.clear, graph.clear.groups(Spheres.rows(@as(u64, pool_threads) * unknowns)));
         graph.latest ^= 1;
     }
+    graph.shared.reach[3] = 0;
     var weight: f32 = 1;
     for (0..sweeps) |done| {
         weight = switch (done) {
@@ -282,6 +299,20 @@ pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps
         graph.latest ^= 1;
     }
     try run.lap("light: sweeps");
+    if (graph.shared.reach[2] == 0) return;
+    const cut_cells = graph.shared.capacities[1];
+    // The cut cells' numbers go into the copy the whole cells' lie in.
+    graph.latest ^= 1;
+    try run.dispatch(graph.spread, graph.spread.groups(Spheres.rows(cut_cells)));
+    graph.latest ^= 1;
+    graph.shared.reach[1] = 1;
+    graph.shared.reach[3] = 1;
+    for (0..cut_sweeps) |_| {
+        try run.dispatch(graph.sweep, graph.sweep.groups(Spheres.rows(pool_threads)));
+        try run.dispatch(graph.sweep_cut, graph.sweep_cut.groups(Spheres.rows(cut_cells)));
+        graph.latest ^= 1;
+    }
+    try run.lap("light: cut sweeps");
 }
 
 /// Writes the solved light at the nodes of every brick that has a slot, a group to
