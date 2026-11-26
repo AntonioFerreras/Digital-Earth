@@ -655,14 +655,41 @@ uint cut_cell_at(float3 unit, uint count)
     return site;
 }
 
+// Sample `k` of the disc where the surface of the group's `sphere`, of the cut cells
+// `cells`, meets that of its neighbour `n`: where no third sphere is as near, it is
+// on the face of the cells nearest it on either side.
+void outer_sample(Sphere sphere, uint2 cells, uint n, uint k)
+{
+    Sphere other = Sphere(sphere.neighbour(n));
+    // A sphere wholly inside the other shares no disc with it.
+    if (!(distance(sphere.placed.xyz, other.placed.xyz) > abs(sphere.placed.w - other.placed.w)))
+        return;
+    uint2 other_cells = cut_cells_of(other.index);
+    float3 pos = FaceDisc(sphere.placed, sphere.index, other.placed, other.index, face_samples(cells.y, other_cells.y)).sample(k);
+    if (!sphere.none_nearer(other.index, pos, sphere.index < other.index ? sphere.power(pos) : other.power(pos), true))
+        return;
+    uint past = other.index;
+    float least = FLOAT_MAX;
+    for (uint site = 0; site < other_cells.y; site++)
+    {
+        float3 to = pos - graph_cells_target[GRAPH_CELL_VALUES * (graph.capacities.z + other_cells.x + site) + CELL_SITE].xyz;
+        if (dot(to, to) < least)
+        {
+            least = dot(to, to);
+            past = graph.capacities.z + other_cells.x + site;
+        }
+    }
+    mark_face(cut_cell_at((pos - sphere.placed.xyz) / sphere.placed.w, cells.y), past, k);
+}
+
 // The faces of a cut sphere's cells, a group to the sphere. With the cells of the
 // spheres that overlap it: the samples of the disc where the two surfaces meet that
 // no third sphere is as near to, each given to the cell nearest it on either side.
 // Between its own cells: the samples of the disc between two sites that lie in the
 // sphere's ball, nearer those two sites than any other, where the sphere is the
 // nearest; the other sites' distances are measured against the first of the two's. A
-// thread takes every CUT_THREADS-th neighbour and pair of sites; a slot of the faces
-// found, and a row of what a cell's faces give its block, is then a thread's.
+// thread takes every CUT_THREADS-th sample of the discs; a slot of the faces found,
+// and a row of what a cell's faces give its block, is then a thread's.
 [shader("compute")]
 [numthreads(CUT_THREADS, 1, 1)]
 void measure_cut_faces(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
@@ -686,41 +713,26 @@ void measure_cut_faces(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     float radius = sphere.placed.w;
     uint first_cell = graph.capacities.z + cells.x;
+    // A disc's samples that every neighbour's has: those of a whole neighbour's.
+    uint common = face_samples(cells.y, 0);
+    for (uint item = thread; item < common * sphere.count; item += CUT_THREADS)
+        outer_sample(sphere, cells, item / common, item % common);
+    // A neighbour cut in more cells has more.
     for (uint n = thread; n < sphere.count; n += CUT_THREADS)
     {
-        Sphere other = Sphere(sphere.neighbour(n));
-        // A sphere wholly inside the other shares no disc with it.
-        if (!(distance(sphere.placed.xyz, other.placed.xyz) > abs(radius - other.placed.w)))
-            continue;
-        uint2 other_cells = cut_cells_of(other.index);
-        FaceDisc disc = FaceDisc(sphere.placed, index, other.placed, other.index, face_samples(cells.y, other_cells.y));
-        for (uint k = 0; k < disc.samples; k++)
-        {
-            float3 pos = disc.sample(k);
-            if (!sphere.none_nearer(other.index, pos, index < other.index ? sphere.power(pos) : other.power(pos), true))
-                continue;
-            uint past = other.index;
-            float least = FLOAT_MAX;
-            for (uint site = 0; site < other_cells.y; site++)
-            {
-                float3 to = pos - graph_cells_target[GRAPH_CELL_VALUES * (graph.capacities.z + other_cells.x + site) + CELL_SITE].xyz;
-                if (dot(to, to) < least)
-                {
-                    least = dot(to, to);
-                    past = graph.capacities.z + other_cells.x + site;
-                }
-            }
-            mark_face(cut_cell_at((pos - sphere.placed.xyz) / radius, cells.y), past, k);
-        }
+        uint samples = face_samples(cells.y, cut_cells_of(sphere.neighbour(n)).y);
+        for (uint k = common; k < samples; k++)
+            outer_sample(sphere, cells, n, k);
     }
     float nearest = FLOAT_MAX;
     for (uint b = 1; b < cells.y; b++)
         for (uint a = 0; a < b; a++)
             nearest = min(nearest, distance(cut_sites_held[a], cut_sites_held[b]));
-    // A thread's pairs come up in step with the other threads', each doing its own.
-    for (uint pair = thread; pair < cells.y * (cells.y - 1) / 2; pair += CUT_THREADS)
+    for (uint item = thread; item < SPLIT_SAMPLES * cells.y * (cells.y - 1) / 2; item += CUT_THREADS)
     {
         // Pair `pair` of the sites, a before b: those of b come after all of the b before.
+        uint pair = item / SPLIT_SAMPLES;
+        uint k = item % SPLIT_SAMPLES;
         uint b = uint(0.5 + sqrt(0.25 + 2.0 * float(pair)));
         b += (b + 1) * b / 2 <= pair ? 1 : 0;
         b -= b * (b - 1) / 2 > pair ? 1 : 0;
@@ -730,22 +742,18 @@ void measure_cut_faces(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         // Too far apart, or the plane midway misses the ball.
         if (!(distance(site, other_site) <= CUT_PAIR_REACH * nearest) || !(abs(dot(0.5 * (site + other_site), normalize(other_site - site))) < 1.0))
             continue;
-        FaceDisc disc = FaceDisc(sphere.placed.xyz + radius * site, sphere.placed.xyz + radius * other_site, true);
-        for (uint k = 0; k < SPLIT_SAMPLES; k++)
+        float3 pos = FaceDisc(sphere.placed.xyz + radius * site, sphere.placed.xyz + radius * other_site, true).sample(k);
+        float3 unit = (pos - sphere.placed.xyz) / radius;
+        bool shared = dot(unit, unit) < 1.0;
+        for (uint other = 0; other < cells.y && shared; other++)
         {
-            float3 pos = disc.sample(k);
-            float3 unit = (pos - sphere.placed.xyz) / radius;
-            bool shared = dot(unit, unit) < 1.0;
-            for (uint other = 0; other < cells.y && shared; other++)
-            {
-                float3 to = unit - cut_sites_held[other];
-                shared = other == a || other == b || dot(to, to) > (1.0 + SPLIT_TIE) * dot(unit - site, unit - site);
-            }
-            if (!shared || !sphere.none_nearer(index, pos, sphere.power(pos), false))
-                continue;
-            mark_face(a, first_cell + b, k);
-            mark_face(b, first_cell + a, k);
+            float3 to = unit - cut_sites_held[other];
+            shared = other == a || other == b || dot(to, to) > (1.0 + SPLIT_TIE) * dot(unit - site, unit - site);
         }
+        if (!shared || !sphere.none_nearer(index, pos, sphere.power(pos), false))
+            continue;
+        mark_face(a, first_cell + b, k);
+        mark_face(b, first_cell + a, k);
     }
     GroupMemoryBarrierWithGroupSync();
     for (uint slot = thread; slot < CUT_FACES_MAX * cells.y; slot += CUT_THREADS)
@@ -779,13 +787,14 @@ void measure_cut_faces(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
                 continue;
             FaceDisc disc = cut_face_disc(sphere, cells, own, face_other[slot] - 1);
             float weight = diffusion * disc.weight();
-            for (uint k = 0; k < disc.samples; k++)
+            for (uint word = 0; word < 2; word++)
             {
-                if ((face_bits[2 * slot + k / 32] >> k % 32 & 1) == 0)
-                    continue;
-                Monomials tested = Monomials(disc.sample(k) - site);
-                for (uint column = 0; column < BASIS; column++)
-                    added[column] += tested.value[row] * weight * (face_jump[slot] * tested.value[column] - 0.5 * dot(tested.slope[column], disc.normal));
+                for (uint bits = face_bits[2 * slot + word]; bits != 0; bits &= bits - 1)
+                {
+                    Monomials tested = Monomials(disc.sample(32 * word + firstbitlow(bits)) - site);
+                    for (uint column = 0; column < BASIS; column++)
+                        added[column] += tested.value[row] * weight * (face_jump[slot] * tested.value[column] - 0.5 * dot(tested.slope[column], disc.normal));
+                }
             }
         }
         for (uint column = 0; column < BASIS; column++)

@@ -317,12 +317,13 @@ void sweep_cut(uint3 thread: SV_DispatchThreadID)
         PastCell past = PastCell(key - 1);
         FaceDisc face = cut_face_disc(sphere, cells, own, placed.xyz, key - 1, past.site);
         float weight = diffusion * face.weight();
-        for (uint k = 0; k < face.samples; k++)
+        for (uint word = 0; word < 2; word++)
         {
-            if ((graph_cut_faces[at + CUT_FACE_SAMPLES + k / 32] >> k % 32 & 1) == 0)
-                continue;
-            float3 pos = face.sample(k);
-            take(pos - placed.xyz, weight, past.passed(pos, face.normal, jump), sun, sky);
+            for (uint bits = graph_cut_faces[at + CUT_FACE_SAMPLES + word]; bits != 0; bits &= bits - 1)
+            {
+                float3 pos = face.sample(32 * word + firstbitlow(bits));
+                take(pos - placed.xyz, weight, past.passed(pos, face.normal, jump), sun, sky);
+            }
         }
     }
     finish_sweep(cell, sun, sky);
