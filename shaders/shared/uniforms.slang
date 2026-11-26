@@ -103,8 +103,8 @@ public struct SphereGraphUniforms {
     // x: how far a ray from a cell's exposed point is followed, bench units, past
     // which it counts as seeing the sky; y: the weight of the sweep being run with the
     // one before it; z: the radius in transport mean free paths past which a sphere
-    // is cut into cells, zero for none cut; w: not zero for a sweep of the cut cells
-    // and the whole ones about them, zero for one of every sphere's whole cell.
+    // is cut into cells, zero for none cut; w: not zero for a sweep of the cut cells,
+    // zero for one of every sphere's whole cell.
     public float4 reach;
 };
 

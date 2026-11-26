@@ -273,8 +273,8 @@ pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach:
 /// Solves the cells `build` made, from nothing: `sweeps` sweeps of the spheres' whole
 /// cells, each weighted with the one before it by Chebyshev's recurrence for an
 /// iteration whose eigenvalues lie within `radius` of zero; then, where `build` cut
-/// spheres, `cut_sweeps` plain sweeps of their cells and the whole ones about them,
-/// on from the whole cells' numbers.
+/// spheres, `cut_sweeps` plain sweeps of their cells, on from the whole cells'
+/// numbers.
 pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32, cut_sweeps: u32) gpu.Error!void {
     if (pool_threads == 0) return;
     if (!graph.series_baked) {
@@ -301,14 +301,11 @@ pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps
     try run.lap("light: sweeps");
     if (graph.shared.reach[2] == 0) return;
     const cut_cells = graph.shared.capacities[1];
-    // The cut cells' numbers go into the copy the whole cells' lie in.
-    graph.latest ^= 1;
-    try run.dispatch(graph.spread, graph.spread.groups(Spheres.rows(cut_cells)));
+    try run.dispatch(graph.spread, graph.spread.groups(Spheres.rows(@max(pool_threads, cut_cells))));
     graph.latest ^= 1;
     graph.shared.reach[1] = 1;
     graph.shared.reach[3] = 1;
     for (0..cut_sweeps) |_| {
-        try run.dispatch(graph.sweep, graph.sweep.groups(Spheres.rows(pool_threads)));
         try run.dispatch(graph.sweep_cut, graph.sweep_cut.groups(Spheres.rows(cut_cells)));
         graph.latest ^= 1;
     }

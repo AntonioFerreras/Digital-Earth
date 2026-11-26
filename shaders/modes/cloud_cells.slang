@@ -1189,21 +1189,20 @@ void fans_bin(Sphere sphere, uint thread)
 
 // The cell that the light a ray's stretch through the sphere `owner` gives comes
 // from: the sphere's whole one, or of a cut sphere's that with a volume whose site is
-// nearest `pos`, where the stretch's light comes from at the mean; the nearest of all
-// where none has a volume.
+// nearest `pos`, where the stretch's light comes from at the mean; the whole one where
+// none has a volume, as a cut cell without one has no numbers of the frame's.
 uint stretch_source(uint owner, float3 pos)
 {
     uint2 cells = graph.reach.z > 0.0 ? cut_cells_of(owner) : 0;
     uint source = owner;
-    float2 least = FLOAT_MAX;
+    float least = FLOAT_MAX;
     for (uint site = 0; site < cells.y; site++)
     {
         float4 placed = graph_cells_target[GRAPH_CELL_VALUES * (graph.capacities.z + cells.x + site) + CELL_SITE];
         float3 to = pos - placed.xyz;
-        float2 apart = float2(placed.w > 0.0 ? 0.0 : 1.0, dot(to, to));
-        if (apart.x < least.x || (apart.x == least.x && apart.y < least.y))
+        if (placed.w > 0.0 && dot(to, to) < least)
         {
-            least = apart;
+            least = dot(to, to);
             source = graph.capacities.z + cells.x + site;
         }
     }

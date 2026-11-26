@@ -12,7 +12,7 @@ correction against them.
 With a `limit` `build` cuts a sphere whose cell is thicker than it into cells about
 sites inside the sphere, each with a field of its own, as the shaders do where the
 config's sphere_light_cells is cut. A cut cloud is solved in two stages: its spheres
-whole, then `spread` over the cells and `swept` plainly on from there.
+whole, then `spread` over the cells and the cut ones `swept` plainly on from there.
 
 Run as a script it reads what `earth render --out-graph` dumped of a frame's cells
 (src/render/clouds/SphereGraph.zig's `save`), rebuilds them from the dump's spheres
@@ -556,11 +556,17 @@ def spread(geo: dict, u: np.ndarray, leaving: np.ndarray) -> np.ndarray:
     return np.concatenate([start.ravel(), np.where(geo["valid"], leaving[sphere_of], 0.0)])
 
 
-def swept(T, c: np.ndarray, z: np.ndarray, sweeps: int) -> np.ndarray:
-    """`sweeps` plain sweeps on from z."""
+def swept(T, c: np.ndarray, z: np.ndarray, sweeps: int, moving: np.ndarray | None = None) -> np.ndarray:
+    """`sweeps` plain sweeps on from z, of the numbers `moving` marks alone, all where it is None."""
     for _ in range(sweeps):
-        z = T @ z + c
+        z = T @ z + c if moving is None else np.where(moving, T @ z + c, z)
     return z
+
+
+def cut_numbers(geo: dict) -> np.ndarray:
+    """Which of a sweep's z for `geo`'s cells are a cut sphere's cell's, as the shaders' second stage sweeps them."""
+    cut = np.repeat(geo["each"] > 1, geo["each"])
+    return np.concatenate([np.repeat(cut, BASIS), cut])
 
 
 def model_parts(geo: dict) -> tuple:
@@ -756,7 +762,7 @@ def main() -> None:
         both[~cut["valid"]] = 0.0
         cut_geo = dict(cut, deposit=both)
         T, c = operators(*model_parts(cut_geo))
-        want_u, want_leaving = numbers(swept(T, c, spread(cut_geo, whole_u, whole_leaving), args.cut_sweeps))
+        want_u, want_leaving = numbers(swept(T, c, spread(cut_geo, whole_u, whole_leaving), args.cut_sweeps, cut_numbers(cut_geo)))
         final_u, _ = numbers(converged(T, c))
         got_u, got_leaving = np.zeros_like(want_u), np.zeros_like(want_leaving)
         got_u[cut["first"][stays]] = swept_u[stays]
