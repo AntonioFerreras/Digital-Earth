@@ -118,6 +118,49 @@ quarter larger than their cells are as good as spheres of the cells' size; those
 as large again or more break the solve as it is written, which tells nothing of
 whether cells apart from the spheres would work.
 
+## The error by a cell's radius in transport mean free paths
+
+Whether the error is one function of a cell's radius times the transport extinction:
+a cloud's shape three times the recipe's, filled with the lattice's spheres of five
+radii, under four extinctions, two clouds each, the table in use. The product is the
+radius times the extinction times 0.181, one less the phase's mean cosine.
+
+| product | radius, m | extinction, per m | cells | with the table | solve alone |
+| --- | --- | --- | --- | --- | --- |
+| 0.68 | 75 | 0.05 | 1,470 | 11.8% | 14.5% |
+| 0.91 | 100 | 0.05 | 630 | 9.4% | 12.4% |
+| 1.36 | 75 | 0.1 | 1,470 | 9.1% | 9.5% |
+| 1.36 | 150 | 0.05 | 185 | 7.3% | 13.3% |
+| 1.81 | 100 | 0.1 | 630 | 8.1% | 10.9% |
+| 1.81 | 200 | 0.05 | 76 | 8.5% | 15.9% |
+| 2.72 | 75 | 0.2 | 1,470 | 9.0% | 12.3% |
+| 2.72 | 150 | 0.1 | 185 | 9.4% | 16.6% |
+| 2.72 | 300 | 0.05 | 23 | 11.9% | 21.3% |
+| 3.62 | 100 | 0.2 | 630 | 10.2% | 15.2% |
+| 3.62 | 200 | 0.1 | 76 | 13.1% | 20.8% |
+| 5.43 | 75 | 0.4 | 1,470 | 19.4% | 25.0% |
+| 5.43 | 150 | 0.2 | 185 | 15.8% | 22.2% |
+| 5.43 | 300 | 0.1 | 23 | 19.7% | 28.0% |
+| 7.24 | 100 | 0.4 | 630 | 23.0% | 28.9% |
+| 7.24 | 200 | 0.2 | 76 | 20.3% | 26.6% |
+| 10.86 | 150 | 0.4 | 185 | 29.0% | 34.8% |
+| 10.86 | 300 | 0.2 | 23 | 27.6% | 33.7% |
+| 14.49 | 200 | 0.4 | 76 | 33.3% | 39.1% |
+| 21.73 | 300 | 0.4 | 23 | 39.2% | 45.0% |
+
+With the table the error at one product agrees to 1 to 4 points between radii two
+to four times apart, while it runs from 8% to 39% over the products: it is the
+product that sets it, to that spread. It is level at 8 to 10% from a product of 1 to
+3, 10 to 13% at 3.6, 16 to 20% at 5.4, and from 3 on about 9% + 15% ln(product / 3),
+ten points for each doubling. The one case under 1 is 11.8%. The 24 recipe clouds
+under each of five extinctions, their spheres' radius weighed by volume 80 m, lie
+along the same line: 9.3, 11.1, 15.1, 21.8 and 48.3% at 1.4, 2.9, 5.8, 11.5 and 23.
+The solve alone does not follow the product so closely: at 2.72 it is 12.3, 16.6 and
+21.3% for 75, 150 and 300 m.
+
+So a cell's radius at most 3 transport mean free paths: 16.5 m over the extinction
+per metre, 83 m at 0.2 and 165 m at 0.1.
+
 ## Open
 
 How to keep a cell thin: a real cumulus's extinction, which grows with its depth and
