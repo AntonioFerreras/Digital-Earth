@@ -459,7 +459,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
                 if (taken.brick_spheres > 0) std.debug.print("a brick was reached by {d} spheres, and read from {d}\n", .{ taken.brick_spheres, room.brick_spheres });
                 if (try mode.graphUsage()) |graph| {
                     const cells, const neighbours_max = graph;
-                    std.debug.print("sphere light: {d} neighbours of {d}; {d} spheres with no room for theirs; {d} cells out of slots for exchanges; {d} cells of cut spheres, {d} spheres left whole for want of room\n", .{ cells.neighbours, neighbours_max, cells.neighbour_spills, cells.exchange_spills, cells.cut_cells, cells.cut_spills });
+                    std.debug.print("sphere light: {d} neighbours of {d}; {d} spheres with no room for theirs; {d} cells out of slots for exchanges; {d} cells of cut spheres, {d} spheres left whole for want of room, {d} cut cells out of slots for faces\n", .{ cells.neighbours, neighbours_max, cells.neighbour_spills, cells.exchange_spills, cells.cut_cells, cells.cut_spills, cells.cut_face_spills });
                 }
                 if (options.out_graph_path) |path| try mode.saveGraph(gpa, io, .cwd(), path);
             },

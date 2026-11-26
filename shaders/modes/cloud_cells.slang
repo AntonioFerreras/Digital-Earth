@@ -43,6 +43,8 @@ RWStructuredBuffer<uint> graph_neighbours_target;
 RWStructuredBuffer<float4> graph_cells_target;
 // Per cut cell, its word.
 RWStructuredBuffer<uint> graph_cut_owners_target;
+// Per cut cell, CUT_FACES_MAX faces of CUT_FACE_VALUES.
+RWStructuredBuffer<uint> graph_cut_faces_target;
 // Per cell, BASIS rows of BASIS: its own equations as they depend on its own unknowns.
 RWStructuredBuffer<float> graph_blocks;
 // Per cell, SUM_VALUES: the monomials summed over its exposed points and their count;
@@ -86,6 +88,8 @@ static const float FAN_OFFSET = 1e-4;
 static const uint CELL_POINTS_MIN = BASIS;
 // The step of Roberts' sequence, the plastic number's inverse, as a share of 2^32.
 static const uint R1_STEP = 3242174889;
+// Fibonacci hashing, the golden ratio's share of 2^32.
+static const uint HASH_STEP = 2654435769;
 
 // Point `k` of `count` spread evenly through the unit ball: the spiral's directions
 // with radii by Roberts' sequence.
@@ -516,7 +520,7 @@ struct Disc
     __init(Sphere own, uint neighbour)
     {
         other = Sphere(own.neighbour(neighbour));
-        face = FaceDisc(own.placed, own.index, other.placed, other.index);
+        face = FaceDisc(own.placed, own.index, other.placed, other.index, FACE_SAMPLES);
         // A sphere wholly inside the other shares no disc with it.
         found = distance(own.placed.xyz, other.placed.xyz) > abs(own.placed.w - other.placed.w) && volume_of(other.index) > 0.0;
     }
@@ -547,14 +551,14 @@ void measure_faces(uint3 thread: SV_DispatchThreadID)
     {
         Disc disc = Disc(own, n);
         uint samples = 0;
-        for (uint k = 0; k < CUT_SAMPLES && disc.found; k++)
+        for (uint k = 0; k < FACE_SAMPLES && disc.found; k++)
             samples |= disc.shared(own, disc.face.sample(k)) ? 1u << k : 0;
         // A face needs two samples.
         if (countbits(samples) < 2)
             continue;
         float weight = disc.face.weight();
         float jump = JUMP_WEIGHT * weight * float(countbits(samples)) / min(volume, volume_of(disc.other.index));
-        for (uint k = 0; k < CUT_SAMPLES; k++)
+        for (uint k = 0; k < FACE_SAMPLES; k++)
         {
             if ((samples >> k & 1) == 0)
                 continue;
@@ -572,6 +576,214 @@ void measure_faces(uint3 thread: SV_DispatchThreadID)
     }
     for (uint entry = 0; entry < BASIS * BASIS; entry++)
         graph_blocks[BASIS * BASIS * cell + entry] += block[entry];
+}
+
+// The faces a cut sphere's group has found, a cell of the sphere CUT_FACES_MAX slots:
+// per slot one more than the cell past the face, zero for an empty slot, its samples'
+// bits, and its jump's weight, zero for a face the cell does not keep. A bit a cell,
+// set where a face of the cell found no slot.
+static groupshared uint face_other[CUT_SITES_MAX * CUT_FACES_MAX];
+static groupshared uint face_bits[2 * CUT_SITES_MAX * CUT_FACES_MAX];
+static groupshared float face_jump[CUT_SITES_MAX * CUT_FACES_MAX];
+static groupshared uint face_spills;
+// Two cells of a sphere share no face where their sites lie farther apart than this
+// many times the distance of the sphere's two nearest sites.
+static const float CUT_PAIR_REACH = 2.1;
+// A sample of the disc between two sites is on their face where every other site is
+// farther than the first of the two by more than this share of the squared distance:
+// sites of a pattern lie evenly, and a sample as far from three of them to rounding
+// would be on the face or off it by the rounding.
+static const float SPLIT_TIE = 1e-5;
+
+// Sample `k` of the face that cell `own` of the group's sphere shares with the cell
+// `other` is on the face: the face takes a slot of the cell's, the first from its
+// hash's that is free or already its own.
+void mark_face(uint own, uint other, uint k)
+{
+    uint slot = (other * HASH_STEP >> 16) % CUT_FACES_MAX;
+    uint tried = 0;
+    for (; tried < CUT_FACES_MAX; tried++)
+    {
+        uint held_before;
+        InterlockedCompareExchange(face_other[CUT_FACES_MAX * own + slot], 0, other + 1, held_before);
+        if (held_before == 0 || held_before == other + 1)
+            break;
+        slot = (slot + 1) % CUT_FACES_MAX;
+    }
+    if (tried == CUT_FACES_MAX)
+        InterlockedOr(face_spills, 1u << own);
+    else
+        InterlockedOr(face_bits[2 * (CUT_FACES_MAX * own + slot) + k / 32], 1u << k % 32);
+}
+
+// The disc of the face that cell `own` of `sphere`'s `cells`, which its group holds,
+// shares with the cell `other`: between the two sites where that is the sphere's own
+// too, or else where the sphere's surface meets that of the other's sphere.
+FaceDisc cut_face_disc(Sphere sphere, uint2 cells, uint own, uint other)
+{
+    uint sibling = other - graph.capacities.z - cells.x;
+    if (sibling < cells.y)
+        return FaceDisc(sphere.placed.xyz + sphere.placed.w * cut_sites_held[own], sphere.placed.xyz + sphere.placed.w * cut_sites_held[sibling], own < sibling);
+    uint beside = other < graph.capacities.z ? other : graph_cut_owners_target[other - graph.capacities.z] & ((1u << CUT_OWNER_SITE_SHIFT) - 1);
+    return FaceDisc(sphere.placed, sphere.index, cloud_spheres[beside], beside, face_samples(cells.y, cut_cells_of(beside).y));
+}
+
+// The cell of the group's sphere, of `count`, whose site is nearest `unit`, a point
+// in the sphere's radii from its centre: the first of two as near.
+uint cut_cell_at(float3 unit, uint count)
+{
+    uint site = 0;
+    float least = FLOAT_MAX;
+    for (uint other = 0; other < count; other++)
+    {
+        float3 from = unit - cut_sites_held[other];
+        if (dot(from, from) < least)
+        {
+            least = dot(from, from);
+            site = other;
+        }
+    }
+    return site;
+}
+
+// The faces of a cut sphere's cells, a group to the sphere. With the cells of the
+// spheres that overlap it: the samples of the disc where the two surfaces meet that
+// no third sphere is as near to, each given to the cell nearest it on either side.
+// Between its own cells: the samples of the disc between two sites that lie in the
+// sphere's ball, nearer those two sites than any other, where the sphere is the
+// nearest; the other sites' distances are measured against the first of the two's. A
+// thread takes every CUT_THREADS-th neighbour and pair of sites; a slot of the faces
+// found, and a row of what a cell's faces give its block, is then a thread's.
+[shader("compute")]
+[numthreads(CUT_THREADS, 1, 1)]
+void measure_cut_faces(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    uint index = group.y * GROUP_ROW + group.x;
+    if (!sphere_grown(index))
+        return;
+    uint2 cells = cut_cells_of(index);
+    if (cells.y == 0)
+        return;
+    Sphere sphere = Sphere(index);
+    hold_cut_site(cells, thread);
+    for (uint slot = thread; slot < CUT_SITES_MAX * CUT_FACES_MAX; slot += CUT_THREADS)
+    {
+        face_other[slot] = 0;
+        face_bits[2 * slot] = 0;
+        face_bits[2 * slot + 1] = 0;
+    }
+    if (thread == 0)
+        face_spills = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float radius = sphere.placed.w;
+    uint first_cell = graph.capacities.z + cells.x;
+    for (uint n = thread; n < sphere.count; n += CUT_THREADS)
+    {
+        Sphere other = Sphere(sphere.neighbour(n));
+        // A sphere wholly inside the other shares no disc with it.
+        if (!(distance(sphere.placed.xyz, other.placed.xyz) > abs(radius - other.placed.w)))
+            continue;
+        uint2 other_cells = cut_cells_of(other.index);
+        FaceDisc disc = FaceDisc(sphere.placed, index, other.placed, other.index, face_samples(cells.y, other_cells.y));
+        for (uint k = 0; k < disc.samples; k++)
+        {
+            float3 pos = disc.sample(k);
+            if (!sphere.none_nearer(other.index, pos, index < other.index ? sphere.power(pos) : other.power(pos), true))
+                continue;
+            uint past = other.index;
+            float least = FLOAT_MAX;
+            for (uint site = 0; site < other_cells.y; site++)
+            {
+                float3 to = pos - graph_cells_target[GRAPH_CELL_VALUES * (graph.capacities.z + other_cells.x + site) + CELL_SITE].xyz;
+                if (dot(to, to) < least)
+                {
+                    least = dot(to, to);
+                    past = graph.capacities.z + other_cells.x + site;
+                }
+            }
+            mark_face(cut_cell_at((pos - sphere.placed.xyz) / radius, cells.y), past, k);
+        }
+    }
+    float nearest = FLOAT_MAX;
+    for (uint b = 1; b < cells.y; b++)
+        for (uint a = 0; a < b; a++)
+            nearest = min(nearest, distance(cut_sites_held[a], cut_sites_held[b]));
+    // A thread's pairs come up in step with the other threads', each doing its own.
+    for (uint pair = thread; pair < cells.y * (cells.y - 1) / 2; pair += CUT_THREADS)
+    {
+        // Pair `pair` of the sites, a before b: those of b come after all of the b before.
+        uint b = uint(0.5 + sqrt(0.25 + 2.0 * float(pair)));
+        b += (b + 1) * b / 2 <= pair ? 1 : 0;
+        b -= b * (b - 1) / 2 > pair ? 1 : 0;
+        uint a = pair - b * (b - 1) / 2;
+        float3 site = cut_sites_held[a];
+        float3 other_site = cut_sites_held[b];
+        // Too far apart, or the plane midway misses the ball.
+        if (!(distance(site, other_site) <= CUT_PAIR_REACH * nearest) || !(abs(dot(0.5 * (site + other_site), normalize(other_site - site))) < 1.0))
+            continue;
+        FaceDisc disc = FaceDisc(sphere.placed.xyz + radius * site, sphere.placed.xyz + radius * other_site, true);
+        for (uint k = 0; k < SPLIT_SAMPLES; k++)
+        {
+            float3 pos = disc.sample(k);
+            float3 unit = (pos - sphere.placed.xyz) / radius;
+            bool shared = dot(unit, unit) < 1.0;
+            for (uint other = 0; other < cells.y && shared; other++)
+            {
+                float3 to = unit - cut_sites_held[other];
+                shared = other == a || other == b || dot(to, to) > (1.0 + SPLIT_TIE) * dot(unit - site, unit - site);
+            }
+            if (!shared || !sphere.none_nearer(index, pos, sphere.power(pos), false))
+                continue;
+            mark_face(a, first_cell + b, k);
+            mark_face(b, first_cell + a, k);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint slot = thread; slot < CUT_FACES_MAX * cells.y; slot += CUT_THREADS)
+    {
+        uint own = slot / CUT_FACES_MAX;
+        uint key = face_other[slot];
+        uint count = countbits(face_bits[2 * slot]) + countbits(face_bits[2 * slot + 1]);
+        float volume = volume_of(first_cell + own);
+        float jump = 0.0;
+        // A face needs two samples, and a cell either side.
+        if (count >= 2 && volume > 0.0 && volume_of(key - 1) > 0.0)
+            jump = JUMP_WEIGHT * cut_face_disc(sphere, cells, own, key - 1).weight() * float(count) / min(volume, volume_of(key - 1));
+        face_jump[slot] = jump;
+        uint at = CUT_FACE_VALUES * (CUT_FACES_MAX * cells.x + slot);
+        graph_cut_faces_target[at] = jump > 0.0 ? key : 0;
+        graph_cut_faces_target[at + CUT_FACE_SAMPLES] = face_bits[2 * slot];
+        graph_cut_faces_target[at + CUT_FACE_SAMPLES + 1] = face_bits[2 * slot + 1];
+        graph_cut_faces_target[at + CUT_FACE_JUMP] = asuint(jump);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float diffusion = 1.0 / (3.0 * graph_transport());
+    for (uint job = thread; job < BASIS * cells.y; job += CUT_THREADS)
+    {
+        uint own = job / BASIS;
+        uint row = job % BASIS;
+        float3 site = sphere.placed.xyz + radius * cut_sites_held[own];
+        float added[BASIS] = {};
+        for (uint slot = CUT_FACES_MAX * own; slot < CUT_FACES_MAX * (own + 1); slot++)
+        {
+            if (!(face_jump[slot] > 0.0))
+                continue;
+            FaceDisc disc = cut_face_disc(sphere, cells, own, face_other[slot] - 1);
+            float weight = diffusion * disc.weight();
+            for (uint k = 0; k < disc.samples; k++)
+            {
+                if ((face_bits[2 * slot + k / 32] >> k % 32 & 1) == 0)
+                    continue;
+                Monomials tested = Monomials(disc.sample(k) - site);
+                for (uint column = 0; column < BASIS; column++)
+                    added[column] += tested.value[row] * weight * (face_jump[slot] * tested.value[column] - 0.5 * dot(tested.slope[column], disc.normal));
+            }
+        }
+        for (uint column = 0; column < BASIS; column++)
+            graph_blocks[BASIS * (BASIS * (first_cell + own) + row) + column] += added[column];
+    }
+    if (thread == 0 && face_spills != 0)
+        InterlockedAdd(graph_counters_target[COUNTER_CUT_FACE_SPILLS], countbits(face_spills));
 }
 
 // A sphere a ray crosses: where it enters and leaves it along the ray, and the sphere's
@@ -598,9 +810,6 @@ struct Crossed
         hit = discriminant >= 0.0 && entry > 0.0;
     }
 };
-
-// Fibonacci hashing, the golden ratio's share of 2^32.
-static const uint HASH_STEP = 2654435769;
 
 // The spheres a cell's rays are likeliest to meet, held by its group so that a ray
 // tests them without reading the lists: each sphere within the rays' reach that the

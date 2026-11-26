@@ -35,15 +35,18 @@ series_baked: bool,
 const places = Spheres.clouds_max * Spheres.cloud_spheres_max;
 
 /// RANGE_VALUES, NEIGHBOUR_VALUES, GRAPH_CELL_VALUES, EXCHANGES_MAX, EXCHANGE_VALUES,
-/// GRAPH_UNKNOWNS and COUNTERS in shaders/clouds/sphere_graph.slang; BASIS squared and
-/// SUM_VALUES in shaders/modes/cloud_cells.slang.
+/// GRAPH_UNKNOWNS, COUNTERS, CUT_FACES_MAX and CUT_FACE_VALUES in
+/// shaders/clouds/sphere_graph.slang; BASIS squared and SUM_VALUES in
+/// shaders/modes/cloud_cells.slang.
 const range_values = 5;
 const neighbour_values = 3;
 const cell_values = 40;
 const exchanges_max = 32;
 const exchange_values = 12;
 const unknowns = 7;
-const counters = 5;
+const counters = 6;
+const cut_faces_max = 32;
+const cut_face_values = 4;
 const block_values = 100;
 const sum_values = 56;
 
@@ -62,6 +65,7 @@ const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_gro
     .{ .entry = "measure_volumes", .over = .spheres, .lap = "cells: volumes" },
     .{ .entry = "measure_cut_volumes", .over = .sphere_groups, .cut = true, .lap = "cells: cut volumes" },
     .{ .entry = "measure_faces", .over = .spheres, .lap = "cells: faces" },
+    .{ .entry = "measure_cut_faces", .over = .sphere_groups, .cut = true, .lap = "cells: cut faces" },
     .{ .entry = "measure_fans", .over = .sphere_groups, .lap = "cells: fans" },
     .{ .entry = "solve_cells", .over = .spheres, .lap = "cells: solve" },
     .{ .entry = "gather_deposits", .over = .sphere_groups, .lap = "cells: deposits" },
@@ -99,6 +103,8 @@ pub const Global = enum {
     graph_cells_target,
     graph_cut_owners,
     graph_cut_owners_target,
+    graph_cut_faces,
+    graph_cut_faces_target,
     graph_blocks,
     graph_sums,
     graph_exchanges,
@@ -122,6 +128,7 @@ const buffer_layouts = [_]struct { global: Global, element: u32, per_place: u32 
     .{ .global = .graph_neighbours_target, .element = @sizeOf(u32) },
     .{ .global = .graph_cells_target, .element = @sizeOf([4]f32), .per_cell = cell_values },
     .{ .global = .graph_cut_owners_target, .element = @sizeOf(u32), .per_cut_cell = 1 },
+    .{ .global = .graph_cut_faces_target, .element = @sizeOf(u32), .per_cut_cell = cut_faces_max * cut_face_values },
     .{ .global = .graph_blocks, .element = @sizeOf(f32), .per_cell = block_values },
     .{ .global = .graph_sums, .element = @sizeOf(f32), .per_cell = sum_values },
     .{ .global = .graph_exchanges_target, .element = @sizeOf(f32), .per_cell = exchanges_max * exchange_values },
@@ -328,14 +335,15 @@ pub const Placeholder = struct {
 
 /// What the last frame's cells took of their pools, as the shaders' counters hold it:
 /// the neighbours, the spheres the neighbours' pool had no room for, the cells whose
-/// exchanges had no slot left, the cut spheres' cells, and the spheres left whole for
-/// want of room for theirs.
+/// exchanges had no slot left, the cut spheres' cells, the spheres left whole for
+/// want of room for theirs, and the cut cells with more faces than slots.
 pub const Usage = extern struct {
     neighbours: u32,
     neighbour_spills: u32,
     exchange_spills: u32,
     cut_cells: u32,
     cut_spills: u32,
+    cut_face_spills: u32,
 };
 
 /// Read back, for a report.
@@ -346,14 +354,14 @@ pub fn usage(graph: *const SphereGraph, device: gpu.Device) gpu.Error!Usage {
 }
 
 /// Writes the last frame's cells of the pool's first `pool_threads` places to `path`,
-/// for python/clouds/sphere_graph_solve.py: the places' count, the neighbours' and the
-/// cut cells', then `spheres`, every buffer of the cells that a sweep reads and the
+/// for python/clouds/sphere_graph_solve.py: the places' count, the neighbours', the
+/// cut cells' and the first cut cell, then `spheres`, every buffer of the cells that a sweep reads and the
 /// numbers the frame's sweeps left, each whole for those places, and the cut cells'
 /// words and their own of each of those buffers that is by the cell.
 pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, device: gpu.Device, spheres: gpu.Buffer, pool_threads: u32) !void {
     try device.waitIdle();
     const taken = try graph.usage(device);
-    const header = [3]u32{ pool_threads, @min(taken.neighbours, graph.shared.capacities[0]), @min(taken.cut_cells, graph.shared.capacities[1]) };
+    const header = [4]u32{ pool_threads, @min(taken.neighbours, graph.shared.capacities[0]), @min(taken.cut_cells, graph.shared.capacities[1]), graph.shared.capacities[2] };
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(gpa);
     try bytes.appendSlice(gpa, std.mem.asBytes(&header));
@@ -367,6 +375,7 @@ pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: 
         .{ .source = graph.solution[graph.latest], .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
         .{ .source = graph.buffer(.graph_cut_owners_target), .size = @as(u64, header[2]) * @sizeOf(u32) },
         .{ .source = graph.buffer(.graph_cells_target), .size = @as(u64, header[2]) * cell_values * @sizeOf([4]f32), .offset = @as(u64, places) * cell_values * @sizeOf([4]f32) },
+        .{ .source = graph.buffer(.graph_cut_faces_target), .size = @as(u64, header[2]) * cut_faces_max * cut_face_values * @sizeOf(u32) },
         .{ .source = graph.buffer(.graph_exchanges_target), .size = @as(u64, header[2]) * exchanges_max * exchange_values * @sizeOf(f32), .offset = @as(u64, places) * exchanges_max * exchange_values * @sizeOf(f32) },
         .{ .source = graph.buffer(.graph_given_target), .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, places) * unknowns * @sizeOf([4]f32) },
         .{ .source = graph.solution[graph.latest], .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, places) * unknowns * @sizeOf([4]f32) },
@@ -393,6 +402,7 @@ pub fn resource(graph: *const SphereGraph, global: Global) gpu.CommandList.Bindi
         .graph_neighbours => .{ .buffer = graph.buffer(.graph_neighbours_target) },
         .graph_cells => .{ .buffer = graph.buffer(.graph_cells_target) },
         .graph_cut_owners => .{ .buffer = graph.buffer(.graph_cut_owners_target) },
+        .graph_cut_faces => .{ .buffer = graph.buffer(.graph_cut_faces_target) },
         .graph_exchanges => .{ .buffer = graph.buffer(.graph_exchanges_target) },
         .graph_given => .{ .buffer = graph.buffer(.graph_given_target) },
         .graph_solution => .{ .buffer = graph.solution[graph.latest] },

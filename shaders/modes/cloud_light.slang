@@ -110,7 +110,7 @@ void sweep(uint3 thread: SV_DispatchThreadID)
         uint other = graph_neighbours[at];
         float jump = asfloat(graph_neighbours[at + NEIGHBOUR_JUMP]);
         float4 beyond = cloud_spheres[other];
-        FaceDisc face = FaceDisc(float4(placed.xyz, radius), cell, beyond, other);
+        FaceDisc face = FaceDisc(float4(placed.xyz, radius), cell, beyond, other, FACE_SAMPLES);
         float weight = diffusion * face.weight();
         float past_sun[BASIS] = sun_numbers(other);
         float3 past_sky[GRAPH_LINEAR];
@@ -118,7 +118,7 @@ void sweep(uint3 thread: SV_DispatchThreadID)
             past_sky[column] = graph_solution[GRAPH_UNKNOWNS * other + column].yzw;
         // The flux through the face that the cell past it gives: its fluence times the
         // jump's weight and half its slope, at each sample the two cells share.
-        for (uint k = 0; k < CUT_SAMPLES; k++)
+        for (uint k = 0; k < FACE_SAMPLES; k++)
         {
             if ((samples >> k & 1) == 0)
                 continue;

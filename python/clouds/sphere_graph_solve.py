@@ -41,8 +41,7 @@ SURFACE_POINTS = 48
 FAN_RAYS = 4
 FAN_SET = 16
 RAY_STRETCHES = 4
-CUT_SAMPLES = 7
-# A cut sphere's counts, here alone: the points that measure it, a site; its lines towards the sun, its surface's
+# A cut sphere's counts: the points that measure it, a site; its lines towards the sun, its surface's
 # points and the samples of a face it has a side of, each times its sites' count to the two thirds; and the samples
 # of a face between two of its cells, which lie on a disc about the point midway between the two sites, its radius
 # this many times their distance.
@@ -50,8 +49,12 @@ CUT_MEASURE_POINTS = 64
 CUT_SUN_LINES = 32
 CUT_SURFACE_POINTS = 48
 FACE_SAMPLES = 7
+CUT_FACES_MAX, CUT_FACE_VALUES = 32, 4
 SPLIT_SAMPLES = 61
 SPLIT_RADIUS = 1.0
+# shaders/modes/cloud_cells.slang's: by what share of the squared distance a third site is farther from a sample of a
+# face between two.
+SPLIT_TIE = 1e-5
 SUN_LINES = 64
 GAUSS_NODES = 4
 JUMP_WEIGHT = 2.0
@@ -188,8 +191,8 @@ def face_samples(spheres: np.ndarray, i: int, j: int) -> tuple[np.ndarray, np.nd
     normal = between / d
     plane = (d * d + r[i] ** 2 - r[j] ** 2) / (2.0 * d)
     radius = np.sqrt(max(r[i] ** 2 - plane * plane, 0.0))
-    points = c[i] + plane * normal + local_to_world(radius * disc(CUT_SAMPLES), normal if i < j else -normal)
-    return points, normal, np.pi * radius * radius / CUT_SAMPLES
+    points = c[i] + plane * normal + local_to_world(radius * disc(FACE_SAMPLES), normal if i < j else -normal)
+    return points, normal, np.pi * radius * radius / FACE_SAMPLES
 
 
 def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool = True, reach: float = np.inf, limit: float = np.inf) -> dict:
@@ -301,7 +304,8 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
 
     def face(a, b, points, weight, normal, kept=None):
         """What the face between cells a and b, sampled at `points` of area `weight` each with `normal` out of a,
-        gives a's equations; `kept` is which of an uncut pair's samples the points are."""
+        gives a's equations; `kept` is which of the face's disc's samples the points are, a flag a sample for a pair
+        of whole cells and the samples' numbers for a cut cell's."""
         jump = JUMP_WEIGHT * weight * len(points) / min(volume[a], volume[b])
         values, gradients = basis(points - sites[a])
         beyond, beyond_gradients = basis(points - sites[b])
@@ -312,7 +316,7 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
         for j in neighbours[i]:
             if not holds[j] or apart[i, j] <= abs(r[i] - r[j]):
                 continue
-            samples = CUT_SAMPLES if each[i] == 1 else FACE_SAMPLES * max(spread[i], spread[j])
+            samples = FACE_SAMPLES * max(spread[i], spread[j]) if each[i] > 1 else FACE_SAMPLES
             between = c[j] - c[i]
             normal = between / apart[i, j]
             plane = (apart[i, j] ** 2 + r[i] ** 2 - r[j] ** 2) / (2.0 * apart[i, j])
@@ -322,6 +326,7 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
             nearer = pw[:, min(i, j)].copy()
             pw[:, i] = pw[:, j] = np.inf
             kept = pw.min(1) > nearer
+            which = np.nonzero(kept)[0]
             points = points[kept]
             if len(points) < 2:
                 continue
@@ -343,7 +348,7 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
                 mine = pair == value
                 a, b = value // m, value % m
                 if mine.sum() >= 2 and valid[a] and valid[b]:
-                    face(a, b, points[mine], weight, normal, kept if samples == CUT_SAMPLES else None)
+                    face(a, b, points[mine], weight, normal, which[mine] if each[i] > 1 else kept)
         # The faces between the sphere's own cells, on the planes midway between sites near one another.
         if each[i] == 1:
             continue
@@ -361,17 +366,18 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
                 continue
             radius = SPLIT_RADIUS * between[a_local, b_local]
             local = middle + local_to_world(radius * disc(SPLIT_SAMPLES), normal)
-            local = local[(local**2).sum(1) < r[i] ** 2]
+            which = np.nonzero((local**2).sum(1) < r[i] ** 2)[0]
+            local = local[which]
             if not len(local):
                 continue
-            distances = np.linalg.norm(local[:, None, :] - own[None, :, :], axis=2)
+            distances = ((local[:, None, :] - own[None, :, :]) ** 2).sum(2)
             mine = distances[:, a_local].copy()
             distances[:, [a_local, b_local]] = np.inf
-            shared = (distances.min(1) > mine) & owned_by(c[i] + local, i)
+            shared = (distances.min(1) > (1.0 + SPLIT_TIE) * mine) & owned_by(c[i] + local, i)
             if shared.sum() >= 2:
                 weight = np.pi * radius * radius / SPLIT_SAMPLES
-                face(a, b, c[i] + local[shared], weight, normal)
-                face(b, a, c[i] + local[shared], weight, -normal)
+                face(a, b, c[i] + local[shared], weight, normal, which[shared])
+                face(b, a, c[i] + local[shared], weight, -normal, which[shared])
 
     fan_set = fibonacci(2 * FAN_SET)[: FAN_SET]
     exposed = [[] for _ in range(m)]
@@ -583,8 +589,8 @@ def main() -> None:
     parser.add_argument("--cell-depth", type=float, default=0.0, help="the config's sphere_light_cell_depth where its sphere_light_cells is cut")
     args = parser.parse_args()
     raw = args.dump.read_bytes()
-    places, neighbour_count, cut_count = (int(v) for v in np.frombuffer(raw[:12], "<u4"))
-    at = 12
+    places, neighbour_count, cut_count, cut_first = (int(v) for v in np.frombuffer(raw[:16], "<u4"))
+    at = 16
 
     def part(kind: str, count: int) -> np.ndarray:
         nonlocal at
@@ -601,6 +607,7 @@ def main() -> None:
     solution = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
     part("<u4", cut_count)
     cut_cells = part("<f4", 4 * CELL_VALUES * cut_count).reshape(cut_count, CELL_VALUES, 4).astype(np.float64)
+    cut_faces = part("<u4", CUT_FACE_VALUES * CUT_FACES_MAX * cut_count).reshape(cut_count, CUT_FACES_MAX, CUT_FACE_VALUES)
     cut_slots = part("<f4", EXCHANGES_MAX * EXCHANGE_VALUES * cut_count).reshape(cut_count, EXCHANGES_MAX, EXCHANGE_VALUES)
     cut_given = part("<f4", 4 * UNKNOWNS * cut_count).reshape(cut_count, UNKNOWNS, 4).astype(np.float64)
     cut_solution = part("<f4", 4 * UNKNOWNS * cut_count).reshape(cut_count, UNKNOWNS, 4).astype(np.float64)
@@ -630,7 +637,7 @@ def main() -> None:
             if samples == 0:
                 continue
             b = index[other]
-            kept = (samples >> np.arange(CUT_SAMPLES) & 1).astype(bool)
+            kept = (samples >> np.arange(FACE_SAMPLES) & 1).astype(bool)
             jump = float(np.array([jump], "<u4").view("<f4")[0])
             points, normal, weight = face_samples(spheres, a, b)
             values = basis(points[kept] - spheres[a, :3])[0]
@@ -693,6 +700,21 @@ def main() -> None:
         theirs = np.concatenate([ranges[i, RANGE_CUT_FIRST] + np.arange(count) for i, count, agreed in zip(grown, counts, same) if agreed and count > 1])
         mine = np.concatenate([first + np.arange(count) for count, first, agreed in zip(counts, cut["first"], same) if agreed and count > 1])
         print(f"cut cells: {int((cut_cells[theirs, 0, 3] > 0).sum())} with a volume in the dump, {int(cut['valid'][mine].sum())} here; volume {relative(cut_cells[theirs, 0, 3], cut['volume'][mine]):.2e}")
+        # The dump's cells as the rebuild numbers them: a whole sphere's by its place, a cut cell by its own number.
+        whole_cell = np.full(places, -1)
+        whole_cell[grown] = cut["first"]
+        cut_cell = np.full(cut_count, -1)
+        cut_cell[theirs] = mine
+        to_mine = lambda cell: cut_cell[cell - cut_first] if cell >= cut_first else whole_cell[cell]
+        face_count, faces_agree, dump_faces = 0, 0, 0
+        for their, a in zip(theirs, mine):
+            found = {int(to_mine(other - 1)): (int(low) | int(high) << 32, float(np.array([jump], "<u4").view("<f4")[0])) for other, low, high, jump in cut_faces[their] if other}
+            dump_faces += len(found)
+            for b, _, which, jump in cut["faces"][a]:
+                face_count += 1
+                samples, weight = found.get(int(b), (0, 0.0))
+                faces_agree += samples == sum(1 << int(k) for k in which) and abs(weight - jump) <= 1e-4 * jump
+        print(f"cut cells' faces: {dump_faces} in the dump, {face_count} here, {faces_agree} of the same samples and jump")
         cut_deposit = np.concatenate([cut_given[theirs, :4, 0], cut_given[theirs, 5, :3], cut_given[theirs, 6, :3]], 1)
         print(f"cut cells' deposit: value {relative(cut_deposit[:, 0], cut['deposit'][mine, 0]):.2e}, all monomials {relative(cut_deposit, cut['deposit'][mine]):.2e}; "
               f"summed {cut_deposit[:, 0].sum():.4e} in the dump, {cut['deposit'][mine, 0].sum():.4e} here")

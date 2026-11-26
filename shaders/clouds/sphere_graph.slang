@@ -102,13 +102,29 @@ public static const uint COUNTER_NEIGHBOURS = 0;
 // no slot left.
 public static const uint COUNTER_NEIGHBOUR_SPILLS = 1;
 public static const uint COUNTER_EXCHANGE_SPILLS = 2;
-// The cut spheres' cells, and the spheres left whole for want of room for theirs.
+// The cut spheres' cells, the spheres left whole for want of room for theirs, and
+// the cut cells with more faces than they have slots for.
 public static const uint COUNTER_CUT_CELLS = 3;
 public static const uint COUNTER_CUT_SPILLS = 4;
-public static const uint COUNTERS = 5;
+public static const uint COUNTER_CUT_FACE_SPILLS = 5;
+public static const uint COUNTERS = 6;
 
-// The samples of the disc where two spheres' surfaces meet.
-public static const uint CUT_SAMPLES = 7;
+// The samples of the disc where two spheres' surfaces meet, to `cut_spread` of the
+// most cells either sphere has.
+public static const uint FACE_SAMPLES = 7;
+// Those of the disc a face between two cells of one sphere is found on: it lies on
+// the plane midway between the two sites, about the point midway, its radius
+// SPLIT_RADIUS times the sites' distance.
+public static const uint SPLIT_SAMPLES = 61;
+public static const float SPLIT_RADIUS = 1.0;
+// A cut cell's slots for faces, and a face's words: one more than the cell past it,
+// zero for an empty slot; a bit per sample of its disc, set where the two cells
+// share the face there, in two words; and as a float's bits the weight of the
+// fluence's jump across it.
+public static const uint CUT_FACES_MAX = 32;
+public static const uint CUT_FACE_VALUES = 4;
+public static const uint CUT_FACE_SAMPLES = 1;
+public static const uint CUT_FACE_JUMP = 3;
 public static const float GOLDEN_ANGLE = PI * (3.0 - sqrt(5.0));
 
 // Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral,
@@ -171,6 +187,13 @@ public uint cut_spread(uint cells)
     return spread;
 }
 
+// The samples of the disc where the surfaces of two spheres meet, of `cells` and
+// `other_cells` cut cells, none for a whole one.
+public uint face_samples(uint cells, uint other_cells)
+{
+    return FACE_SAMPLES * cut_spread(max(max(cells, other_cells), 1));
+}
+
 // A cut cell's word: its sphere's place, its site in the pattern from
 // CUT_OWNER_SITE_SHIFT, and the pattern's count from CUT_OWNER_COUNT_SHIFT.
 public static const uint CUT_OWNER_SITE_SHIFT = 20;
@@ -197,19 +220,21 @@ public struct Monomials
     }
 };
 
-// The disc where the surface of the pool's sphere `other_index` meets that of `index`,
-// on the plane of equal power distance, which holds the face the two cells share.
+// A disc that holds the face two cells share, and its samples.
 public struct FaceDisc
 {
     public float3 centre;
-    // Out of `index`'s cell.
+    // Out of the cell the disc is made for.
     public float3 normal;
-    // The samples are laid out about the normal out of the first of the two spheres, so
+    // The samples are laid out about the normal out of the first of the two cells, so
     // that both sides find the same ones.
     float3 axis;
     public float radius;
+    public uint samples;
 
-    public __init(float4 own, uint index, float4 other, uint other_index)
+    // Where the surface of the pool's sphere `other_index` meets that of `index`, on
+    // the plane of equal power distance, with `count` samples.
+    public __init(float4 own, uint index, float4 other, uint other_index, uint count)
     {
         float3 between = other.xyz - own.xyz;
         float apart = length(between);
@@ -218,17 +243,31 @@ public struct FaceDisc
         float plane = (apart * apart + own.w * own.w - other.w * other.w) / (2.0 * apart);
         centre = own.xyz + plane * normal;
         radius = sqrt(max(own.w * own.w - plane * plane, 0.0));
+        samples = count;
+    }
+
+    // Between the cells of one sphere about `site` and `other_site`, `first` where the
+    // disc's own cell comes before the other among the sphere's.
+    public __init(float3 site, float3 other_site, bool first)
+    {
+        float3 between = other_site - site;
+        float apart = length(between);
+        normal = between / apart;
+        axis = first ? normal : -normal;
+        centre = 0.5 * (site + other_site);
+        radius = SPLIT_RADIUS * apart;
+        samples = SPLIT_SAMPLES;
     }
 
     public float3 sample(uint k)
     {
-        return centre + local_to_world(radius * disc_point(k, CUT_SAMPLES), axis);
+        return centre + local_to_world(radius * disc_point(k, samples), axis);
     }
 
     // The area of the disc a sample stands for.
     public float weight()
     {
-        return PI * radius * radius / float(CUT_SAMPLES);
+        return PI * radius * radius / float(samples);
     }
 };
 
