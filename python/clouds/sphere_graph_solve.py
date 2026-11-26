@@ -241,6 +241,8 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
                 block[cell] = diffusion * weight * np.einsum("pjx,pkx->jk", gradients, gradients)
     valid = volume > 0
     holds = np.array([valid[first[i] : first[i] + each[i]].any() for i in range(n)])
+    # A cut sphere's volume as its one cell's is measured.
+    whole = np.array([volume[first[i]] if each[i] == 1 else 4.0 / 3.0 * np.pi * r[i] ** 3 / MEASURE_POINTS * owned_by(c[i] + r[i] * ball(MEASURE_POINTS), i).sum() for i in range(n)])
 
     # The sun's deposit, along lines towards the sun: a line's part in the sphere's own cloud is cut again where the
     # nearest site changes, the squared distance to a site being the line's own square plus a line in t.
@@ -309,7 +311,7 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
         for j in neighbours[i]:
             if not holds[j] or apart[i, j] <= abs(r[i] - r[j]):
                 continue
-            samples = CUT_SAMPLES if each[i] == 1 and each[j] == 1 else FACE_SAMPLES * max(spread[i], spread[j])
+            samples = CUT_SAMPLES if each[i] == 1 else FACE_SAMPLES * max(spread[i], spread[j])
             between = c[j] - c[i]
             normal = between / apart[i, j]
             plane = (apart[i, j] ** 2 + r[i] ** 2 - r[j] ** 2) / (2.0 * apart[i, j])
@@ -322,12 +324,25 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
             points = points[kept]
             if len(points) < 2:
                 continue
+            weight = np.pi * radius * radius / samples
+            if each[i] == 1 and each[j] > 1:
+                # An uncut cell keeps the face it has with a cut sphere whole, its samples and its jump's weight
+                # as if the sphere were not cut, and takes at each sample the field of that sphere's cell nearest.
+                a = first[i]
+                jump = JUMP_WEIGHT * weight * len(points) / min(volume[a], whole[j])
+                values, gradients = basis(points - sites[a])
+                block[a] += diffusion * weight * values.T @ (jump * values - 0.5 * gradients @ normal)
+                across = cell_at(points, j, valid)
+                for b in np.unique(across):
+                    beyond, beyond_gradients = basis(points[across == b] - sites[b])
+                    faces[a].append((b, diffusion * weight * values[across == b].T @ (jump * beyond + 0.5 * beyond_gradients @ normal), None, jump))
+                continue
             pair = cell_at(points, i) * m + cell_at(points, j)
             for value in np.unique(pair):
                 mine = pair == value
                 a, b = value // m, value % m
                 if mine.sum() >= 2 and valid[a] and valid[b]:
-                    face(a, b, points[mine], np.pi * radius * radius / samples, normal, kept if samples == CUT_SAMPLES else None)
+                    face(a, b, points[mine], weight, normal, kept if samples == CUT_SAMPLES else None)
         # The faces between the sphere's own cells, on the planes midway between sites near one another.
         if each[i] == 1:
             continue
