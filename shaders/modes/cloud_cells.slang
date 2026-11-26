@@ -41,6 +41,8 @@ RWStructuredBuffer<uint> graph_ranges_target;
 RWStructuredBuffer<uint> graph_neighbours_target;
 // Per cell, GRAPH_CELL_VALUES.
 RWStructuredBuffer<float4> graph_cells_target;
+// Per cut cell, its word.
+RWStructuredBuffer<uint> graph_cut_owners_target;
 // Per cell, BASIS rows of BASIS: its own equations as they depend on its own unknowns.
 RWStructuredBuffer<float> graph_blocks;
 // Per cell, SUM_VALUES: the monomials summed over its exposed points and their count;
@@ -81,16 +83,6 @@ static const float FAN_OFFSET = 1e-4;
 static const uint CELL_POINTS_MIN = BASIS;
 // The step of Roberts' sequence, the plastic number's inverse, as a share of 2^32.
 static const uint R1_STEP = 3242174889;
-
-// Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral,
-// from +z to -z.
-float3 fibonacci(uint index, uint count)
-{
-    float i = float(index) + 0.5;
-    float z = 1.0 - 2.0 * i / float(count);
-    float ring = sqrt(1.0 - z * z);
-    return float3(ring * cos(i * GOLDEN_ANGLE), ring * sin(i * GOLDEN_ANGLE), z);
-}
 
 // Point `k` of `count` spread evenly through the unit ball: the spiral's directions
 // with radii by Roberts' sequence.
@@ -302,6 +294,47 @@ void place_neighbours(uint3 thread: SV_DispatchThreadID)
 void fill_neighbours(uint3 thread: SV_DispatchThreadID)
 {
     sphere_pairs<ListPair>(thread_index(thread));
+}
+
+// A sphere thick enough to be cut takes cells for the sites of its pattern that its
+// own part of the cloud holds, where they are two or more and the cut cells' pool has
+// room: a cell's site, and its word.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void place_cuts(uint3 thread: SV_DispatchThreadID)
+{
+    uint index = thread_index(thread);
+    if (!sphere_grown(index))
+        return;
+    Sphere sphere = Sphere(index);
+    uint sites = cut_sites(sphere.placed.w, graph_transport(), graph.reach.z);
+    uint held = 0;
+    for (uint site = 0; site < sites && sites > 1; site++)
+    {
+        float3 pos = sphere.placed.xyz + sphere.placed.w * cut_site(sites, site);
+        held |= sphere.none_nearer(sphere.index, pos, sphere.power(pos), false) ? 1u << site : 0;
+    }
+    uint count = countbits(held);
+    if (count < 2)
+        return;
+    uint first;
+    InterlockedAdd(graph_counters_target[COUNTER_CUT_CELLS], count, first);
+    if (first + count > graph.capacities.y)
+    {
+        InterlockedAdd(graph_counters_target[COUNTER_CUT_SPILLS], 1);
+        return;
+    }
+    graph_ranges_target[RANGE_VALUES * index + RANGE_CUT_FIRST] = first;
+    graph_ranges_target[RANGE_VALUES * index + RANGE_CUT_COUNT] = count;
+    uint written = first;
+    for (uint site = 0; site < sites; site++)
+    {
+        if ((held >> site & 1) == 0)
+            continue;
+        graph_cells_target[GRAPH_CELL_VALUES * (graph.capacities.z + written) + CELL_SITE] = float4(sphere.placed.xyz + sphere.placed.w * cut_site(sites, site), 0.0);
+        graph_cut_owners_target[written] = index | site << CUT_OWNER_SITE_SHIFT | sites << CUT_OWNER_COUNT_SHIFT;
+        written++;
+    }
 }
 
 // The cell: its sphere's ball where the sphere is the nearest; and the diffusion of

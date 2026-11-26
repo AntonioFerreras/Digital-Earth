@@ -101,7 +101,7 @@ const binding_count_max = std.enums.values(Global).len + std.enums.values(Sphere
 /// bricks an axis; its box is 4 km across and the seventh's 262 km. The pool
 /// holds 262,144 bricks, and the spheres' lists 4,194,304 words.
 /// The sphere light's neighbours: room for 8 a sphere of the pool's.
-const graph_settings: SphereGraph.Settings = .{ .neighbours = 8 * Spheres.clouds_max * Spheres.cloud_spheres_max };
+const graph_settings: SphereGraph.Settings = .{ .neighbours = 8 * Spheres.clouds_max * Spheres.cloud_spheres_max, .cut_cells = 1 << 16 };
 const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 3.2, .pool_side = 64, .pool_depth = 64, .list_words = 1 << 22 };
 
 comptime {
@@ -481,7 +481,7 @@ pub fn record(
             else => |other| return other,
         };
         const graph = &mode.graph.?;
-        try graph.build(run, mode.spheres.poolThreads(), frame.cloud_bench.march[1]);
+        try graph.build(run, mode.spheres.poolThreads(), frame.cloud_bench.march[1], frame.cloud_bench.medium[1]);
         try graph.solve(run, mode.spheres.poolThreads(), @intFromFloat(frame.cloud_bench.march[2]), frame.cloud_bench.march[3]);
         if (flags.sun and flags.sun_rays and mode.spheres.poolThreads() > 0) try mode.bricks.sunDepths(run);
         if (!flags.sphere_light_direct and mode.spheres.poolThreads() > 0) try graph.lightBricks(run, mode.bricks.arguments);

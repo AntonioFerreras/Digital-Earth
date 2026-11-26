@@ -30,19 +30,20 @@ series: gpu.Texture,
 series_bake: CloudBench.Kernel,
 series_baked: bool,
 
-/// The places of the sphere pool, a cell each.
+/// The places of the sphere pool, a sphere's whole cell each; the cut spheres' cells
+/// lie past them.
 const places = Spheres.clouds_max * Spheres.cloud_spheres_max;
 
 /// RANGE_VALUES, NEIGHBOUR_VALUES, GRAPH_CELL_VALUES, EXCHANGES_MAX, EXCHANGE_VALUES,
 /// GRAPH_UNKNOWNS and COUNTERS in shaders/clouds/sphere_graph.slang; BASIS squared and
 /// SUM_VALUES in shaders/modes/cloud_cells.slang.
-const range_values = 3;
+const range_values = 5;
 const neighbour_values = 3;
 const cell_values = 40;
 const exchanges_max = 32;
 const exchange_values = 12;
 const unknowns = 7;
-const counters = 3;
+const counters = 5;
 const block_values = 100;
 const sum_values = 56;
 
@@ -56,6 +57,7 @@ const steps = [_]struct { entry: [*:0]const u8, over: enum { spheres, sphere_gro
     .{ .entry = "count_neighbours", .over = .spheres, .lap = null },
     .{ .entry = "place_neighbours", .over = .spheres, .lap = null },
     .{ .entry = "fill_neighbours", .over = .spheres, .lap = "cells: neighbours" },
+    .{ .entry = "place_cuts", .over = .spheres, .lap = "cells: cuts" },
     .{ .entry = "measure_volumes", .over = .spheres, .lap = "cells: volumes" },
     .{ .entry = "measure_faces", .over = .spheres, .lap = "cells: faces" },
     .{ .entry = "measure_fans", .over = .sphere_groups, .lap = "cells: fans" },
@@ -77,6 +79,8 @@ comptime {
 pub const Settings = struct {
     /// The neighbours the pool of them has room for, over all spheres.
     neighbours: u32,
+    /// The cells the cut spheres have room for, over all of them.
+    cut_cells: u32,
 };
 
 /// The globals of shaders/clouds/sphere_graph.slang and modes/cloud_cells.slang, named
@@ -90,6 +94,8 @@ pub const Global = enum {
     graph_neighbours_target,
     graph_cells,
     graph_cells_target,
+    graph_cut_owners,
+    graph_cut_owners_target,
     graph_blocks,
     graph_sums,
     graph_exchanges,
@@ -104,17 +110,19 @@ pub const Global = enum {
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
-/// Per buffer: its global, its elements' size and how many a place has of them, or
-/// how many it has in all where they are not per place.
-const buffer_layouts = [_]struct { global: Global, element: u32, per_place: u32 = 0, total: u32 = 0 }{
+/// Per buffer: its global, its elements' size and how many of them a place, a cell
+/// whole or cut, and a cut cell has, or how many it has in all where it is by none
+/// of those.
+const buffer_layouts = [_]struct { global: Global, element: u32, per_place: u32 = 0, per_cell: u32 = 0, per_cut_cell: u32 = 0, total: u32 = 0 }{
     .{ .global = .graph_counters_target, .element = @sizeOf(u32), .total = counters },
     .{ .global = .graph_ranges_target, .element = @sizeOf(u32), .per_place = range_values },
     .{ .global = .graph_neighbours_target, .element = @sizeOf(u32) },
-    .{ .global = .graph_cells_target, .element = @sizeOf([4]f32), .per_place = cell_values },
-    .{ .global = .graph_blocks, .element = @sizeOf(f32), .per_place = block_values },
-    .{ .global = .graph_sums, .element = @sizeOf(f32), .per_place = sum_values },
-    .{ .global = .graph_exchanges_target, .element = @sizeOf(f32), .per_place = exchanges_max * exchange_values },
-    .{ .global = .graph_given_target, .element = @sizeOf([4]f32), .per_place = unknowns },
+    .{ .global = .graph_cells_target, .element = @sizeOf([4]f32), .per_cell = cell_values },
+    .{ .global = .graph_cut_owners_target, .element = @sizeOf(u32), .per_cut_cell = 1 },
+    .{ .global = .graph_blocks, .element = @sizeOf(f32), .per_cell = block_values },
+    .{ .global = .graph_sums, .element = @sizeOf(f32), .per_cell = sum_values },
+    .{ .global = .graph_exchanges_target, .element = @sizeOf(f32), .per_cell = exchanges_max * exchange_values },
+    .{ .global = .graph_given_target, .element = @sizeOf([4]f32), .per_cell = unknowns },
 };
 
 /// The cells' globals that `kernel` declares.
@@ -130,7 +138,10 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
     var made: usize = 0;
     errdefer for (buffers[0..made]) |held| held.deinit();
     for (&buffers, buffer_layouts) |*held, layout| {
-        const elements: u64 = if (layout.global == .graph_neighbours_target) @as(u64, settings.neighbours) * neighbour_values else @as(u64, places) * layout.per_place + layout.total;
+        const elements: u64 = if (layout.global == .graph_neighbours_target)
+            @as(u64, settings.neighbours) * neighbour_values
+        else
+            @as(u64, places) * layout.per_place + (@as(u64, places) + settings.cut_cells) * layout.per_cell + @as(u64, settings.cut_cells) * layout.per_cut_cell + layout.total;
         held.* = try .init(device, .{
             .size = elements * layout.element,
             .element_size = layout.element,
@@ -152,7 +163,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
     errdefer for (solution[0..solutions]) |held| held.deinit();
     for (&solution) |*held| {
         held.* = try .init(device, .{
-            .size = @as(u64, places) * unknowns * @sizeOf([4]f32),
+            .size = (@as(u64, places) + settings.cut_cells) * unknowns * @sizeOf([4]f32),
             .element_size = @sizeOf([4]f32),
             .usage = .{ .shader_resource = true, .unordered_access = true, .copy_source = true },
             .memory = .device,
@@ -190,7 +201,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         .label = "sphere light series",
     });
     return .{
-        .shared = .{ .capacities = .{ settings.neighbours, 0, 0, 0 }, .reach = @splat(0) },
+        .shared = .{ .capacities = .{ settings.neighbours, settings.cut_cells, places, 0 }, .reach = @splat(0) },
         .buffers = buffers,
         .kernels = kernels,
         .solution = solution,
@@ -219,10 +230,12 @@ pub fn deinit(graph: SphereGraph) void {
 
 /// Makes the cells of the spheres in the pool's first `pool_threads` places, whose
 /// lists and bricks the frame has made, a cell's rays followed as far as `reach`, in
-/// the frame the spheres are in.
-pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach: f32) gpu.Error!void {
+/// the frame the spheres are in, and a sphere more than `cell_depth` transport mean
+/// free paths in radius cut, none where that is zero.
+pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach: f32, cell_depth: f32) gpu.Error!void {
     if (pool_threads == 0) return;
     graph.shared.reach[0] = reach;
+    graph.shared.reach[2] = cell_depth;
     for (graph.kernels, steps) |kernel, step| {
         try run.dispatch(kernel, switch (step.over) {
             .spheres => kernel.groups(Spheres.rows(pool_threads)),
@@ -310,12 +323,15 @@ pub const Placeholder = struct {
 };
 
 /// What the last frame's cells took of their pools, as the shaders' counters hold it:
-/// the neighbours, the spheres the neighbours' pool had no room for, and the cells
-/// whose exchanges had no slot left.
+/// the neighbours, the spheres the neighbours' pool had no room for, the cells whose
+/// exchanges had no slot left, the cut spheres' cells, and the spheres left whole for
+/// want of room for theirs.
 pub const Usage = extern struct {
     neighbours: u32,
     neighbour_spills: u32,
     exchange_spills: u32,
+    cut_cells: u32,
+    cut_spills: u32,
 };
 
 /// Read back, for a report.
@@ -326,17 +342,18 @@ pub fn usage(graph: *const SphereGraph, device: gpu.Device) gpu.Error!Usage {
 }
 
 /// Writes the last frame's cells of the pool's first `pool_threads` places to `path`,
-/// for python/clouds/sphere_graph_solve.py: the places' count and the neighbours',
-/// then `spheres`, every buffer of the cells that a sweep reads and the numbers the
-/// frame's sweeps left, each whole for those places.
+/// for python/clouds/sphere_graph_solve.py: the places' count, the neighbours' and the
+/// cut cells', then `spheres`, every buffer of the cells that a sweep reads and the
+/// numbers the frame's sweeps left, each whole for those places, and the cut cells'
+/// words and their own of the cells' buffer.
 pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, device: gpu.Device, spheres: gpu.Buffer, pool_threads: u32) !void {
     try device.waitIdle();
     const taken = try graph.usage(device);
-    const header = [2]u32{ pool_threads, @min(taken.neighbours, graph.shared.capacities[0]) };
+    const header = [3]u32{ pool_threads, @min(taken.neighbours, graph.shared.capacities[0]), @min(taken.cut_cells, graph.shared.capacities[1]) };
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(gpa);
     try bytes.appendSlice(gpa, std.mem.asBytes(&header));
-    const parts = [_]struct { source: gpu.Buffer, size: u64 }{
+    const parts = [_]struct { source: gpu.Buffer, size: u64, offset: u64 = 0 }{
         .{ .source = spheres, .size = @as(u64, pool_threads) * @sizeOf([4]f32) },
         .{ .source = graph.buffer(.graph_ranges_target), .size = @as(u64, pool_threads) * range_values * @sizeOf(u32) },
         .{ .source = graph.buffer(.graph_neighbours_target), .size = @as(u64, header[1]) * neighbour_values * @sizeOf(u32) },
@@ -344,11 +361,13 @@ pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: 
         .{ .source = graph.buffer(.graph_exchanges_target), .size = @as(u64, pool_threads) * exchanges_max * exchange_values * @sizeOf(f32) },
         .{ .source = graph.buffer(.graph_given_target), .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
         .{ .source = graph.solution[graph.latest], .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
+        .{ .source = graph.buffer(.graph_cut_owners_target), .size = @as(u64, header[2]) * @sizeOf(u32) },
+        .{ .source = graph.buffer(.graph_cells_target), .size = @as(u64, header[2]) * cell_values * @sizeOf([4]f32), .offset = @as(u64, places) * cell_values * @sizeOf([4]f32) },
     };
     for (parts) |part| {
         const start = bytes.items.len;
         try bytes.resize(gpa, start + part.size);
-        if (part.size > 0) try part.source.read(device, 0, bytes.items[start..]);
+        if (part.size > 0) try part.source.read(device, part.offset, bytes.items[start..]);
     }
     try dir.writeFile(io, .{ .sub_path = path, .data = bytes.items });
 }
@@ -366,6 +385,7 @@ pub fn resource(graph: *const SphereGraph, global: Global) gpu.CommandList.Bindi
         .graph_ranges => .{ .buffer = graph.buffer(.graph_ranges_target) },
         .graph_neighbours => .{ .buffer = graph.buffer(.graph_neighbours_target) },
         .graph_cells => .{ .buffer = graph.buffer(.graph_cells_target) },
+        .graph_cut_owners => .{ .buffer = graph.buffer(.graph_cut_owners_target) },
         .graph_exchanges => .{ .buffer = graph.buffer(.graph_exchanges_target) },
         .graph_given => .{ .buffer = graph.buffer(.graph_given_target) },
         .graph_solution => .{ .buffer = graph.solution[graph.latest] },

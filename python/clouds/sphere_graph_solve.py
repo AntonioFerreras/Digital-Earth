@@ -63,7 +63,8 @@ GOLDEN_ANGLE = np.pi * (3.0 - np.sqrt(5.0))
 # What clouds/sphere_light.slang's read snapped a point to, in its sphere's radii.
 SNAP_RADIUS = 0.995
 # shaders/clouds/sphere_graph.slang's layout of a dump.
-RANGE_VALUES, NEIGHBOUR_VALUES, CELL_VALUES, EXCHANGES_MAX, EXCHANGE_VALUES, UNKNOWNS = 3, 3, 40, 32, 12, 7
+RANGE_VALUES, NEIGHBOUR_VALUES, CELL_VALUES, EXCHANGES_MAX, EXCHANGE_VALUES, UNKNOWNS = 5, 3, 40, 32, 12, 7
+RANGE_CUT_FIRST, RANGE_CUT_COUNT = 3, 4
 CELL_SOLVE, CELL_EXPOSED = 1, 39
 # The sun's numbers of a cell's rows that are its field's coefficients, in the
 # monomials' order: the leaving light's row lies between.
@@ -203,13 +204,13 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
     neighbours = [np.nonzero(overlaps[i])[0] for i in range(n)]
     owned_by = lambda points, i: (lambda pw: (pw >= pw[:, i : i + 1]).all(1))(power(points, spheres))
 
-    # A cut sphere keeps the sites its own part of the cloud holds.
+    # A cut sphere keeps the sites its own part of the cloud holds, and is left whole where they are fewer than two.
     offsets = []
     for i in range(n):
         own = sites_of(r[i], transport, limit)
         if len(own) > 1:
             own = own[owned_by(c[i] + own, i)]
-        offsets.append(own if len(own) else np.zeros((1, 3)))
+        offsets.append(own if len(own) > 1 else np.zeros((1, 3)))
     each = np.array([len(own) for own in offsets])
     first = np.concatenate([[0], np.cumsum(each)[:-1]])
     m = int(each.sum())
@@ -579,10 +580,11 @@ def main() -> None:
     parser.add_argument("--reach", type=float, default=2000.0, help="the config's sphere_light_reach_m")
     parser.add_argument("--sweeps", type=int, default=16, help="the config's sphere_light_sweeps")
     parser.add_argument("--radius", type=float, default=0.95, help="the config's sphere_light_radius")
+    parser.add_argument("--cell-depth", type=float, default=0.0, help="the config's sphere_light_cell_depth where its sphere_light_cells is cut")
     args = parser.parse_args()
     raw = args.dump.read_bytes()
-    places, neighbour_count = (int(v) for v in np.frombuffer(raw[:8], "<u4"))
-    at = 8
+    places, neighbour_count, cut_count = (int(v) for v in np.frombuffer(raw[:12], "<u4"))
+    at = 12
 
     def part(kind: str, count: int) -> np.ndarray:
         nonlocal at
@@ -597,6 +599,8 @@ def main() -> None:
     slots = part("<f4", EXCHANGES_MAX * EXCHANGE_VALUES * places).reshape(places, EXCHANGES_MAX, EXCHANGE_VALUES)
     given = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
     solution = part("<f4", 4 * UNKNOWNS * places).reshape(places, UNKNOWNS, 4).astype(np.float64)
+    part("<u4", cut_count)
+    cut_cells = part("<f4", 4 * CELL_VALUES * cut_count).reshape(cut_count, CELL_VALUES, 4).astype(np.float64)
     assert at == len(raw)
 
     grown = np.nonzero(placed[:, 3] > 0.0)[0]
@@ -673,6 +677,16 @@ def main() -> None:
     print(f"the dump's numbers after its {args.sweeps} sweeps: off the same sweeps here by {relative(swept_u[lit], same_u[lit]):.2e}, the light leaving by "
           f"{relative(swept_leaving[lit], same_leaving[lit]):.2e}; off its cells' converged values by "
           f"{relative((geo['volume'] * swept_u[:, 0])[lit], (geo['volume'] * final_u[:, 0])[lit]):.2e} summed by volume")
+
+    if args.cell_depth > 0.0:
+        cut = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT, limit=args.cell_depth)
+        counts = np.maximum(ranges[grown, RANGE_CUT_COUNT], 1)
+        same = counts == cut["each"]
+        apart = [np.abs(cut_cells[ranges[i, RANGE_CUT_FIRST] :][:count, 0, :3] - cut["sites"][first : first + count]).max()
+                 for i, count, first, agreed in zip(grown, counts, cut["first"], same) if agreed and count > 1]
+        print(f"cut at {args.cell_depth:g}: {cut_count} cells of {int((counts > 1).sum())} spheres in the dump, {int(cut['each'][cut['each'] > 1].sum())} of "
+              f"{int((cut['each'] > 1).sum())} here; spheres of the same count: {int(same.sum())} of {len(grown)}; their sites apart by {max(apart, default=0.0):.2e} at most")
+
 
 if __name__ == "__main__":
     main()

@@ -96,17 +96,21 @@ public static const uint CLOUD_BENCH_SUN_RAYS = 1u << 5;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
-    // x: the neighbours the pool of them has room for; yzw: unused.
+    // x: the neighbours the pool of them has room for; y: the cut spheres' cells the
+    // cells' pool has room for past the spheres' own; z: the first of those cells, the
+    // sphere pool's places; w: unused.
     public uint4 capacities;
     // x: how far a ray from a cell's exposed point is followed, bench units, past
     // which it counts as seeing the sky; y: the weight of the sweep being run with the
-    // one before it; zw: unused.
+    // one before it; z: the radius in transport mean free paths past which a sphere
+    // is cut into cells, zero for none cut; w: unused.
     public float4 reach;
 };
 
 // The cloud bench (modes/cloud_bench.slang).
 public struct CloudBenchUniforms {
-    // x: extinction per metre at unit density; y: unused; z: the transmittance along
+    // x: extinction per metre at unit density; y: the sphere light's
+    // `SphereGraphUniforms.reach.z`, which the host hands on; z: the transmittance along
     // the view below which the approximation's march stops; w: the optical depth
     // towards the sun past which it takes the sun's beam as spent where the phase is
     // isotropic's.

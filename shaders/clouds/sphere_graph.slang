@@ -22,8 +22,14 @@
 // what its exposed surface leaks, half the fluence there, less twice the light
 // arriving there from the sky and from the cells it sees.
 //
+// A sphere more than `graph.reach.z` transport mean free paths in radius is cut: its
+// cell is shared out among the sites of a pattern inside it, each site's cell the part
+// nearest it, with a field about the site
+// (docs/outlines/20261126-sphere-light-cut-cells.md).
+//
 // This module holds what the cells' kernels (modes/cloud_cells.slang) leave of a
-// frame's cells. A cell is found at its sphere's place in the pool.
+// frame's cells. A sphere's whole cell is found at its place in the pool, a cut
+// sphere's cells past the pool's places, from `graph.capacities.z` on.
 
 module sphere_graph;
 
@@ -70,8 +76,12 @@ public static const uint CELL_EXPOSED = CELL_SKY + GRAPH_SKY_NUMBERS;
 public static const uint GRAPH_CELL_VALUES = CELL_EXPOSED + 1;
 
 // A sphere's words: the first of the spheres whose balls overlap its own in the
-// neighbours' pool, how many they are, and how many of them are written so far.
-public static const uint RANGE_VALUES = 3;
+// neighbours' pool, how many they are, and how many of them are written so far; then
+// the first of its cut cells among the cut spheres' and their count, none where it is
+// whole.
+public static const uint RANGE_VALUES = 5;
+public static const uint RANGE_CUT_FIRST = 3;
+public static const uint RANGE_CUT_COUNT = 4;
 // A neighbour's words: its sphere; a bit per sample of the disc the two spheres'
 // surfaces meet in, set where the two cells share a face there; and as a float's bits
 // the weight of the fluence's jump across that face.
@@ -92,11 +102,69 @@ public static const uint COUNTER_NEIGHBOURS = 0;
 // no slot left.
 public static const uint COUNTER_NEIGHBOUR_SPILLS = 1;
 public static const uint COUNTER_EXCHANGE_SPILLS = 2;
-public static const uint COUNTERS = 3;
+// The cut spheres' cells, and the spheres left whole for want of room for theirs.
+public static const uint COUNTER_CUT_CELLS = 3;
+public static const uint COUNTER_CUT_SPILLS = 4;
+public static const uint COUNTERS = 5;
 
 // The samples of the disc where two spheres' surfaces meet.
 public static const uint CUT_SAMPLES = 7;
 public static const float GOLDEN_ANGLE = PI * (3.0 - sqrt(5.0));
+
+// Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral,
+// from +z to -z.
+public float3 fibonacci(uint index, uint count)
+{
+    float i = float(index) + 0.5;
+    float z = 1.0 - 2.0 * i / float(count);
+    float ring = sqrt(1.0 - z * z);
+    return float3(ring * cos(i * GOLDEN_ANGLE), ring * sin(i * GOLDEN_ANGLE), z);
+}
+
+// The sites a cut sphere has at most.
+public static const uint CUT_SITES_MAX = 27;
+
+// How many sites the pattern of a sphere of `radius` has: the fewest of 7, 15 and 27
+// that leave a cell, taken as a ball of the sphere's volume over the count, no more
+// than `limit` transport mean free paths in radius, and 27 where none does; one, the
+// sphere whole, where it is that small or no sphere is cut.
+public uint cut_sites(float radius, float transport, float limit)
+{
+    float depth = transport * radius / limit;
+    float need = depth * depth * depth;
+    return !(limit > 0.0) || need <= 1.0 ? 1 : need <= 7.0 ? 7 : need <= 15.0 ? 15 : 27;
+}
+
+// Site `index` of a pattern of `count`, in the sphere's radii from its centre: the
+// centre; then shells towards the cube's six faces and eight corners, and for 27 one
+// of twelve more over a spiral.
+public float3 cut_site(uint count, uint index)
+{
+    if (index == 0)
+        return 0.0;
+    uint shell = index - 1;
+    float3 towards;
+    if (shell < 6)
+    {
+        towards = 0.0;
+        towards[shell / 2] = (shell & 1) == 0 ? 1.0 : -1.0;
+    }
+    else if (shell < 14)
+    {
+        uint corner = shell - 6;
+        towards = float3((corner & 1) != 0 ? 1.0 : -1.0, (corner & 2) != 0 ? 1.0 : -1.0, (corner & 4) != 0 ? 1.0 : -1.0) / sqrt(3.0);
+    }
+    else
+    {
+        return 0.85 * fibonacci(shell - 14, 12);
+    }
+    return (count == 7 ? 0.84 : count == 15 ? 0.8 : 0.45) * towards;
+}
+
+// A cut cell's word: its sphere's place, its site in the pattern from
+// CUT_OWNER_SITE_SHIFT, and the pattern's count from CUT_OWNER_COUNT_SHIFT.
+public static const uint CUT_OWNER_SITE_SHIFT = 20;
+public static const uint CUT_OWNER_COUNT_SHIFT = 26;
 
 // Point `k` of `count` spread evenly over the unit disc, in the plane square to z.
 public float3 disc_point(uint k, uint count)

@@ -56,6 +56,7 @@ pub const ranges = struct {
     pub const bench_octaves: Range = .{ .min = 1, .max = 16 };
     /// Below 0.1 the sixteenth octave's depth is scaled past any cloud's.
     pub const bench_octave_attenuation: Range = .{ .min = 0.1, .max = 1 };
+    pub const bench_cell_depth: Range = .{ .min = 1.5, .max = 10 };
     pub const bench_sky_coverage: Range = .{ .min = 0, .max = 1 };
     pub const bench_sky_patchiness: Range = .{ .min = 0, .max = 4 };
     pub const bench_sky_patch_m: Range = .{ .min = 3000, .max = 96000 };
@@ -359,6 +360,8 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
         _ = c.ImGui_SliderScalarEx("sphere light sweeps", c.ImGuiDataType_U32, &bench.sphere_light_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
     }
+    enumCombo(scene.CloudBench.SphereLightCells, "sphere light cells", &bench.sphere_light_cells);
+    slider("sphere light cell depth", &bench.sphere_light_cell_depth, ranges.bench_cell_depth);
     if (c.ImGui_Button("reset cloud bench")) bench.* = .{};
 }
 

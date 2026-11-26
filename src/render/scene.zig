@@ -201,6 +201,14 @@ pub const CloudBench = struct {
     /// camera, or each over what the camera sees, which holds the view about twice
     /// as far in the same bricks and leaves what lies behind the camera coarser.
     cascades_about: CascadesAbout = .view,
+    /// Whether a sphere more than `sphere_light_cell_depth` transport mean free paths
+    /// in radius has one cell, as every sphere of the first sphere light had, or is
+    /// cut into the cells of 7, 15 or 27 sites inside it: one field over a sphere
+    /// thicker than about 3 loses the sun's light under its lit surface, and at 5.2
+    /// clouds 2 and 4 times the recipe's size at 0.2 per metre are lit as well as one
+    /// of its size (docs/outlines/20261126-sphere-light-cut-cells.md).
+    sphere_light_cells: SphereLightCells = .whole,
+    sphere_light_cell_depth: f64 = 5.2,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
@@ -227,6 +235,7 @@ pub const CloudBench = struct {
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const SphereLightRead = enum(u8) { bricks, spheres };
     pub const SunDepthRead = enum(u8) { walk, rays };
+    pub const SphereLightCells = enum(u8) { whole, cut };
     pub const CascadesAbout = enum(u8) { camera, view };
     pub const SkyShapes = enum(u8) { recipe, varied };
     /// A float of the uniforms holds it whole.
@@ -312,7 +321,7 @@ pub const CloudBench = struct {
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
         const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view };
         return .{
-            .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
+            .medium = .{ @floatCast(bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
             .centre = @splat(0),
             .march = .{ @floatCast(bench.view_steps), @floatCast(bench.sphere_light_reach_m / metres_per_unit), @floatFromInt(bench.sphere_light_sweeps), @floatCast(bench.sphere_light_radius) },
