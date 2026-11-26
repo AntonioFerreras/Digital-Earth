@@ -76,6 +76,9 @@ static const uint MEASURE_POINTS = 128;
 static const uint SURFACE_POINTS = 48;
 static const uint FAN_RAYS = 4;
 static const uint FAN_SET = 16;
+// The points that measure a cut sphere, a cell of it: fewer leave its cells too few
+// to solve (docs/outlines/20261126-sphere-light-cut-cells.md).
+static const uint CUT_MEASURE_POINTS = 64;
 // The weight of the fluence's jump across a face next to its mean slope there.
 static const float JUMP_WEIGHT = 2.0;
 static const float FAN_OFFSET = 1e-4;
@@ -373,6 +376,90 @@ void measure_volumes(uint3 thread: SV_DispatchThreadID)
         graph_blocks[BASIS * BASIS * cell + entry] = kept ? diffusion * weight * block[entry] : 0.0;
     for (uint value = 0; value < SUM_VALUES; value++)
         graph_sums[SUM_VALUES * cell + value] = 0.0;
+}
+
+// A cut sphere's cell, as it is measured: the part of the sphere's own cell nearest
+// its site of the sphere's sites.
+struct CutCell
+{
+    // Its place among all cells.
+    uint cell;
+    Sphere sphere;
+    // Which of its sphere's cut cells it is, and how many they are.
+    uint own;
+    uint count;
+    float3 sites[CUT_SITES_MAX];
+
+    __init(uint cut)
+    {
+        uint word = graph_cut_owners_target[cut];
+        sphere = Sphere(word & ((1u << CUT_OWNER_SITE_SHIFT) - 1));
+        uint first = graph_ranges_target[RANGE_VALUES * sphere.index + RANGE_CUT_FIRST];
+        count = graph_ranges_target[RANGE_VALUES * sphere.index + RANGE_CUT_COUNT];
+        own = cut - first;
+        cell = graph.capacities.z + cut;
+        for (uint k = 0; k < count; k++)
+        {
+            uint sibling = graph_cut_owners_target[first + k];
+            sites[k] = sphere.placed.xyz + sphere.placed.w * cut_site(sibling >> CUT_OWNER_COUNT_SHIFT, (sibling >> CUT_OWNER_SITE_SHIFT) & ((1u << (CUT_OWNER_COUNT_SHIFT - CUT_OWNER_SITE_SHIFT)) - 1));
+        }
+    }
+
+    // Whether its site is the nearest of its sphere's to `pos`, the earlier of two as
+    // near.
+    bool nearest(float3 pos)
+    {
+        float3 d = pos - sites[own];
+        float mine = dot(d, d);
+        for (uint k = 0; k < count; k++)
+        {
+            float3 from = pos - sites[k];
+            float other = dot(from, from);
+            if (k != own && (other < mine || (other == mine && k < own)))
+                return false;
+        }
+        return true;
+    }
+};
+
+// Whether `cut` is one of the frame's cut cells.
+bool cut_placed(uint cut)
+{
+    return cut < min(graph_counters_target[COUNTER_CUT_CELLS], graph.capacities.y);
+}
+
+// A cut cell's volume, and the diffusion of its field through it: of the points that
+// measure its sphere, those its sphere's cell holds nearest its site.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void measure_cut_volumes(uint3 thread: SV_DispatchThreadID)
+{
+    uint cut = thread_index(thread);
+    if (!cut_placed(cut))
+        return;
+    CutCell own = CutCell(cut);
+    uint points = CUT_MEASURE_POINTS * own.count;
+    uint tally = 0;
+    float block[BASIS * BASIS] = {};
+    for (uint k = 0; k < points; k++)
+    {
+        float3 pos = own.sphere.placed.xyz + own.sphere.placed.w * ball_point(k, points);
+        if (!own.nearest(pos) || !own.sphere.none_nearer(own.sphere.index, pos, own.sphere.power(pos), false))
+            continue;
+        tally++;
+        Monomials at = Monomials(pos - own.sites[own.own]);
+        for (uint row = 0; row < BASIS; row++)
+            for (uint column = 0; column < BASIS; column++)
+                block[BASIS * row + column] += dot(at.slope[row], at.slope[column]);
+    }
+    float weight = 4.0 / 3.0 * PI * own.sphere.placed.w * own.sphere.placed.w * own.sphere.placed.w / float(points);
+    bool kept = tally >= CELL_POINTS_MIN;
+    graph_cells_target[GRAPH_CELL_VALUES * own.cell + CELL_SITE] = float4(own.sites[own.own], kept ? weight * float(tally) : 0.0);
+    float diffusion = 1.0 / (3.0 * graph_transport());
+    for (uint entry = 0; entry < BASIS * BASIS; entry++)
+        graph_blocks[BASIS * BASIS * own.cell + entry] = kept ? diffusion * weight * block[entry] : 0.0;
+    for (uint value = 0; value < SUM_VALUES; value++)
+        graph_sums[SUM_VALUES * own.cell + value] = 0.0;
 }
 
 // The disc a sphere shares with one of its neighbours, as its cell's face is measured.

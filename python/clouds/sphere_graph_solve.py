@@ -686,6 +686,10 @@ def main() -> None:
                  for i, count, first, agreed in zip(grown, counts, cut["first"], same) if agreed and count > 1]
         print(f"cut at {args.cell_depth:g}: {cut_count} cells of {int((counts > 1).sum())} spheres in the dump, {int(cut['each'][cut['each'] > 1].sum())} of "
               f"{int((cut['each'] > 1).sum())} here; spheres of the same count: {int(same.sum())} of {len(grown)}; their sites apart by {max(apart, default=0.0):.2e} at most")
+        # The dump's cut cells in the rebuild's order, where the two agree on a sphere's count.
+        theirs = np.concatenate([ranges[i, RANGE_CUT_FIRST] + np.arange(count) for i, count, agreed in zip(grown, counts, same) if agreed and count > 1])
+        mine = np.concatenate([first + np.arange(count) for count, first, agreed in zip(counts, cut["first"], same) if agreed and count > 1])
+        print(f"cut cells: {int((cut_cells[theirs, 0, 3] > 0).sum())} with a volume in the dump, {int(cut['valid'][mine].sum())} here; volume {relative(cut_cells[theirs, 0, 3], cut['volume'][mine]):.2e}")
 
 
 if __name__ == "__main__":
