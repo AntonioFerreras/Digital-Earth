@@ -57,8 +57,10 @@ RWStructuredBuffer<uint> graph_cut_faces_target;
 // Per cell, BASIS rows of BASIS: its own equations as they depend on its own unknowns.
 RWStructuredBuffer<float> graph_blocks;
 // Per cell, SUM_VALUES: the monomials summed over its exposed points and their count;
-// then per first-order monomial and harmonic what a sky of that harmonic gives its
-// equations, and per harmonic the light of it arriving at its exposed points.
+// then per monomial and harmonic what light of that harmonic arriving along the rays
+// that pass every cell gives its equations, and per harmonic the light of it arriving
+// at its exposed points. The sky takes the first-order monomials', the light of the
+// clouds past the rays' reach all of them (modes/cloud_far.slang).
 RWStructuredBuffer<float> graph_sums;
 // Per cell, EXCHANGES_MAX slots of EXCHANGE_VALUES.
 RWStructuredBuffer<float> graph_exchanges_target;
@@ -71,10 +73,10 @@ RWStructuredBuffer<float4> graph_given_target;
 
 static const uint BASIS = GRAPH_BASIS;
 static const uint HARMONICS = SH2_COUNT;
-static const uint SUM_VALUES = BASIS + 1 + GRAPH_LINEAR * HARMONICS + HARMONICS;
+static const uint SUM_VALUES = BASIS + 1 + BASIS * HARMONICS + HARMONICS;
 static const uint SUM_EXPOSED = BASIS;
 static const uint SUM_SKY = BASIS + 1;
-static const uint SUM_ARRIVING = SUM_SKY + GRAPH_LINEAR * HARMONICS;
+static const uint SUM_ARRIVING = SUM_SKY + BASIS * HARMONICS;
 static const uint NO_SPHERE = 0xffffffff;
 // The groups of the kernel a group to a cell lie in rows of this many, as a dispatch
 // holds 65,535 along an axis at most.
@@ -1027,9 +1029,9 @@ static groupshared uint slot_source[EXCHANGES_MAX];
 // from the cell's site, in radii, the first being one.
 static const uint SLOT_SPILLED = EXCHANGES_MAX;
 static groupshared uint slot_sums[(EXCHANGES_MAX + 1) * BASIS];
-// Per first-order monomial of that vector, and harmonic: the rays' shares of a sky of
-// that harmonic there, short of pi.
-static groupshared uint sky_sums[GRAPH_LINEAR * HARMONICS];
+// Per monomial of that vector, and harmonic: the rays' shares of a sky of that
+// harmonic there, short of pi.
+static groupshared uint sky_sums[BASIS * HARMONICS];
 // A bit a point of the sphere's surface, set where it is exposed and the cell's.
 static const uint POINT_WORDS = (SURFACE_POINTS_MAX + 31) / 32;
 static groupshared uint exposed_points[POINT_WORDS];
@@ -1102,7 +1104,7 @@ HeldLists fans_begin(Sphere sphere, uint thread)
         slot_source[thread] = 0;
     for (uint sum = thread; sum < (EXCHANGES_MAX + 1) * BASIS; sum += FAN_THREADS)
         slot_sums[sum] = 0;
-    if (thread < GRAPH_LINEAR * HARMONICS)
+    if (thread < BASIS * HARMONICS)
         sky_sums[thread] = 0;
     if (thread < POINT_WORDS)
         exposed_points[thread] = 0;
@@ -1298,7 +1300,7 @@ void walk_fan_ray(Sphere sphere, HeldLists lists, float3 normal, uint ray_index,
     }
     // What is left of the ray sees the sky.
     float harmonics[HARMONICS] = sh_basis<2>(dir);
-    for (uint row = 0; row < GRAPH_LINEAR; row++)
+    for (uint row = 0; row < BASIS; row++)
         for (uint harmonic = 0; harmonic < HARMONICS; harmonic++)
             InterlockedAdd(sky_sums[HARMONICS * row + harmonic], steps(ray.w * passed * unit.value[row] * harmonics[harmonic], per_unit));
 }
@@ -1343,7 +1345,7 @@ void write_fans(uint cell, Sphere sphere, float3 site, uint points, uint thread,
     {
         // Pi times the cosine-weighted mean radiance is the light arriving.
         uint harmonic = thread - JOB_SKY;
-        for (uint row = 0; row < GRAPH_LINEAR; row++)
+        for (uint row = 0; row < BASIS; row++)
             graph_sums[SUM_VALUES * cell + SUM_SKY + HARMONICS * row + harmonic] = 2.0 * area * monomial_scale(row, sphere.placed.w) * PI * summed(sky_sums[HARMONICS * row + harmonic], per_unit);
         graph_sums[SUM_VALUES * cell + SUM_ARRIVING + harmonic] = PI * summed(sky_sums[harmonic], per_unit);
     }

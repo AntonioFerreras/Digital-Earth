@@ -159,8 +159,9 @@ uint cut_owner(uint word)
 void finish_sweep(uint cell, float sun[BASIS], float3 sky[GRAPH_LINEAR])
 {
     uint statics = GRAPH_CELL_VALUES * cell;
-    // The light arriving at the exposed points, summed: x the sun's, yzw the sky's.
-    float4 arriving = float4(0.0, graph_given[GRAPH_UNKNOWNS * cell + UNKNOWN_LEAVING].yzw);
+    // The light arriving at the exposed points, summed: x the sun's, which only the
+    // far clouds give (modes/cloud_far.slang), and yzw the sky's.
+    float4 arriving = graph_given[GRAPH_UNKNOWNS * cell + UNKNOWN_LEAVING];
     uint slots = EXCHANGE_VALUES * EXCHANGES_MAX * cell;
     for (uint slot = 0; slot < EXCHANGES_MAX; slot++)
     {

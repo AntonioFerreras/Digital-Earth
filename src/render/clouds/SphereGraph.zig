@@ -26,6 +26,12 @@ sweep: CloudBench.Kernel,
 spread: CloudBench.Kernel,
 sweep_cut: CloudBench.Kernel,
 light_bricks: CloudBench.Kernel,
+/// The light of the clouds past the rays' reach (shaders/modes/cloud_far.slang): its
+/// kernels in `far_steps`' order, and per voxel the light its cloud leaves and the
+/// share of it that is cloud.
+far_kernels: [far_steps.len]CloudBench.Kernel,
+far_light: gpu.Texture,
+far_cover: gpu.Texture,
 /// The sun's correction and the forward series (shaders/clouds/sphere_light.slang).
 sun_table: gpu.Texture,
 series: gpu.Texture,
@@ -50,7 +56,23 @@ const counters = 6;
 const cut_faces_max = 32;
 const cut_face_values = 4;
 const block_values = 100;
-const sum_values = 56;
+const sum_values = 110;
+
+/// FAR_SIDE, FAR_LAYERS and FAR_SUMS in shaders/modes/cloud_far.slang.
+const far_side = 256;
+const far_layers = 64;
+const far_voxels = far_side * far_side * far_layers;
+const far_sums = 5;
+/// shaders/modes/cloud_far.slang's entries in the order they run, and what each runs
+/// over: one group, a thread to a sum of the voxels', to a place of the sphere pool or
+/// to a voxel, or a group to a place and then to a cut cell.
+const far_steps = [_]struct { entry: [*:0]const u8, over: enum { one, sums, places, voxels, cell_groups } }{
+    .{ .entry = "far_bounds", .over = .one },
+    .{ .entry = "far_clear", .over = .sums },
+    .{ .entry = "far_splat", .over = .places },
+    .{ .entry = "far_resolve", .over = .voxels },
+    .{ .entry = "far_given", .over = .cell_groups },
+};
 
 /// GROUP_ROW in shaders/modes/cloud_cells.slang.
 const group_row = 1 << 10;
@@ -120,6 +142,12 @@ pub const Global = enum {
     graph_sun_table,
     graph_series,
     graph_series_target,
+    graph_far_bounds,
+    graph_far_sums,
+    graph_far_light,
+    graph_far_light_target,
+    graph_far_cover,
+    graph_far_cover_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -137,6 +165,8 @@ const buffer_layouts = [_]struct { global: Global, element: u32, per_place: u32 
     .{ .global = .graph_sums, .element = @sizeOf(f32), .per_cell = sum_values },
     .{ .global = .graph_exchanges_target, .element = @sizeOf(f32), .per_cell = exchanges_max * exchange_values },
     .{ .global = .graph_given_target, .element = @sizeOf([4]f32), .per_cell = unknowns },
+    .{ .global = .graph_far_bounds, .element = @sizeOf([4]f32), .total = 2 },
+    .{ .global = .graph_far_sums, .element = @sizeOf(u32), .total = far_sums * far_voxels },
 };
 
 /// The cells' globals that `kernel` declares.
@@ -197,6 +227,17 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
     errdefer light_bricks.deinit();
     const series_bake: CloudBench.Kernel = try .init(device, "modes/cloud_light", "bake_series", &.{});
     errdefer series_bake.deinit();
+    var far_kernels: [far_steps.len]CloudBench.Kernel = undefined;
+    var far_compiled: usize = 0;
+    errdefer for (far_kernels[0..far_compiled]) |kernel| kernel.deinit();
+    for (&far_kernels, far_steps) |*kernel, step| {
+        kernel.* = try .init(device, "modes/cloud_far", step.entry, &.{});
+        far_compiled += 1;
+    }
+    const far_light: gpu.Texture = try .init(device, .{ .kind = .@"3d", .format = .rgba16_float, .width = far_side, .height = far_layers, .depth_or_layers = far_side, .usage = .{ .shader_resource = true, .unordered_access = true }, .label = "sphere light far light" });
+    errdefer far_light.deinit();
+    const far_cover: gpu.Texture = try .init(device, .{ .kind = .@"3d", .format = .r16_float, .width = far_side, .height = far_layers, .depth_or_layers = far_side, .usage = .{ .shader_resource = true, .unordered_access = true }, .label = "sphere light far cover" });
+    errdefer far_cover.deinit();
     const table_size = [3]u32{ table_nodes, table_nodes, table_nodes * table_nodes };
     const sun_table: gpu.Texture = try .init(device, .{
         .kind = .@"3d",
@@ -229,6 +270,9 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         .spread = spread,
         .sweep_cut = sweep_cut,
         .light_bricks = light_bricks,
+        .far_kernels = far_kernels,
+        .far_light = far_light,
+        .far_cover = far_cover,
         .sun_table = sun_table,
         .series = series,
         .series_bake = series_bake,
@@ -240,6 +284,9 @@ pub fn deinit(graph: SphereGraph) void {
     graph.series.deinit();
     graph.sun_table.deinit();
     graph.series_bake.deinit();
+    graph.far_cover.deinit();
+    graph.far_light.deinit();
+    for (graph.far_kernels) |kernel| kernel.deinit();
     graph.light_bricks.deinit();
     graph.sweep_cut.deinit();
     graph.spread.deinit();
@@ -272,10 +319,11 @@ pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach:
 
 /// Solves the cells `build` made, from nothing: `sweeps` sweeps of the spheres' whole
 /// cells, each weighted with the one before it by Chebyshev's recurrence for an
-/// iteration whose eigenvalues lie within `radius` of zero; then, where `build` cut
-/// spheres, `cut_sweeps` plain sweeps of their cells, on from the whole cells'
-/// numbers.
-pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32, cut_sweeps: u32) gpu.Error!void {
+/// iteration whose eigenvalues lie within `radius` of zero; then, unless `far_sweeps`
+/// is zero, the light of the clouds past the rays' reach from those numbers and as
+/// many sweeps again on from them with it; then, where `build` cut spheres,
+/// `cut_sweeps` plain sweeps of their cells, on from the whole cells' numbers.
+pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32, cut_sweeps: u32, far_sweeps: u32) gpu.Error!void {
     if (pool_threads == 0) return;
     if (!graph.series_baked) {
         try run.dispatch(graph.series_bake, graph.series_bake.groups(.{ series_size[0], series_size[1], 1 }));
@@ -287,18 +335,22 @@ pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps
         graph.latest ^= 1;
     }
     graph.shared.reach[3] = 0;
-    var weight: f32 = 1;
-    for (0..sweeps) |done| {
-        weight = switch (done) {
-            0 => 1,
-            1 => 1 / (1 - 0.5 * radius * radius),
-            else => 1 / (1 - 0.25 * radius * radius * weight),
-        };
-        graph.shared.reach[1] = weight;
-        try run.dispatch(graph.sweep, graph.sweep.groups(Spheres.rows(pool_threads)));
-        graph.latest ^= 1;
-    }
+    try graph.sweepWhole(run, pool_threads, sweeps, radius);
     try run.lap("light: sweeps");
+    if (far_sweeps > 0) {
+        for (graph.far_kernels, far_steps) |kernel, step| {
+            try run.dispatch(kernel, switch (step.over) {
+                .one => .{ 1, 1, 1 },
+                .sums => kernel.groups(Spheres.rows(far_sums * far_voxels)),
+                .places => kernel.groups(Spheres.rows(pool_threads)),
+                .voxels => kernel.groups(.{ far_side, far_layers, far_side }),
+                .cell_groups => .{ group_row, std.math.divCeil(u32, pool_threads + graph.shared.capacities[1], group_row) catch unreachable, 1 },
+            });
+        }
+        try run.lap("light: far");
+        try graph.sweepWhole(run, pool_threads, far_sweeps, radius);
+        try run.lap("light: far sweeps");
+    }
     if (graph.shared.reach[2] == 0) return;
     const cut_cells = graph.shared.capacities[1];
     try run.dispatch(graph.spread, graph.spread.groups(Spheres.rows(@max(pool_threads, cut_cells))));
@@ -310,6 +362,22 @@ pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps
         graph.latest ^= 1;
     }
     try run.lap("light: cut sweeps");
+}
+
+/// `sweeps` sweeps of the spheres' whole cells on from the numbers they hold, weighted
+/// by Chebyshev's recurrence from its start.
+fn sweepWhole(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32) gpu.Error!void {
+    var weight: f32 = 1;
+    for (0..sweeps) |done| {
+        weight = switch (done) {
+            0 => 1,
+            1 => 1 / (1 - 0.5 * radius * radius),
+            else => 1 / (1 - 0.25 * radius * radius * weight),
+        };
+        graph.shared.reach[1] = weight;
+        try run.dispatch(graph.sweep, graph.sweep.groups(Spheres.rows(pool_threads)));
+        graph.latest ^= 1;
+    }
 }
 
 /// Writes the solved light at the nodes of every brick that has a slot, a group to
@@ -354,7 +422,7 @@ pub const Placeholder = struct {
         return switch (global) {
             .graph => .{ .data = std.mem.asBytes(&placeholder.shared) },
             .graph_cells, .graph_cells_target, .graph_given, .graph_given_target, .graph_solution, .graph_solution_target => .{ .buffer = placeholder.vectors },
-            .graph_sun_table => .{ .texture = placeholder.table },
+            .graph_sun_table, .graph_far_light, .graph_far_light_target, .graph_far_cover, .graph_far_cover_target => .{ .texture = placeholder.table },
             .graph_series, .graph_series_target => .{ .texture = placeholder.series },
             else => .{ .buffer = placeholder.words },
         };
@@ -437,6 +505,8 @@ pub fn resource(graph: *const SphereGraph, global: Global) gpu.CommandList.Bindi
         .graph_solution_target => .{ .buffer = graph.solution[graph.latest ^ 1] },
         .graph_sun_table => .{ .texture = graph.sun_table },
         .graph_series, .graph_series_target => .{ .texture = graph.series },
+        .graph_far_light, .graph_far_light_target => .{ .texture = graph.far_light },
+        .graph_far_cover, .graph_far_cover_target => .{ .texture = graph.far_cover },
         inline else => |held| .{ .buffer = graph.buffer(held) },
     };
 }

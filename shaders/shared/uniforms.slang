@@ -149,6 +149,9 @@ public struct CloudBenchUniforms {
     // and `sizes`), and in the sizes' w the sky's seed.
     public float4 sky_cover;
     public float4 sky_sizes;
+    // x: the sphere light's sweeps on from the light of the clouds past its rays'
+    // reach (modes/cloud_far.slang), none to leave that light out; yzw: unused.
+    public uint4 far_light;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).

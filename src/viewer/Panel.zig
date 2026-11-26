@@ -369,6 +369,11 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     }
     _ = c.ImGui_Checkbox("sphere light cut skips table", &bench.sphere_light_cut_skips_table);
     _ = c.ImGui_Checkbox("sphere light surface floor", &bench.sphere_light_surface_floor);
+    {
+        const sweeps_min: u32 = 0;
+        const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
+        _ = c.ImGui_SliderScalarEx("sphere light far sweeps", c.ImGuiDataType_U32, &bench.sphere_light_far_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    }
     if (c.ImGui_Button("reset cloud bench")) bench.* = .{};
 }
 

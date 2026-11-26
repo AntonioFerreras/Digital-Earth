@@ -67,6 +67,7 @@ pub const CloudBenchUniforms = extern struct {
     sky_far: [4]f32,
     sky_cover: [4]f32,
     sky_sizes: [4]f32,
+    far_light: [4]u32,
 };
 
 pub const SpherePoolUniforms = extern struct {

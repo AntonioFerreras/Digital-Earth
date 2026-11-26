@@ -222,6 +222,11 @@ pub const CloudBench = struct {
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 1000,
+    /// The sweeps of the whole cells on from the light of the clouds past that reach,
+    /// which the cells' light after the sweeps before gives off, through a field of
+    /// voxels as wide as the reach (shaders/modes/cloud_far.slang); none to leave that
+    /// light out, the rays seeing the clear sky past the reach.
+    sphere_light_far_sweeps: u32 = 0,
     /// The approximation's steps along the view, as a multiple of those its march would
     /// take at MARCH_STEP_VOXELS (modes/cloud_bench.slang): fewer leave the converged
     /// image as it is, the march being jittered, and add a little noise.
@@ -347,6 +352,7 @@ pub const CloudBench = struct {
             .sky_far = .{ @floatCast(bench.sky_near_m / metres_per_unit), @floatCast(bench.sky_far_m / metres_per_unit), @floatFromInt(bench.sky_far_spheres), 0 },
             .sky_cover = .{ @floatCast(bench.sky_coverage), @floatCast(bench.sky_patchiness), @floatCast(bench.sky_patch_m / bench.sky_tile_m), @floatFromInt(@backingInt(bench.sky_shapes)) },
             .sky_sizes = .{ @floatCast(bench.sky_size_min), @floatCast(@max(bench.sky_size_min, bench.sky_size_max)), @floatCast(bench.sky_size_power), @floatFromInt(bench.sky_seed) },
+            .far_light = .{ bench.sphere_light_far_sweeps, 0, 0, 0 },
         };
     }
 };
