@@ -141,11 +141,11 @@ pub const CloudBench = struct {
     /// frame that runs a sphere at a time costs by how many there are, and most of a
     /// sky's lie far off. One nearer than `sky_near_m` grows them all, and between the
     /// two the count falls evenly with the distance, its last sphere shrunk by what
-    /// part of a sphere the count leaves over, so that none comes or goes at once. All
-    /// of them at the default.
-    sky_near_m: f64 = 0,
-    sky_far_m: f64 = 0,
-    sky_far_spheres: u32 = sky_far_spheres_max,
+    /// part of a sphere the count leaves over, so that none comes or goes at once. With
+    /// `sky_far_spheres` at its most every cloud grows them all.
+    sky_near_m: f64 = 5000,
+    sky_far_m: f64 = 15000,
+    sky_far_spheres: u32 = 64,
     /// The approximation's light past the sun's single scattering, by Wrenninge, Kulla
     /// and Lundqvist 2013's octaves ("Oz: The Great and Volumetric"), which bake and
     /// solve nothing: at each step of the view each light is scattered `octaves` times
@@ -165,7 +165,7 @@ pub const CloudBench = struct {
     blue_noise: bool = true,
     /// Lights the approximation by the sphere light (shaders/clouds/sphere_graph.slang),
     /// its cells made and solved each frame, in place of the octaves.
-    sphere_light: bool = false,
+    sphere_light: bool = true,
     /// The sweeps of its solve, from nothing each frame, and the radius their weights
     /// take the sweep's eigenvalues to lie within.
     sphere_light_sweeps: u32 = 16,
@@ -176,7 +176,7 @@ pub const CloudBench = struct {
     /// How its march finds the optical depth towards the sun at each of its steps: by
     /// a walk through the bricks from the step, or from the bricks' sun depths, which
     /// rays a voxel apart make once a frame (shaders/modes/cloud_sun.slang).
-    sun_depth_read: SunDepthRead = .walk,
+    sun_depth_read: SunDepthRead = .rays,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
