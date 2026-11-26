@@ -84,3 +84,43 @@ a sun at the zenith leaves the lattice's turn about it to be chosen.
 - Osborne, Sannikov, Radiance Cascades, 2024; Freeman, Sannikov, Margel, Holographic
   Radiance Cascades, 2025.
 - Hillis, Steele, Data Parallel Algorithms, 1986.
+
+## Built: rays on this lattice
+
+After the note above: a loop along a ray needs no lattice turned to the sun. A thread
+to a ray walks it at whatever angle and carries the depth; what the angle costs is
+that the rays miss the voxels, so a brick holds its depths per ray and a step walks a
+short way to where they are held. It is `sun_depth_read = .rays`
+(`shaders/modes/cloud_sun.slang`), off by default.
+
+- Per cascade the rays lie a voxel apart on a plane across the sun, fixed in the
+  bench frame. A brick holds 16 by 16 depths, the rays that cover it.
+- `mark_sun_rays` marks the rays some brick reads; `trace_sun_rays` walks each from
+  the sun's end of the cascades and writes the depth so far at every brick of its
+  cascade it enters; `plane_sun_depths` moves each brick's depths to one plane.
+- A step walks from itself to its brick's plane, 14 voxels at most, and reads the
+  depth past it between four rays.
+
+The first form held each ray's depth from where the ray leaves the brick. With a sun
+7° up, two rays a voxel apart leave through a level face eight voxels apart, and the
+read between them drew lines along the bricks' level faces. On one plane across the
+sun the depths vary from ray to ray as a shadow does, and the lines are gone.
+
+Preset with the sphere light on, 1920x1080, RTX 4090, GPU timestamps, 200 frames, the
+one run of seven each that the desktop did not share the GPU with:
+
+| part, ms | walk | rays |
+| --- | --- | --- |
+| sun: mark | | 0.10 |
+| sun: rays | | 0.35 |
+| sun: planes | | 0.49 |
+| march | 32.6 | 6.6 |
+| frame | 74.4 | 48.6 |
+
+Against the walk at 64 frames, pixels of 2,073,600 off by more than 24 of 255: 12 in
+the preset view, 99 at sky time 120 s, none with the sun 44° up. They lie on far
+clouds' rims. The pools take 312 MB whether the setting is on or not.
+
+Not done: `light_bricks` still walks towards the sun from its nodes; the march's walk
+to the plane goes through the general brick walk, which a walk made for a reach of
+two bricks would shorten.

@@ -47,7 +47,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     blue_noise: bool = false,
     sphere_light: bool = false,
     sphere_light_direct: bool = false,
-    _: u27 = 0,
+    sun_rays: bool = false,
+    _: u26 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -92,6 +93,8 @@ pub const BrickMapUniforms = extern struct {
     edge: [4]f32,
     texel: [4]f32,
     corners: [brick_cascades_max][4]f32,
+    sun_across: [2][4]f32,
+    sun_corners: [brick_cascades_max][4]f32,
 };
 
 /// Field names are those of `assets.EarthMaps.Role`.

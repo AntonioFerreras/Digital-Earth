@@ -454,7 +454,7 @@ pub fn record(
             .far = frame.cloud_bench.sky_far[0..3].*,
         });
     } else try mode.spheres.place(shared.device, clouds.slice());
-    mode.bricks.follow(toBench(bench, frame.uniforms.camera_position));
+    mode.bricks.follow(toBench(bench, frame.uniforms.camera_position), frame.uniforms.sun_direction[0..3].*);
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
     try mode.spheres.make(run);
     try mode.bricks.build(run, mode.spheres.poolThreads());
@@ -467,6 +467,7 @@ pub fn record(
         const graph = &mode.graph.?;
         try graph.build(run, mode.spheres.poolThreads(), frame.cloud_bench.march[1]);
         try graph.solve(run, mode.spheres.poolThreads(), @intFromFloat(frame.cloud_bench.march[2]), frame.cloud_bench.march[3]);
+        if (flags.sun and flags.sun_rays and mode.spheres.poolThreads() > 0) try mode.bricks.sunDepths(run);
         if (!flags.sphere_light_direct and mode.spheres.poolThreads() > 0) try graph.lightBricks(run, mode.bricks.arguments);
     }
 

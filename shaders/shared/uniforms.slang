@@ -90,6 +90,9 @@ public static const uint CLOUD_BENCH_SPHERE_LIGHT = 1u << 3;
 // The approximation reads the sphere light from the spheres at each of its steps, not
 // from the bricks.
 public static const uint CLOUD_BENCH_SPHERE_LIGHT_DIRECT = 1u << 4;
+// The sphere light's march reads the optical depth towards the sun from the bricks'
+// sun depths (modes/cloud_sun.slang), not by a walk from each of its steps.
+public static const uint CLOUD_BENCH_SUN_RAYS = 1u << 5;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
@@ -173,7 +176,7 @@ public struct BrickMapUniforms {
     // has room for; w: the pool's bricks along its x and its y.
     public uint4 size;
     // x: the words the spheres' lists have room for; y: the cells that may list any;
-    // zw: unused.
+    // z: the sun's rays along each axis of a cascade's lattice of them; w: unused.
     public uint4 lists;
     // x: the edge of the first cascade's bricks, bench units, each further cascade's
     // twice the one before's; yzw: unused.
@@ -182,6 +185,12 @@ public struct BrickMapUniforms {
     public float4 texel;
     // Per cascade, xyz: its lowest corner in the bench frame; w: unused.
     public float4 corners[BRICK_CASCADES_MAX];
+    // xyz: the two unit directions across the sun's that the lattices of its rays lie
+    // along; w: unused.
+    public float4 sun_across[2];
+    // Per cascade, xy: where its lowest corner lies in its lattice of the sun's rays,
+    // in rays from the lattice's first; zw: unused.
+    public float4 sun_corners[BRICK_CASCADES_MAX];
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;

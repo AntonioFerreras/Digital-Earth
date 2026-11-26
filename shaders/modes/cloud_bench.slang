@@ -261,10 +261,10 @@ interface IViewMarch
     bool active();
     // The optical depth it has attenuated by so far, with which its steps lengthen.
     float depth();
-    // A step of length `dt` at `position`, of extinction `extinction` > 0, where the
-    // bricks hold the sphere light `baked`.
+    // A step of length `dt` at `position`, of extinction `extinction` > 0, in the
+    // stretch `walk` is at.
     [mutating]
-    void step(float3 position, float extinction, float dt, float4 baked, inout Rng rng);
+    void step(BrickWalk walk, float3 position, float extinction, float dt, inout Rng rng);
 };
 
 // The approximation's march. The octaves take the sky's light to reach a point along
@@ -312,7 +312,7 @@ struct ViewMarch : IViewMarch
     }
 
     [mutating]
-    void step(float3 position, float extinction, float dt, float4 baked, inout Rng rng)
+    void step(BrickWalk walk, float3 position, float extinction, float dt, inout Rng rng)
     {
         float step_depth = extinction * dt;
         float weight = extinction * transmittance * step_integral(step_depth) * dt;
@@ -370,7 +370,7 @@ void march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float p
                 density = walk.density(position);
             }
             if (density > 0.0)
-                march.step(position, extinction * density, dt, walk.light(position), rng);
+                march.step(walk, position, extinction * density, dt, rng);
             t += dt;
         }
     }
@@ -397,7 +397,8 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
 // through the rescaled medium, whose extinction is `share` of the cloud's, scatters
 // isotropically there and fades through it on its way to the view; the solve's
 // fluence scatters and fades as that beam does; the forward series fades through the
-// whole extinction. The fluence is the bricks', or with
+// whole extinction. The depth towards the sun is walked from each step, or with
+// CLOUD_BENCH_SUN_RAYS read from the bricks' sun depths. The fluence is the bricks', or with
 // CLOUD_BENCH_SPHERE_LIGHT_DIRECT read from the spheres at the step itself.
 struct LightMarch : IViewMarch
 {
@@ -405,6 +406,7 @@ struct LightMarch : IViewMarch
     Light light;
     bool sun_shines;
     bool direct;
+    bool sun_rays;
     // Of the cosine between the sun's light and the view's: `forward_single` and
     // `forward_angle`.
     float single_phase;
@@ -424,6 +426,7 @@ struct LightMarch : IViewMarch
         light = Light();
         sun_shines = any(light.sun > 0.0);
         direct = (bench.options.z & CLOUD_BENCH_SPHERE_LIGHT_DIRECT) != 0;
+        sun_rays = (bench.options.z & CLOUD_BENCH_SUN_RAYS) != 0;
         float cos_theta = dot(dir, light.sun_direction);
         single_phase = forward_single(cos_theta);
         series_angle = forward_angle(cos_theta);
@@ -451,15 +454,17 @@ struct LightMarch : IViewMarch
     }
 
     [mutating]
-    void step(float3 position, float extinction, float dt, float4 baked, inout Rng rng)
+    void step(BrickWalk walk, float3 position, float extinction, float dt, inout Rng rng)
     {
         float step_depth = share * extinction * dt;
         float rescaled = share * extinction * transmittance * step_integral(step_depth) * dt / (4.0 * PI);
         float2 offsets = rng.next4().xy;
         float full = bench_extinction();
         // The optical depth towards the sun, as far as the series tells depths apart.
-        float towards = sun_shines ? brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.x) : 0.0;
-        float4 fluence = baked;
+        float towards = 0.0;
+        if (sun_shines)
+            towards = sun_rays ? walk.sun_depth(position, full, SERIES_DEPTH_MAX, offsets.x) : brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.x);
+        float4 fluence = walk.light(position);
         if (direct)
         {
             float4 gradient[3];

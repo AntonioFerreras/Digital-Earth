@@ -33,11 +33,25 @@ public Texture3D<float> brick_voxels;
 // axis from a brick's lowest corner to its highest: x the sun's fluence per unit of
 // its irradiance, yzw the sky's.
 public Texture3D<float4> brick_light;
+// The sun's rays (modes/cloud_sun.slang): per cascade a lattice of lines along the
+// sun's direction, a voxel of the cascade apart on a plane across it, fixed in the
+// bench frame. A slot holds its brick's sun depths, SUN_SAMPLES rays an axis that
+// cover the brick as the sun sees it: per ray, the optical depth from the brick's sun
+// plane, the plane across the sun's direction through its corner nearest the sun, on
+// to the sun. On one plane the depths vary from ray to ray as a shadow does, and a
+// point reads between them.
+public Texture3D<float> brick_sun;
+// Per slot, the first of its brick's rays along each axis of the lattice, x in the
+// low half and y in the high.
+public StructuredBuffer<uint> brick_sun_first;
 
 public static const uint BRICK_VOXELS = 8;
 public static const uint BRICK_SAMPLES = BRICK_VOXELS + 1;
 public static const uint GROUP_BRICKS = 8;
 public static const uint LIGHT_SAMPLES = 3;
+// A brick spans 8 sqrt(3) voxels across the sun at most, less than 14, so its
+// points lie between 15 rays, which are 16 once the first is rounded down.
+public static const uint SUN_SAMPLES = 16;
 // A cloud's surface may cross the brick.
 public static const uint BRICK_SURFACE = 1u << 0;
 // The brick is all cloud: it lies inside a sphere whatever the billows do, or its
@@ -84,6 +98,41 @@ public uint3 light_texel(uint slot)
     return LIGHT_SAMPLES * slot_place(slot);
 }
 
+// A slot's first texel in the sun depths' pool.
+public uint3 sun_texel(uint slot)
+{
+    uint3 place = slot_place(slot);
+    return uint3(SUN_SAMPLES * place.xy, place.z);
+}
+
+// The first of a slot's rays, of what `brick_sun_first` holds for it.
+public uint2 sun_first(uint packed)
+{
+    return uint2(packed & 0xffff, packed >> 16);
+}
+
+// Where `pos` lies in `cascade`'s lattice of the sun's rays, in rays.
+public float2 sun_ray(uint cascade, float3 pos)
+{
+    float3 from = pos - bricks.corners[cascade].xyz;
+    float2 across = float2(dot(from, bricks.sun_across[0].xyz), dot(from, bricks.sun_across[1].xyz));
+    return across * (float(BRICK_VOXELS) / brick_edge(cascade)) + bricks.sun_corners[cascade].xy;
+}
+
+// How far along the unit `sun` from `pos` the sun plane of the brick of edge `edge`
+// at `low` lies.
+public float sun_plane(float3 pos, float3 sun, float3 low, float edge)
+{
+    return dot(low + select(sun > 0.0, float3(edge), float3(0.0)) - pos, sun);
+}
+
+// A point of the line that is `ray` of `cascade`'s lattice.
+public float3 sun_ray_point(uint cascade, float2 ray)
+{
+    float2 across = (ray - bricks.sun_corners[cascade].xy) * (brick_edge(cascade) / float(BRICK_VOXELS));
+    return bricks.corners[cascade].xyz + across.x * bricks.sun_across[0].xyz + across.y * bricks.sun_across[1].xyz;
+}
+
 bool cascade_holds(uint cascade, float3 pos)
 {
     float3 local = pos - bricks.corners[cascade].xyz;
@@ -102,15 +151,16 @@ public uint cascade_of(float3 pos, uint near)
     return cascade;
 }
 
-// Where the ray leaves the box it is in.
-float box_exit(float3 pos, float3 dir, float3 inverse, float3 low, float3 high)
+// Where the ray leaves the box it is in; from outside it, where the ray first crosses
+// a plane of the faces it heads for.
+public float box_exit(float3 pos, float3 dir, float3 inverse, float3 low, float3 high)
 {
     float3 t = select(crosses(dir), (select(dir > 0.0, high, low) - pos) * inverse, float3(FLOAT_MAX));
     return min(min(t.x, t.y), t.z);
 }
 
 // Where the ray enters the box, or FLOAT_MAX for a miss.
-float box_entry(float3 pos, float3 dir, float3 inverse, float3 low, float3 high)
+public float box_entry(float3 pos, float3 dir, float3 inverse, float3 low, float3 high)
 {
     float3 a = (low - pos) * inverse;
     float3 b = (high - pos) * inverse;
@@ -312,31 +362,57 @@ public struct BrickWalk
         float root = brick_voxels.SampleLevel(linear_clamp, texel * bricks.texel.xyz, 0.0);
         return root * root;
     }
+
+    // The optical depth of the stretch, not air, as far as `reach` along the ray, at
+    // `extinction` per unit density, after a depth of `before`: by steps of a voxel
+    // that lengthen as `march_steps` has them, each read `offset` of its length along;
+    // and once a step would be as long as a brick, by the brick's mean density with
+    // no voxel read.
+    public float optical_depth(float reach, float extinction, float before, float offset)
+    {
+        float span = min(stop, reach) - start;
+        if (solid() || STEP_MAJORANT_DEPTH * (1.0 + before) >= extinction * brick_edge(cascade))
+            return extinction * mean() * span;
+        uint count;
+        float dt;
+        march_steps(span, extinction, voxel(), FLOAT_MAX, before, 1.0, count, dt);
+        float depth = 0.0;
+        for (uint i = 0; i < count; i++)
+            depth += extinction * density(pos + (start + (float(i) + offset) * dt) * dir) * dt;
+        return depth;
+    }
+
+    // The optical depth from `at`, a point of a stretch that is not air, to the sun,
+    // at `extinction` per unit density, or a value past `depth_max` once it exceeds
+    // it: walked as far as the brick's sun plane, each step read `offset` of its
+    // length along, and past it by the brick's sun depths; the walk's alone where the
+    // brick has no slot.
+    public float sun_depth(float3 at, float extinction, float depth_max, float offset)
+    {
+        float3 sun = frame.sun_direction.xyz;
+        float depth = brick_optical_depth(at, sun, cascade, extinction, sun_plane(at, sun, low, brick_edge(cascade)), depth_max, offset);
+        uint slot = word >> BRICK_SLOT_SHIFT;
+        if (slot == 0 || depth > depth_max)
+            return depth;
+        // A point on the brick's edge may round to just outside its rays.
+        float2 within = clamp(sun_ray(cascade, at) - float2(sun_first(brick_sun_first[slot - 1])), 0.0, float(SUN_SAMPLES - 1));
+        uint side = bricks.size.w;
+        float3 texels = float3(SUN_SAMPLES * side, SUN_SAMPLES * side, bricks.size.z / (side * side));
+        return depth + brick_sun.SampleLevel(linear_clamp, (float3(sun_texel(slot - 1)) + float3(0.5 + within, 0.5)) / texels, 0.0);
+    }
 };
 
 // The optical depth from `pos`, near cascade `near`, along `dir` as far as `reach` or
 // to where the ray leaves the cascades, at `extinction` per unit density, or a value
-// past `depth_max` once it exceeds it: by steps of a voxel that lengthen as
-// `march_steps` has them, each read `offset` of its length along; and once a step
-// would be as long as a brick, by the bricks' mean densities with no voxel read.
+// past `depth_max` once it exceeds it: its stretches' `optical_depth`, each read
+// `offset` along its steps.
 public float brick_optical_depth(float3 pos, float3 dir, uint near, float extinction, float reach, float depth_max, float offset)
 {
     float depth = 0.0;
     for (BrickWalk walk = BrickWalk(pos, dir, 0.0, near); walk.active() && walk.start < reach && depth <= depth_max; walk.advance())
     {
-        if (walk.air())
-            continue;
-        float span = min(walk.stop, reach) - walk.start;
-        if (walk.solid() || STEP_MAJORANT_DEPTH * (1.0 + depth) >= extinction * brick_edge(walk.cascade))
-        {
-            depth += extinction * walk.mean() * span;
-            continue;
-        }
-        uint count;
-        float dt;
-        march_steps(span, extinction, walk.voxel(), FLOAT_MAX, depth, 1.0, count, dt);
-        for (uint i = 0; i < count; i++)
-            depth += extinction * walk.density(pos + (walk.start + (float(i) + offset) * dt) * dir) * dt;
+        if (!walk.air())
+            depth += walk.optical_depth(reach, extinction, depth, offset);
     }
     return depth;
 }

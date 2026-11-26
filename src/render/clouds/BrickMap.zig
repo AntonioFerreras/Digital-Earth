@@ -28,6 +28,14 @@ arguments: gpu.Buffer,
 voxels: gpu.Texture,
 /// The sphere light at the slots' bricks (shaders/modes/cloud_light.slang).
 light: gpu.Texture,
+/// The slots' bricks' sun depths, those where the rays leave the bricks, the first ray
+/// of each brick, and the rays that are read (shaders/modes/cloud_sun.slang).
+sun: gpu.Texture,
+sun_leaving: gpu.Texture,
+sun_first: gpu.Buffer,
+sun_rays: gpu.Texture,
+/// The kernels that make the sun depths, in `sun_steps`' order.
+sun_kernels: [sun_steps.len]CloudBench.Kernel,
 /// The kernels that make the bricks, in `steps`' order.
 kernels: [steps.len]CloudBench.Kernel,
 
@@ -37,8 +45,20 @@ const group_bricks = 8;
 const list_levels = 4;
 const group_row = 1 << 10;
 pub const brick_spheres_max = 512;
-/// LIGHT_SAMPLES in shaders/clouds/brick_map.slang.
+/// LIGHT_SAMPLES and SUN_SAMPLES in shaders/clouds/brick_map.slang.
 const light_samples = 3;
+const sun_samples = 16;
+/// The rays past a cascade's box on each side of its lattice: those a brick at the
+/// box's edge reads beside it, and one for the rounding down of the first.
+const sun_ray_margin = 3;
+
+/// shaders/modes/cloud_sun.slang's entries in the order they run, a group to a slot
+/// of the pool or a thread to a ray of a cascade's lattice.
+const sun_steps = [_]struct { entry: [*:0]const u8, over: enum { slots, rays }, lap: []const u8 }{
+    .{ .entry = "mark_sun_rays", .over = .slots, .lap = "sun: mark" },
+    .{ .entry = "trace_sun_rays", .over = .rays, .lap = "sun: rays" },
+    .{ .entry = "plane_sun_depths", .over = .slots, .lap = "sun: planes" },
+};
 
 comptime {
     assert(1 << (list_levels - 1) == group_bricks);
@@ -95,6 +115,12 @@ pub const Global = enum {
     brick_voxels_target,
     brick_light,
     brick_light_target,
+    brick_sun,
+    brick_sun_target,
+    brick_sun_leaving_target,
+    brick_sun_first,
+    brick_sun_first_target,
+    sun_rays_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -148,6 +174,32 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .label = "cloud brick light",
     });
     errdefer light.deinit();
+    const sun = try initSunDepths(device, settings, "cloud brick sun depths");
+    errdefer sun.deinit();
+    const sun_leaving = try initSunDepths(device, settings, "cloud brick sun depths, leaving");
+    errdefer sun_leaving.deinit();
+    const sun_first = try initBuffer(device, slot_count, .{}, "cloud brick sun rays' firsts");
+    errdefer sun_first.deinit();
+    // A cascade's box spans its voxels times the root of three across the sun at most.
+    const box_rays: u32 = @intFromFloat(@ceil(@as(f64, @floatFromInt(settings.bricks * (brick_samples - 1))) * @sqrt(3.0)));
+    const ray_side = std.mem.alignForward(u32, box_rays + 2 * sun_ray_margin, 8);
+    const sun_rays: gpu.Texture = try .init(device, .{
+        .kind = .@"2d_array",
+        .format = .r16_float,
+        .width = ray_side,
+        .height = ray_side,
+        .depth_or_layers = settings.cascades,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud sun rays",
+    });
+    errdefer sun_rays.deinit();
+    var sun_kernels: [sun_steps.len]CloudBench.Kernel = undefined;
+    var sun_compiled: usize = 0;
+    errdefer for (sun_kernels[0..sun_compiled]) |kernel| kernel.deinit();
+    for (&sun_kernels, sun_steps) |*kernel, step| {
+        kernel.* = try .init(device, "modes/cloud_sun", step.entry, &.{});
+        sun_compiled += 1;
+    }
     var kernels: [steps.len]CloudBench.Kernel = undefined;
     var compiled: usize = 0;
     errdefer for (kernels[0..compiled]) |kernel| kernel.deinit();
@@ -158,7 +210,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
     return .{
         .shared = .{
             .size = .{ settings.bricks, settings.cascades, slot_count, settings.pool_side },
-            .lists = .{ settings.list_words, listedCells(settings.list_words), 0, 0 },
+            .lists = .{ settings.list_words, listedCells(settings.list_words), ray_side, 0 },
             .edge = .{ settings.edge, 0, 0, 0 },
             .texel = .{
                 1 / @as(f32, @floatFromInt(voxels.desc.width)),
@@ -167,6 +219,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
                 0,
             },
             .corners = @splat(@splat(0)),
+            .sun_across = @splat(@splat(0)),
+            .sun_corners = @splat(@splat(0)),
         },
         .table = table,
         .groups = groups,
@@ -179,6 +233,11 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .arguments = arguments,
         .voxels = voxels,
         .light = light,
+        .sun = sun,
+        .sun_leaving = sun_leaving,
+        .sun_first = sun_first,
+        .sun_rays = sun_rays,
+        .sun_kernels = sun_kernels,
         .kernels = kernels,
     };
 }
@@ -202,6 +261,19 @@ fn listCells(bricks: u32, cascades: u32) u64 {
     return cells;
 }
 
+/// A pool of SUN_SAMPLES by SUN_SAMPLES depths a slot.
+fn initSunDepths(device: gpu.Device, settings: Settings, label: [*:0]const u8) gpu.Error!gpu.Texture {
+    return .init(device, .{
+        .kind = .@"3d",
+        .format = .r16_float,
+        .width = settings.pool_side * sun_samples,
+        .height = settings.pool_side * sun_samples,
+        .depth_or_layers = settings.pool_depth,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = label,
+    });
+}
+
 fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_arguments: bool = false, copy_source: bool = false }, label: [*:0]const u8) gpu.Error!gpu.Buffer {
     return .init(device, .{
         .size = elements * @sizeOf(u32),
@@ -214,6 +286,11 @@ fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_argume
 
 pub fn deinit(map: BrickMap) void {
     for (map.kernels) |kernel| kernel.deinit();
+    for (map.sun_kernels) |kernel| kernel.deinit();
+    map.sun_rays.deinit();
+    map.sun_first.deinit();
+    map.sun_leaving.deinit();
+    map.sun.deinit();
     map.light.deinit();
     map.voxels.deinit();
     map.arguments.deinit();
@@ -229,14 +306,50 @@ pub fn deinit(map: BrickMap) void {
 
 /// Centres every cascade on `camera`, two groups of bricks at a time, so that its
 /// voxels stay where they are while the camera moves within a group and its box is
-/// made of whole groups of the next cascade, which lies about it.
-pub fn follow(map: *BrickMap, camera: [3]f32) void {
+/// made of whole groups of the next cascade, which lies about it. Each cascade's
+/// lattice of the rays of the sun, which lies towards the unit `sun`, has a ray pass
+/// through the bench frame's origin, so that the rays too stay where they are, and
+/// starts `sun_ray_margin` rays before the box.
+pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32) void {
     const half: f32 = @floatFromInt(map.shared.size[0] / 2);
-    for (map.shared.corners[0..map.shared.size[1]], 0..) |*corner, cascade| {
+    // The first direction is across the sun's and the axis the sun's lies least along.
+    var least: usize = 0;
+    for (sun, 0..) |along, axis| {
+        if (@abs(along) < @abs(sun[least])) least = axis;
+    }
+    var axis: [3]f64 = @splat(0);
+    axis[least] = 1;
+    const towards: [3]f64 = .{ sun[0], sun[1], sun[2] };
+    const across: [2][3]f64 = across: {
+        const first = normalized(cross(towards, axis));
+        break :across .{ first, cross(towards, first) };
+    };
+    for (&map.shared.sun_across, across) |*shared, direction| shared.* = .{ @floatCast(direction[0]), @floatCast(direction[1]), @floatCast(direction[2]), 0 };
+    const box_voxels: f64 = @floatFromInt(map.shared.size[0] * (brick_samples - 1));
+    for (map.shared.corners[0..map.shared.size[1]], map.shared.sun_corners[0..map.shared.size[1]], 0..) |*corner, *sun_corner, cascade| {
         const edge = map.shared.edge[0] * @as(f32, @floatFromInt(@as(u32, 1) << @intCast(cascade)));
         const snap = 2 * group_bricks * edge;
         for (corner[0..3], camera) |*lowest, at| lowest.* = @floor(at / snap) * snap - half * edge;
+        const voxel = @as(f64, edge) / (brick_samples - 1);
+        for (sun_corner[0..2], across) |*in_lattice, direction| {
+            var at: f64 = 0;
+            var lowest: f64 = 0;
+            for (corner[0..3], direction) |c, d| {
+                at += c * d / voxel;
+                lowest += @min(d, 0) * box_voxels;
+            }
+            in_lattice.* = @floatCast(at - (@floor(at + lowest) - sun_ray_margin));
+        }
     }
+}
+
+fn cross(a: [3]f64, b: [3]f64) [3]f64 {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
+fn normalized(v: [3]f64) [3]f64 {
+    const length = @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    return .{ v[0] / length, v[1] / length, v[2] / length };
 }
 
 /// Makes the bricks of the spheres in the pool's first `pool_threads` places.
@@ -251,6 +364,18 @@ pub fn build(map: *const BrickMap, run: CloudBench.Run, pool_threads: u32) gpu.E
             .slots => try run.dispatchIndirect(kernel, map.arguments, 0),
         }
         if (step.lap) |name| try run.lap(name);
+    }
+}
+
+/// Makes the sun depths of the bricks `build` made.
+pub fn sunDepths(map: *const BrickMap, run: CloudBench.Run) gpu.Error!void {
+    const rays = map.shared.lists[2];
+    for (map.sun_kernels, sun_steps) |kernel, step| {
+        switch (step.over) {
+            .slots => try run.dispatchIndirect(kernel, map.arguments, 0),
+            .rays => try run.dispatch(kernel, kernel.groups(.{ rays, rays, map.shared.size[1] })),
+        }
+        try run.lap(step.lap);
     }
 }
 
@@ -287,5 +412,9 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .brick_arguments => .{ .buffer = map.arguments },
         .brick_voxels, .brick_voxels_target => .{ .texture = map.voxels },
         .brick_light, .brick_light_target => .{ .texture = map.light },
+        .brick_sun, .brick_sun_target => .{ .texture = map.sun },
+        .brick_sun_leaving_target => .{ .texture = map.sun_leaving },
+        .brick_sun_first, .brick_sun_first_target => .{ .buffer = map.sun_first },
+        .sun_rays_target => .{ .texture = map.sun_rays },
     };
 }

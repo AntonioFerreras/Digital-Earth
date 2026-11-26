@@ -173,6 +173,10 @@ pub const CloudBench = struct {
     /// Where the approximation's march reads it: from the bricks, which hold it at a
     /// few points each, or from the spheres at every step, which is slower and exact.
     sphere_light_read: SphereLightRead = .bricks,
+    /// How its march finds the optical depth towards the sun at each of its steps: by
+    /// a walk through the bricks from the step, or from the bricks' sun depths, which
+    /// rays a voxel apart make once a frame (shaders/modes/cloud_sun.slang).
+    sun_depth_read: SunDepthRead = .walk,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 2000,
@@ -198,6 +202,7 @@ pub const CloudBench = struct {
     /// `sky_side` at most: the square's clouds fill the sphere pool's blocks
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const SphereLightRead = enum(u8) { bricks, spheres };
+    pub const SunDepthRead = enum(u8) { walk, rays };
     pub const sky_side_max = 45;
     /// `sky_far_spheres` at most: all a cloud grows (clouds/Spheres.zig's
     /// `cloud_spheres_max`).
@@ -277,7 +282,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays };
         return .{
             .medium = .{ @floatCast(bench.extinction), 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
