@@ -93,6 +93,8 @@ public static const uint CLOUD_BENCH_SPHERE_LIGHT_DIRECT = 1u << 4;
 // The sphere light's march reads the optical depth towards the sun from the bricks'
 // sun depths (modes/cloud_sun.slang), not by a walk from each of its steps.
 public static const uint CLOUD_BENCH_SUN_RAYS = 1u << 5;
+// The sun's table corrects the sphere light of whole spheres alone, not of cut ones.
+public static const uint CLOUD_BENCH_CUT_SKIPS_TABLE = 1u << 7;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {

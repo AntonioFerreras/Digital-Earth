@@ -212,6 +212,9 @@ pub const CloudBench = struct {
     /// The sweeps of the cut cells and the whole ones about them, unweighted, on from
     /// the solve of every sphere's whole cell.
     sphere_light_cut_sweeps: u32 = 4,
+    /// Whether the sun's table leaves a cut sphere's light as its cells solve it: the
+    /// table was fitted to the errors of whole cells, which cut ones do not make.
+    sphere_light_cut_skips_table: bool = false,
     /// How far a ray from a cell's exposed surface is followed to the cell it takes
     /// light from; past it the ray sees the sky.
     sphere_light_reach_m: f64 = 1000,
@@ -322,7 +325,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table };
         return .{
             .medium = .{ @floatCast(bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,

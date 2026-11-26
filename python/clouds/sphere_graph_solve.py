@@ -458,13 +458,14 @@ def solve(geo: dict, sweeps: int) -> tuple[np.ndarray, np.ndarray]:
     return u, leaving
 
 
-def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray, chunk: int = 4000) -> tuple[np.ndarray, np.ndarray]:
+def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray, chunk: int = 4000) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The sun's fluence at `points` and its derivative along `direction`, blended across the spheres within a
     transport mean free path of the nearest, each read no farther out than SNAP_RADIUS of its radius, and a cut
-    sphere's over its cells within two of the nearest site."""
+    sphere's over its cells within two of the nearest site; and the share of each point's blend that whole spheres
+    give, all the sun's table corrects where the config's sphere_light_cut_skips_table is set."""
     transport, spheres, first, each, valid, sites = geo["transport"], geo["spheres"], geo["first"], geo["each"], geo["valid"], geo["sites"]
     held = np.nonzero(geo["holds"])[0]
-    value, slope = np.zeros(len(points)), np.zeros(len(points))
+    value, slope, whole = np.zeros(len(points)), np.zeros(len(points)), np.zeros(len(points))
     for start in range(0, len(points), chunk):
         pos = points[start : start + chunk]
         d = pos[:, None, :] - spheres[None, held, :3]
@@ -472,11 +473,13 @@ def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray
         gap = rho - spheres[held, 3]
         outer = np.maximum(1.0 - (gap - gap.min(1)[:, None]) * transport, 0.0) ** 2
         at = spheres[None, held, :3] + d * np.minimum(1.0, SNAP_RADIUS * spheres[held, 3] / np.maximum(rho, 1e-30))[:, :, None]
-        total_value, total_slope = np.zeros(len(pos)), np.zeros(len(pos))
+        total_value, total_slope, total_whole = np.zeros(len(pos)), np.zeros(len(pos)), np.zeros(len(pos))
         for column, i in enumerate(held):
             near = np.nonzero(outer[:, column] > 0.0)[0]
             if not len(near):
                 continue
+            if each[i] == 1:
+                total_whole[near] += outer[near, column]
             cells = np.arange(first[i], first[i] + each[i])[valid[first[i] : first[i] + each[i]]]
             here = at[near, column]
             if len(cells) == 1:
@@ -495,7 +498,8 @@ def evaluate(geo: dict, u: np.ndarray, points: np.ndarray, direction: np.ndarray
                 total_slope[near[used]] += weight * ((gradients @ direction) @ u[cell])
         value[start : start + chunk] = total_value / outer.sum(1)
         slope[start : start + chunk] = total_slope / outer.sum(1)
-    return value, slope
+        whole[start : start + chunk] = total_whole / outer.sum(1)
+    return value, slope, whole
 
 def operators(inverse, deposit, faces, exchanges, exposed) -> tuple:
     """A sweep of the sun's numbers as z -> T z + c, z the cells' coefficients and then the light leaving each, given

@@ -118,12 +118,14 @@ float4 cut_fluence(uint2 cells, float3 pos, float transport, out float4 gradient
 // one's, by the square of what is left of that path, each read at `pos` or at its
 // surface where `pos` is outside it: the diffusion's fluence varies no faster, and two
 // spheres' fields differ where their surfaces meet. The slopes blend, as the blend's
-// own slope is not the field's. A cut sphere is read by `cut_fluence`. The spheres
-// are those the cells that hold `brick` of `cascade` list.
-public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transport, out float4 gradient[3])
+// own slope is not the field's. A cut sphere is read by `cut_fluence`; `whole` is the
+// share of the blend that whole spheres give. The spheres are those the cells that
+// hold `brick` of `cascade` list.
+public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transport, out float4 gradient[3], out float whole)
 {
     for (uint axis = 0; axis < 3; axis++)
         gradient[axis] = 0.0;
+    whole = 1.0;
     uint lists[LIST_LEVELS];
     float least_gap = FLOAT_MAX;
     for (uint level = 0; level < LIST_LEVELS; level++)
@@ -143,6 +145,7 @@ public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transpo
         return 0.0;
     float4 fluence = 0.0;
     float weights = 0.0;
+    float whole_weights = 0.0;
     for (uint level = 0; level < LIST_LEVELS; level++)
     {
         uint listed = list_spheres[lists[level]];
@@ -163,37 +166,42 @@ public float4 graph_fluence(float3 pos, uint cascade, uint3 brick, float transpo
             for (uint axis = 0; axis < 3; axis++)
                 gradient[axis] += weight * sphere_gradient[axis];
             weights += weight;
+            if (cells.y == 0)
+                whole_weights += weight;
         }
     }
     for (uint axis = 0; axis < 3; axis++)
         gradient[axis] /= weights;
+    whole = whole_weights / weights;
     return fluence / weights;
 }
 
 // `graph_fluence` at `pos` by the brick that holds it, found from `near`, a cascade
 // taken to be near it.
-public float4 graph_fluence(float3 pos, uint near, float transport, out float4 gradient[3])
+public float4 graph_fluence(float3 pos, uint near, float transport, out float4 gradient[3], out float whole)
 {
     uint cascade = cascade_of(pos, near);
     if (cascade >= bricks.size.y)
     {
         for (uint axis = 0; axis < 3; axis++)
             gradient[axis] = 0.0;
+        whole = 1.0;
         return 0.0;
     }
     uint3 brick = min(uint3((pos - bricks.corners[cascade].xyz) / brick_edge(cascade)), bricks.size.x - 1);
-    return graph_fluence(pos, cascade, brick, transport, gradient);
+    return graph_fluence(pos, cascade, brick, transport, gradient, whole);
 }
 
 // The sun's fluence at a point with the table's correction, and the sky's: what the
 // view scatters of the solve's `fluence` there, of slopes `gradient`, where the
 // optical depths of cloud towards the sun along `sun` and on past the point are
-// `depths`.
-public float4 corrected_fluence(float4 fluence, float4 gradient[3], float3 sun, float2 depths, float transport)
+// `depths`. The table corrects the share `tabled` of the fluence, the whole spheres'
+// where CLOUD_BENCH_CUT_SKIPS_TABLE leaves the cut ones' alone.
+public float4 corrected_fluence(float4 fluence, float4 gradient[3], float3 sun, float2 depths, float transport, float tabled)
 {
     float share = 1.0 - cloud_phase_mean_cosine(true);
     float slope = -dot(float3(gradient[0].x, gradient[1].x, gradient[2].x), sun);
-    fluence.x += sun_correction(share * depths.x, share * depths.y, fluence.x, slope / transport);
+    fluence.x += tabled * sun_correction(share * depths.x, share * depths.y, fluence.x, slope / transport);
     return max(fluence, 0.0);
 }
 

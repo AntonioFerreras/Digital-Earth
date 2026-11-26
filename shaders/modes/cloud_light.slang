@@ -357,7 +357,8 @@ void light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     float3 pos = bricks.corners[cascade].xyz + (float3(brick) + float3(node) / float(LIGHT_SAMPLES - 1)) * brick_edge(cascade);
     float transport = graph_transport();
     float4 gradient[3];
-    float4 fluence = graph_fluence(pos, cascade, brick, transport, gradient);
+    float whole;
+    float4 fluence = graph_fluence(pos, cascade, brick, transport, gradient, whole);
     float3 sun = frame.sun_direction.xyz;
     float2 depths = 0.0;
     if ((bench.options.z & CLOUD_BENCH_SUN) != 0)
@@ -365,7 +366,8 @@ void light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
         float full = bench.medium.x * bench.origin.w;
         depths = float2(brick_optical_depth(pos, sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5), brick_optical_depth(pos, -sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5));
     }
-    brick_light_target[light_texel(slot) + node] = corrected_fluence(fluence, gradient, sun, depths, transport);
+    float tabled = (bench.options.z & CLOUD_BENCH_CUT_SKIPS_TABLE) != 0 ? whole : 1.0;
+    brick_light_target[light_texel(slot) + node] = corrected_fluence(fluence, gradient, sun, depths, transport, tabled);
 }
 
 // Texel `thread` of `graph_series`: the forward series from its second term on, the

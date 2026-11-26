@@ -50,7 +50,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     sun_rays: bool = false,
     /// Read by the host alone: clouds/BrickMap.zig's cascades lie over the view.
     view_cascades: bool = false,
-    _: u25 = 0,
+    sphere_light_cut_skips_table: bool = false,
+    _: u24 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {

@@ -468,9 +468,10 @@ struct LightMarch : IViewMarch
         if (direct)
         {
             float4 gradient[3];
-            fluence = graph_fluence(position, cascade, transport, gradient);
+            float whole;
+            fluence = graph_fluence(position, cascade, transport, gradient, whole);
             float past = sun_shines ? brick_optical_depth(position, -light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.y) : 0.0;
-            fluence = corrected_fluence(fluence, gradient, light.sun_direction, float2(towards, past), transport);
+            fluence = corrected_fluence(fluence, gradient, light.sun_direction, float2(towards, past), transport, (bench.options.z & CLOUD_BENCH_CUT_SKIPS_TABLE) != 0 ? whole : 1.0);
         }
         if (sun_shines)
         {

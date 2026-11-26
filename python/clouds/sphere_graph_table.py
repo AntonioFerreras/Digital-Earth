@@ -269,7 +269,7 @@ def samples(through: bool, cloud: dict) -> dict:
     spheres, sun, transport, points = cloud["spheres"], cloud["sun"], cloud["transport"], cloud["points"]
     geo = graph.build(spheres, transport, sun, through)
     u, _ = graph.solve(geo, SWEEPS)
-    value, slope = graph.evaluate(geo, u, points, -sun)
+    value, slope, _ = graph.evaluate(geo, u, points, -sun)
     towards = transport * chords(points, spheres, sun)
     past = transport * chords(points, spheres, -sun)
     return dict(inputs=np.stack([towards, past, value, slope / transport], 1), truth=cloud["fluence"] - np.exp(-towards))
