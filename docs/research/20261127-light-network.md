@@ -301,6 +301,15 @@ distances under 0.6 and 2.7 ms, the lists and the writes 1.2 and 1.9 ms.
   view and 6% less 3 km on, with K 2 none and 2.5%, medians of eight runs each beside
   the fill as it is, another program on the GPU throughout. A thread that stops
   after one reading waits on those of its group that read twice.
+- **The kernel's loops, tried and left as they are.** A sample's loop over the
+  spheres holds the loop over a sphere's scales, so a thread waits on whichever of
+  its group reads more. With one loop, a turn of it one scale of one sphere for every
+  thread still reading, the voxels are the same and the fill 9% slower 3 km on and
+  some 14% at the preset's view.
+- **Not the tables' fetches.** With no fetch, a value made of the place read in its
+  stead, the fill is as long: 13.8 to 14.4 ms 3 km on for 14.6. The time is the
+  arithmetic of the billows and of the distance about them, by how much of it is
+  done.
 - **Left.** The bricks the view does not see, some 40% and 70% of them, are filled
   as finely as those it does, though the light reads little but their means.
 
