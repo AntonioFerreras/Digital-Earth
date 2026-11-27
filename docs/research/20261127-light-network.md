@@ -191,6 +191,33 @@ now do by default, GPU ms a frame of the light in all:
 - **Not cut: bricks too deep to see.** The march runs to 6.9 transport depths of the
   view, 490 m of cloud at 0.1 /m, which few clouds are deeper than.
 
+## Rays through the bricks' corners
+
+What was left was `ways: planes`, which a ray a brick from a node needs and a ray
+through it does not. The ways' offsets take a brick's corner to the next, so the
+lines along them through the corners are a lattice of their own, 257 a side for the
+228 before. Now a ray down every such line that a lit brick's corner lies on writes
+what it holds at each corner it meets, where the brick that lights the corner keeps
+it; the network runs at the corners alone, and a brick's other nodes take the mean of
+its corners between them. The planes, the bricks' sixteen rays a way and the walk
+to them are gone, and the ways' pools are 230 MB for 870.
+
+- **Two nodes an axis for three.** With the light at a brick's corners alone and the
+  rest between them, the lattice's reads as they were: 7.8 for 7.8 at 0.1 /m, 8.0
+  for 7.8 at 0.2 /m.
+- **The reads are the walks' again.** At a corner the depths are a walk's own and the
+  once scattered sun correlates 0.81 with it for the 0.56 to 0.87 of the lattice. The
+  network fitted to walks, unfitted to these, serves them better than the one fitted
+  to the lattice: 7.1 at 0.1 /m and 7.6 at 0.2 /m, for 8.6 and 8.8, and for the 7.8
+  and 7.8 of the lattice with its own network. It is the one built in now.
+- **Cost**, with another program on the GPU throughout, each pair taken back to back
+  and about 1.7 times a free GPU's: the light in all 6.9 ms for 14.7 at the preset's
+  view, 8.9 for 31.4 at 3 km on; `ways: rays` 2.4 and 2.3, `network: nodes` 0.6,
+  `network: share` 0.2.
+- **Not done.** No network is fitted to these reads: the samples' points still fall
+  on three nodes an axis, an eighth of them corners, and between corners their reads
+  are the corners' mean.
+
 ## Not done
 
 - The viewer was not opened: the panel's choice and a moving camera are unseen.
@@ -205,15 +232,8 @@ now do by default, GPU ms a frame of the light in all:
 
 ## Next
 
-1. **Exact reads at the ways' cost.** The walks are 0.7 better than the ways in
-   every case and no model closes that. The ways' loss is their spacing: a ray a
-   brick from a node stands in for the ray through it. With the 26 directions along
-   the grid's own axes and diagonals, every node already lies on a line of nodes, and
-   a ray along each such line would serve its nodes with no reading between rays and
-   no `planes` pass: four times the rays, each writing its nodes as it passes.
-2. **The planes.** Keeping the ways, store a ray's light where it leaves the brick
-   rather than at the brick's plane: only the rays that miss the brick then need a
-   walk.
-3. **From 6.8 to 4.9.** Neither scenes nor weights: a read the walks lack, of which
+1. **A network fitted to the corners' reads.** Samples drawn at corners, their reads
+   the rays' own, in place of the network fitted to walks.
+2. **From 6.8 to 4.9.** Neither scenes nor weights: a read the walks lack, of which
    the likeliest is the light scattered twice, the first read's own sum along each
    ray.

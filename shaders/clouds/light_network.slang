@@ -2,8 +2,8 @@
 // the sun's fluence and the sky's at a point from what is read of the cloud about it,
 // in place of the sphere light's solve. Its reads are dimensionless, lengths in
 // transport mean free paths, along the bench frame's own axes and diagonals: the
-// bricks' nodes lie on lines along those, so that a line's light serves every node on
-// it.
+// bricks' corners lie on lines along those, so that a line's light serves every corner
+// on it.
 
 module light_network;
 
@@ -73,39 +73,33 @@ public struct ReadFrame
     }
 };
 
-// The ways (modes/cloud_ways.slang): the sun's rays' lattices (clouds/brick_map.slang)
-// along every direction the network reads, their rays a brick's edge apart. A slot
-// holds, per way, WAY_SAMPLES rays an axis that cover its brick as the way sees it: per
-// ray, at the brick's plane across the way, through its corner farthest along it, in x
-// the transport optical depth on to the cascades' end, and in y the sun's light that
-// arrives from there after one scatter in the rescaled medium, per unit irradiance and
-// steradian times four pi.
-public Texture3D<float2> way_depths;
-// Per slot and way, the first of its brick's rays along each axis of the lattice, x in
-// the low half and y in the high.
-public StructuredBuffer<uint> way_first;
+// The ways (modes/cloud_ways.slang): along every direction the network reads, the lines
+// through the corners of a cascade's bricks, which a way's offset takes to one another.
+// A ray down each line that a lit brick's corner lies on gives every such corner on it
+// what the way holds there: x the transport optical depth from the corner on along the
+// way to the cascades' end, y the sun's light that arrives from there after one scatter
+// in the rescaled medium, per unit irradiance and steradian times four pi. Per slot,
+// corner of its brick and way; a corner bricks share is held by its `corner_owner`.
+public Texture3D<float2> way_corners;
 
 public static const uint WAY_COUNT = NETWORK_DIRECTIONS;
-// A brick spans the root of three of its edges across a way at most, so its points
-// lie between three rays, which are four once the first is rounded down.
-public static const uint WAY_SAMPLES = 4;
-// The rays past a cascade's box on each side of a lattice: those a brick at the box's
-// edge reads beside it, and one for the rounding down of the first.
-public static const float WAY_RAY_MARGIN = 3.0;
+public static const uint BRICK_CORNERS = 8;
+public static const uint NO_SLOT = 0xffffffff;
+// The corners one group of a kernel over the listed corners takes.
+public static const uint NODE_GROUP = 32;
 
-// The rays along a side of a way's lattice of a cascade: its box's span across any
-// direction, and the margins.
-public uint way_rays()
+// The lines along a side of a way's lattice of a cascade.
+public uint way_lines()
 {
-    return uint(ceil(float(bricks.size.x) * sqrt(3.0) + 2.0 * WAY_RAY_MARGIN));
+    return 2 * bricks.size.x + 1;
 }
 
-// A slot's first texel of way `way` in the ways' pool.
-public uint3 way_texel(uint slot, uint way)
+// The texel of way `way` at `corner` of a slot's brick in the ways' pool.
+public uint3 way_texel(uint slot, uint3 corner, uint way)
 {
     uint side = bricks.size.w;
     uint depth = bricks.size.z / (side * side);
-    return uint3(WAY_SAMPLES * uint2(slot % side, slot / side % side), slot / (side * side) + way * depth);
+    return uint3(2 * uint2(slot % side, slot / side % side) + corner.xy, 2 * (slot / (side * side)) + corner.z + way * 2 * depth);
 }
 
 // The layer of a cascade's lattice of way `way`.
@@ -114,41 +108,105 @@ public uint way_layer(uint cascade, uint way)
     return way * bricks.size.y + cascade;
 }
 
-// A way: the direction it is read towards, the read frame's of its index, and its
-// lattice, whose rays are fixed in the bench frame.
+// Which of a brick's corners the `index`-th of BRICK_CORNERS is.
+public uint3 brick_corner(uint index)
+{
+    return uint3(index & 1, index >> 1 & 1, index >> 2 & 1);
+}
+
+// Which lit brick holds what is kept at the corner `at` of `cascade`'s bricks' corners:
+// of the lit bricks it is a corner of, those of a slot that the view may read, the one
+// highest along x, then y, then z. x its slot, or NO_SLOT where none is lit; yzw which
+// of its corners.
+public uint4 corner_owner(uint cascade, uint3 at)
+{
+    // Inside a group of bricks that holds no cloud no brick about the corner is lit.
+    if (all(at % GROUP_BRICKS != 0) && brick_groups[group_index(cascade, at / GROUP_BRICKS)] == 0)
+        return uint4(NO_SLOT, 0, 0, 0);
+    float edge = brick_edge(cascade);
+    for (uint choice = 0; choice < BRICK_CORNERS; choice++)
+    {
+        uint3 corner = brick_corner(choice);
+        int3 brick = int3(at) - int3(corner);
+        if (any(brick < 0) || any(brick >= int(bricks.size.x)))
+            continue;
+        uint slot = brick_table[brick_index(cascade, uint3(brick))] >> BRICK_SLOT_SHIFT;
+        if (slot != 0 && brick_seen(bricks.corners[cascade].xyz + float3(brick) * edge, edge))
+            return uint4(slot - 1, corner);
+    }
+    return uint4(NO_SLOT, 0, 0, 0);
+}
+
+// A way: the direction it is read towards, and the lattice of its lines, each through
+// the corners its offset takes to one another. A line is named by where it meets the
+// plane of the corners lowest along the way's major axis, the first it moves along.
 public struct Way
 {
     public uint index;
+    // Towards, from a corner to the next on its line.
+    public int3 offset;
     public float3 towards;
-    float3 across[2];
+    bool3 major;
+    // What a corner's place gains for each step up the major axis.
+    int3 slope;
 
-    public __init(ReadFrame read, uint index)
+    public __init(uint index)
     {
         this.index = index;
-        towards = read.direction(index).xyz;
-        across[0] = normalize(cross(towards, abs(towards.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
-        across[1] = cross(towards, across[0]);
+        uint cell = index < 13 ? index : index + 1;
+        offset = int3(cell % 3, cell / 3 % 3, cell / 9) - 1;
+        towards = normalize(float3(offset));
+        major = offset.x != 0 ? bool3(true, false, false) : (offset.y != 0 ? bool3(false, true, false) : bool3(false, false, true));
+        slope = offset * (major.x ? offset.x : (major.y ? offset.y : offset.z));
     }
 
-    // What the lattice's rays of `cascade` are counted from.
-    float2 origin(uint cascade)
+    // Which way along the major axis the way heads: 1 up, -1 down.
+    public int rise()
     {
-        float3 corner = bricks.corners[cascade].xyz / brick_edge(cascade);
-        float2 lowest = float(bricks.size.x) * float2(dot(min(across[0], 0.0), float3(1.0)), dot(min(across[1], 0.0), float3(1.0)));
-        return floor(float2(dot(corner, across[0]), dot(corner, across[1])) + lowest) - WAY_RAY_MARGIN;
+        return along(offset);
     }
 
-    // Where `pos` lies in `cascade`'s lattice, in rays.
-    public float2 ray(uint cascade, float3 pos)
+    int along(int3 place)
     {
-        return float2(dot(pos, across[0]), dot(pos, across[1])) / brick_edge(cascade) - origin(cascade);
+        return major.x ? place.x : (major.y ? place.y : place.z);
     }
 
-    // A point of the line that is `ray` of `cascade`'s lattice.
-    public float3 ray_point(uint cascade, float2 ray)
+    int2 across(int3 place)
     {
-        float2 at = (ray + origin(cascade)) * brick_edge(cascade);
-        return at.x * across[0] + at.y * across[1];
+        return major.x ? place.yz : (major.y ? place.xz : place.xy);
+    }
+
+    // What keeps a line's name from falling below zero.
+    int2 shift()
+    {
+        return select(across(slope) > 0, int2(bricks.size.x), int2(0));
+    }
+
+    // The line through the corner `at`.
+    public uint2 line(uint3 at)
+    {
+        return uint2(across(int3(at)) - across(slope) * along(int3(at)) + shift());
+    }
+
+    // The corner of `line` that lies `up` along the major axis, which may be outside
+    // the cascade.
+    public int3 corner(uint2 line, int up)
+    {
+        int2 place = int2(line) - shift() + across(slope) * up;
+        return major.x ? int3(up, place) : (major.y ? int3(place.x, up, place.y) : int3(place, up));
+    }
+
+    // The least and the most a corner of `line` inside the cascade lies up the major
+    // axis; none where the least exceeds the most.
+    public int2 span(uint2 line)
+    {
+        int side = int(bricks.size.x);
+        int2 low = int2(line) - shift();
+        int2 gain = across(slope);
+        // Across an axis the line does not move along, the corners all lie where it does.
+        int2 least = select(gain > 0, -low, select(gain < 0, low - side, select(low >= 0 && low <= side, int2(0), int2(side + 1))));
+        int2 most = select(gain > 0, side - low, select(gain < 0, low, int2(side)));
+        return int2(max(max(least.x, least.y), 0), min(min(most.x, most.y), side));
     }
 };
 
@@ -171,21 +229,6 @@ public float sunlit(uint word, uint cascade, uint3 brick, float3 pos)
     float to_plane = max(sun_plane(pos, sun, bricks.corners[cascade].xyz + float3(brick) * edge, edge), 0.0);
     float depth = bench.medium.x * bench.origin.w * brick_mean(word) * to_plane + sun_plane_depth(slot - 1, cascade, pos);
     return exp(-(1.0 - cloud_phase_mean_cosine(true)) * depth);
-}
-
-// What `way` holds at `pos`, a point of the brick of `slot` in `cascade` whose lowest
-// corner is `low` and whose mean density `mean`, where `lit` of the sun's beam
-// arrives: between the brick's rays about the point, the way to the brick's plane taken
-// at the brick's mean.
-public float2 way_at(Way way, uint slot, uint cascade, float3 low, float mean, float3 pos, float lit)
-{
-    uint first = way_first[WAY_COUNT * slot + way.index];
-    float2 within = clamp(way.ray(cascade, pos) - float2(first & 0xffff, first >> 16), 0.0, float(WAY_SAMPLES - 1));
-    uint3 texels;
-    way_depths.GetDimensions(texels.x, texels.y, texels.z);
-    float2 plane = way_depths.SampleLevel(linear_clamp, (float3(way_texel(slot, way.index)) + float3(0.5 + within, 0.5)) / float3(texels), 0.0);
-    float before = graph_transport() * mean * max(sun_plane(pos, way.towards, low, brick_edge(cascade)), 0.0);
-    return float2(before + plane.x, lit * (1.0 - exp(-before)) + exp(-before) * plane.y);
 }
 
 // What a way towards `dir` would hold at `pos`, near `cascade`, were its ray through
@@ -222,9 +265,9 @@ public float2 way_walked(float3 pos, float3 dir, uint cascade)
 static const float WALKED_PART_DEPTH = 0.25;
 static const uint WALKED_PARTS_MAX = 16;
 
-// The network's inputs at `pos`, a point of the brick of `slot`, at `brick` of
-// `cascade`: its own reads, and what every way holds there, or with `walked` what a
-// walk along each finds.
+// The network's inputs at `pos`, a point of the lit brick at `brick` of `cascade`: its
+// own reads, and what every way holds there, between the brick's corners, or with
+// `walked` what a walk along each finds.
 public float[NETWORK_INPUTS] network_reads(uint slot, uint cascade, uint3 brick, float3 pos, bool walked)
 {
     float edge = brick_edge(cascade);
@@ -234,15 +277,25 @@ public float[NETWORK_INPUTS] network_reads(uint slot, uint cascade, uint3 brick,
     float towards = brick_optical_depth(pos, sun, cascade, full, sun_plane(pos, sun, low, edge), FLOAT_MAX, 0.5) + sun_plane_depth(slot, cascade, pos);
     float inputs[NETWORK_INPUTS];
     own_reads(inputs, float2(towards, max(sun_ray_depth(cascade, pos) - towards, 0.0)), density_at(pos, cascade), cascade);
-    float mean = brick_mean(brick_table[brick_index(cascade, brick)]);
-    float lit = exp(-(1.0 - cloud_phase_mean_cosine(true)) * towards);
-    ReadFrame read = ReadFrame();
+    float2 held[WAY_COUNT];
+    for (uint index = 0; index < WAY_COUNT; index++)
+        held[index] = walked ? way_walked(pos, Way(index).towards, cascade) : float2(0.0);
+    float3 within = saturate((pos - low) / edge);
+    for (uint choice = 0; choice < BRICK_CORNERS && !walked; choice++)
+    {
+        uint3 corner = brick_corner(choice);
+        float3 share = select(corner == 1, within, 1.0 - within);
+        float weight = share.x * share.y * share.z;
+        uint4 owner = corner_owner(cascade, brick + corner);
+        if (weight == 0.0 || owner.x == NO_SLOT)
+            continue;
+        for (uint index = 0; index < WAY_COUNT; index++)
+            held[index] += weight * way_corners.Load(int4(way_texel(owner.x, owner.yzw, index), 0));
+    }
     for (uint index = 0; index < WAY_COUNT; index++)
     {
-        Way way = Way(read, index);
-        float2 held = walked ? way_walked(pos, way.towards, cascade) : way_at(way, slot, cascade, low, mean, pos, lit);
-        inputs[NETWORK_OWN + index] = log(1.0 + min(held.x, DIRECTION_DEPTH_MAX));
-        inputs[NETWORK_OWN + NETWORK_DIRECTIONS + index] = sqrt(max(held.y, 0.0));
+        inputs[NETWORK_OWN + index] = log(1.0 + min(held[index].x, DIRECTION_DEPTH_MAX));
+        inputs[NETWORK_OWN + NETWORK_DIRECTIONS + index] = sqrt(max(held[index].y, 0.0));
     }
     return inputs;
 }

@@ -518,10 +518,14 @@ pub fn record(
                 const reads: scene.CloudBench.LightNetworkReads = @fromBackingInt(@intCast(frame.cloud_bench.far_light[1]));
                 switch (reads) {
                     .ways => {
+                        try network.listCorners(run, mode.bricks.arguments);
                         try network.makeWays(run, mode.bricks.arguments);
                         try network.lightBricks(run, mode.bricks.arguments, false);
                     },
-                    .walks => try network.lightBricks(run, mode.bricks.arguments, true),
+                    .walks => {
+                        try network.listCorners(run, mode.bricks.arguments);
+                        try network.lightBricks(run, mode.bricks.arguments, true);
+                    },
                     .paths => try network.truthBricks(run, mode.bricks.arguments),
                 }
             }
@@ -535,7 +539,10 @@ pub fn record(
     mode.sun_direction = frame.uniforms.sun_direction;
     if (mode.network) |*network| if (network.shared.counts[0] > 0 and mode.spheres.poolThreads() > 0) {
         // The samples take the network's inputs as the bricks' nodes do.
-        if (!flags.light_network and !tracing) try network.makeWays(run, mode.bricks.arguments);
+        if (!flags.light_network and !tracing) {
+            try network.listCorners(run, mode.bricks.arguments);
+            try network.makeWays(run, mode.bricks.arguments);
+        }
         try network.run(run);
     };
 

@@ -1,20 +1,14 @@
-// The ways' depths (clouds/light_network.slang), from nothing each frame, as
-// modes/cloud_sun.slang makes the sun's: every way's kernels are the sun's own but for
-// their rays, a brick's edge apart, and their depths, which are transport optical
-// depths.
+// The ways' reads at the corners of the lit bricks (clouds/light_network.slang), from
+// nothing each frame, once modes/cloud_network.slang has listed those corners:
 //
-//     mark_ways    per brick that holds cloud and way, its rays, and of each cascade's
-//                  lattice the rays the depths of some brick the view may read are
-//                  read from
-//     trace_ways   a marked ray from the way's end of the cascades to their far end:
-//                  the depth so far, written where it enters its cascade and at every
-//                  brick of it that it enters
-//     plane_ways   per brick, way and ray, the depth at the brick's plane: walked from
-//                  there as far as the next depth the ray has written
+//     mark_ways    per listed corner and way, the line of the way's lattice through it
+//     trace_ways   a marked line, from the way's end of the cascades to their far end:
+//                  at every corner of its cascade on it, the depth so far and the light
+//                  arriving, written where a lit brick holds that corner
 //
-// With each depth goes the sun's light that arrives along the ray after one scatter in
-// the rescaled medium: every stretch scatters what of the sun's beam reaches it, as the
-// bricks' sun depths have it, and fades what comes from behind it.
+// The light is the sun's that arrives along the ray after one scatter in the rescaled
+// medium: every stretch scatters what of the sun's beam reaches it, as the bricks' sun
+// depths have it, and fades what comes from behind it.
 
 import clouds.bench_frame;
 import clouds.brick_map;
@@ -23,59 +17,21 @@ import common.constants;
 import shared.bindings;
 import shared.uniforms;
 
-// modes/cloud_bricks.slang's: the slots claimed, and per slot its brick's place in the
-// table.
-StructuredBuffer<uint> brick_cursor;
+// modes/cloud_bricks.slang's: per slot its brick's place in the table.
 StructuredBuffer<uint> brick_slots;
-RWStructuredBuffer<uint> way_first_target;
-// x negative where a ray is read and `plane_ways` has yet to write what it holds.
+// modes/cloud_network.slang's list of the corners the network lights, and their count.
+RWStructuredBuffer<uint> network_nodes;
+RWStructuredBuffer<uint> network_cursor;
+// Per cascade and way, a texel to a line of its lattice: not zero where a listed corner
+// lies on it, until `trace_ways` has traced it.
+[format("r8")]
+RWTexture2DArray<float> way_marks_target;
 [format("rg16f")]
-RWTexture3D<float2> way_depths_target;
-// Laid out as the depths: per ray, what it holds where it leaves the brick on along
-// the way, x negative where the ray was not found to cross the brick.
-[format("rg16f")]
-RWTexture3D<float2> way_leaving_target;
-// Per cascade and way, a texel to a ray of its lattice: x -1 where a brick reads the
-// ray, until `trace_ways` writes one more than the depth from where the ray leaves the
-// cascade on along the way, with the light there in y, and in z how far along the way
-// the last cloud it crosses inside its cascade's box lies, in the cascade's bricks'
-// edges from the box's middle. What a frame leaves the next reads as no mark.
-[format("rgba16f")]
-RWTexture2DArray<float4> way_rays_target;
+RWTexture3D<float2> way_corners_target;
 
-// The groups of a kernel a group to a slot lie in rows of this many, as
-// modes/cloud_bricks.slang's `count_bricks` counts them.
+// The groups of `mark_ways` lie in rows of this many, as modes/cloud_network.slang's
+// `count_nodes` counts them.
 static const uint GROUP_ROW = 1u << 10;
-// A point of a brick reads rays less than a ray's spacing from it along each axis of
-// the lattice, so no farther than this many spacings from the brick.
-static const float READ_REACH = sqrt(2.0);
-
-// The brick of the slot a group runs over.
-struct SlotBrick
-{
-    uint slot;
-    uint cascade;
-    float edge;
-    float3 low;
-
-    // False where the group's slot holds no brick.
-    [mutating]
-    bool find(uint3 group)
-    {
-        slot = group.y * GROUP_ROW + group.x;
-        if (slot >= min(brick_cursor[0], bricks.size.z))
-            return false;
-        uint index = brick_slots[slot];
-        // A brick whose voxels came out all air has given its slot up.
-        if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
-            return false;
-        uint side = bricks.size.x;
-        cascade = index / (side * side * side);
-        edge = brick_edge(cascade);
-        low = bricks.corners[cascade].xyz + float3(index % side, index / side % side, index / (side * side) % side) * edge;
-        return true;
-    }
-};
 
 // A stretch of a walk as the light along a ray meets it: `depth` of transport optical
 // depth, lit as its two halves' middles are.
@@ -100,171 +56,84 @@ struct Stretch
     }
 };
 
-// How far along `towards` the point `pos` lies, in `cascade`'s bricks' edges from the
-// middle of its box.
-float along(float3 pos, float3 towards, uint cascade)
-{
-    float edge = brick_edge(cascade);
-    return dot(pos - bricks.corners[cascade].xyz - 0.5 * edge * float(bricks.size.x), towards) / edge;
-}
-// Half floats hold a place along a way to less than this, in bricks' edges.
-static const float ALONG_SLACK = 0.5;
-
-// The first of a slot's rays of a way, of what `way_first_target` holds for it.
-uint2 first_ray(uint slot, uint way)
-{
-    uint packed = way_first_target[WAY_COUNT * slot + way];
-    return uint2(packed & 0xffff, packed >> 16);
-}
-
-// A group to a slot, a thread to a ray of its brick of a way.
+// A thread to a listed corner.
 [shader("compute")]
-[numthreads(WAY_SAMPLES, WAY_SAMPLES, WAY_COUNT)]
-void mark_ways(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
+[numthreads(NODE_GROUP, 1, 1)]
+void mark_ways(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID)
 {
-    SlotBrick brick;
-    if (!brick.find(group))
+    uint listed = (group.y * GROUP_ROW + group.x) * NODE_GROUP + thread.x;
+    if (listed >= network_cursor[1])
         return;
-    Way way = Way(ReadFrame(), sample.z);
-    // The lowest the brick's corners lie along each axis of the lattice.
-    float2 least = min(min(way.ray(brick.cascade, brick.low), way.ray(brick.cascade, brick.low + float3(brick.edge, 0.0, 0.0))),
-                       min(way.ray(brick.cascade, brick.low + float3(0.0, brick.edge, 0.0)), way.ray(brick.cascade, brick.low + float3(0.0, 0.0, brick.edge))));
-    float2 far = way.ray(brick.cascade, brick.low + brick.edge);
-    least = min(least, min(min(far, way.ray(brick.cascade, brick.low + float3(brick.edge, brick.edge, 0.0))),
-                           min(way.ray(brick.cascade, brick.low + float3(brick.edge, 0.0, brick.edge)), way.ray(brick.cascade, brick.low + float3(0.0, brick.edge, brick.edge)))));
-    uint2 first = uint2(floor(least));
-    if (all(sample.xy == 0))
-        way_first_target[WAY_COUNT * brick.slot + sample.z] = first.x | first.y << 16;
-    uint2 ray = first + sample.xy;
-    float reach = READ_REACH * brick.edge;
-    bool read = brick_seen(brick.low, brick.edge) && all(ray < way_rays())
-        && box_entry(way.ray_point(brick.cascade, float2(ray)), way.towards, safe_inverse(way.towards), brick.low - reach, brick.low + brick.edge + reach) != FLOAT_MAX;
-    uint3 texel = way_texel(brick.slot, sample.z) + uint3(sample.xy, 0);
-    way_depths_target[texel] = float2(read ? -1.0 : 0.0, 0.0);
-    way_leaving_target[texel] = float2(-1.0, 0.0);
-    if (read)
-        way_rays_target[uint3(ray, way_layer(brick.cascade, sample.z))] = float4(-1.0, 0.0, 0.0, 0.0);
+    uint index = brick_slots[network_nodes[listed] / BRICK_CORNERS];
+    uint side = bricks.size.x;
+    uint cascade = index / (side * side * side);
+    uint3 at = uint3(index % side, index / side % side, index / (side * side) % side) + brick_corner(network_nodes[listed] % BRICK_CORNERS);
+    for (uint way = 0; way < WAY_COUNT; way++)
+        way_marks_target[uint3(Way(way).line(at), way_layer(cascade, way))] = 1.0;
 }
 
-// A thread to a ray of a cascade's lattice of a way.
+// What a ray holds, x the depth so far and y the light arriving along it, once it has
+// crossed `walk`'s stretch from `from` to `to` along it.
+float2 crossed(float2 held, BrickWalk walk, float3 start, float3 dir, float from, float to)
+{
+    if (walk.air() || to <= from)
+        return held;
+    BrickWalk part = walk;
+    part.start = from;
+    float depth = part.optical_depth(to, graph_transport(), held.x, 0.5);
+    Stretch stretch = Stretch(part, start, dir, to, depth);
+    // The light meets the half nearer the walk's start first.
+    return float2(held.x + depth, (held.y * exp(-stretch.half_depth) + stretch.lit.x * stretch.scattered()) * exp(-stretch.half_depth) + stretch.lit.y * stretch.scattered());
+}
+
+// A thread to a line of a cascade's lattice of a way.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void trace_ways(uint3 ray: SV_DispatchThreadID)
 {
     uint cascade = ray.z % bricks.size.y;
     uint index = ray.z / bricks.size.y;
-    if (any(ray.xy >= way_rays()) || index >= WAY_COUNT || way_rays_target[ray].x != -1.0)
+    if (any(ray.xy >= way_lines()) || index >= WAY_COUNT || way_marks_target[ray] == 0.0)
         return;
-    Way way = Way(ReadFrame(), index);
+    way_marks_target[ray] = 0.0;
+    Way way = Way(index);
+    int2 span = way.span(ray.xy);
+    if (span.x > span.y)
+        return;
+    float edge = brick_edge(cascade);
     float3 away = -way.towards;
-    float3 inverse = safe_inverse(away);
-    float3 origin = way.ray_point(cascade, float2(ray.xy));
+    // The ray meets the line's corners from the one farthest along the way.
+    int first = way.rise() > 0 ? span.y : span.x;
+    uint corners = uint(span.y - span.x) + 1;
+    float apart = edge * length(float3(way.offset));
     uint last = bricks.size.y - 1;
     float3 outer = bricks.corners[last].xyz;
-    // The line's point may lie far along it from the cascades: the walk starts from
-    // where the line is nearest the last cascade's middle.
-    origin += dot(outer + 0.5 * brick_edge(last) * float(bricks.size.x) - origin, away) * away - 2.0 * brick_edge(last) * float(bricks.size.x) * away;
-    float entry = box_entry(origin, away, inverse, outer, outer + brick_edge(last) * float(bricks.size.x));
-    // A ray beside the last cascade's box has no cloud along it.
-    // No cloud lies past -FLOAT_MAX along a way.
-    if (entry == FLOAT_MAX)
-    {
-        way_rays_target[ray] = float4(1.0, 0.0, -FLOAT_MAX, 0.0);
-        return;
-    }
-    float transport = graph_transport();
-    float3 start = origin + entry * away;
-    // x the depth so far, y the light arriving along the ray.
+    float extent = brick_edge(last) * float(bricks.size.x);
+    // Twice the last cascade's box's edge on along the way from a point inside it is
+    // outside it, the box no more than the root of three of its edge across.
+    float3 outside = bricks.corners[cascade].xyz + float3(way.corner(ray.xy, first)) * edge + 2.0 * extent * way.towards;
+    float entry = box_entry(outside, away, safe_inverse(away), outer, outer + extent);
+    float3 start = outside + entry * away;
+    float nearest = 2.0 * extent - entry;
+    // The rows of the cascade's bricks that hold cloud: a corner of none of them is lit.
+    uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
     float2 held = 0.0;
-    // What the ray holds where it enters its cascade, x negative before it does.
-    float2 entered = float2(-1.0, 0.0);
-    // Where the first cloud the walk meets inside its cascade's box starts.
-    float last_cloud = -FLOAT_MAX;
+    uint met = 0;
     for (BrickWalk walk = BrickWalk(start, away, 0.0, last); walk.active(); walk.advance())
     {
-        if (entered.x < 0.0 && walk.cascade <= cascade)
-            entered = held;
-        if (walk.air())
-            continue;
-        if (last_cloud == -FLOAT_MAX && walk.cascade <= cascade)
-            last_cloud = along(start + walk.start * away, way.towards, cascade);
-        uint slot = walk.word >> BRICK_SLOT_SHIFT;
-        if (walk.cascade == cascade && slot != 0)
+        float reached = walk.start;
+        for (; met < corners && nearest + float(met) * apart < walk.stop; met++)
         {
-            // A ray before the brick's first wraps past its last.
-            uint2 sample = ray.xy - first_ray(slot - 1, index);
-            if (all(sample < WAY_SAMPLES))
-                way_leaving_target[way_texel(slot - 1, index) + uint3(sample, 0)] = held;
+            float corner = max(nearest + float(met) * apart, reached);
+            held = crossed(held, walk, start, away, reached, corner);
+            reached = corner;
+            uint3 at = uint3(way.corner(ray.xy, first - way.rise() * int(met)));
+            if (at.y < rows.x || at.y > rows.y)
+                continue;
+            uint4 owner = corner_owner(cascade, at);
+            if (owner.x != NO_SLOT)
+                way_corners_target[way_texel(owner.x, owner.yzw, index)] = held;
         }
-        float depth = walk.optical_depth(FLOAT_MAX, transport, held.x, 0.5);
-        Stretch stretch = Stretch(walk, start, away, FLOAT_MAX, depth);
-        // The light meets the half nearer the walk's start first.
-        held.y = (held.y * exp(-stretch.half_depth) + stretch.lit.x * stretch.scattered()) * exp(-stretch.half_depth) + stretch.lit.y * stretch.scattered();
-        held.x += depth;
+        held = crossed(held, walk, start, away, reached, walk.stop);
     }
-    // A ray beside the cascade's box never enters it.
-    way_rays_target[ray] = float4(float2(1.0, 0.0) + (entered.x < 0.0 ? held : entered), last_cloud, 0.0);
-}
-
-// A group to a slot, a thread to a ray of its brick of a way that is read.
-[shader("compute")]
-[numthreads(WAY_SAMPLES, WAY_SAMPLES, WAY_COUNT)]
-void plane_ways(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
-{
-    SlotBrick brick;
-    if (!brick.find(group))
-        return;
-    uint3 texel = way_texel(brick.slot, sample.z) + uint3(sample.xy, 0);
-    if (way_depths_target[texel].x >= 0.0)
-        return;
-    Way way = Way(ReadFrame(), sample.z);
-    uint2 ray = first_ray(brick.slot, sample.z) + sample.xy;
-    float3 inverse = safe_inverse(way.towards);
-    float3 origin = way.ray_point(brick.cascade, float2(ray));
-    float3 from = origin + sun_plane(origin, way.towards, brick.low, brick.edge) * way.towards;
-    float3 own = bricks.corners[brick.cascade].xyz;
-    float leave = box_exit(from, way.towards, inverse, own, own + brick.edge * float(bricks.size.x));
-    float transport = graph_transport();
-    // From where the ray leaves the cascade on.
-    float4 marked = way_rays_target[uint3(ray, way_layer(brick.cascade, sample.z))];
-    float2 beyond = marked.xy - float2(1.0, 0.0);
-    // The plane of a brick at the cascade's edge may lie past where the ray leaves
-    // it: the depth there is less by what lies between, whose own light is left in.
-    if (leave <= 0.0)
-    {
-        way_depths_target[texel] = float2(max(beyond.x - brick_optical_depth(from + leave * way.towards, way.towards, brick.cascade, transport, -leave, FLOAT_MAX, 0.5), 0.0), beyond.y);
-        return;
-    }
-    // The ray's last cloud inside the cascade lies behind the plane: only what is
-    // past the cascade is ahead, and no walk is needed to find that there is none.
-    if (along(from, way.towards, brick.cascade) > marked.z + ALONG_SLACK)
-    {
-        way_depths_target[texel] = beyond;
-        return;
-    }
-    // x the depth from the plane so far, y the light arriving at the plane from it.
-    float2 held = 0.0;
-    for (BrickWalk walk = BrickWalk(from, way.towards, 0.0, brick.cascade); walk.active() && walk.start < leave; walk.advance())
-    {
-        if (walk.air())
-            continue;
-        float depth = walk.optical_depth(leave, transport, held.x, 0.5);
-        Stretch stretch = Stretch(walk, from, way.towards, leave, depth);
-        // The plane sees the half nearer the walk's start through none of the other.
-        held.y += exp(-held.x) * stretch.scattered() * (stretch.lit.x + exp(-stretch.half_depth) * stretch.lit.y);
-        held.x += depth;
-        uint slot = walk.word >> BRICK_SLOT_SHIFT;
-        if (walk.cascade != brick.cascade || slot == 0)
-            continue;
-        uint2 other = ray - first_ray(slot - 1, sample.z);
-        if (any(other >= WAY_SAMPLES))
-            continue;
-        float2 leaving = way_leaving_target[way_texel(slot - 1, sample.z) + uint3(other, 0)];
-        if (leaving.x >= 0.0)
-        {
-            beyond = leaving;
-            break;
-        }
-    }
-    way_depths_target[texel] = float2(held.x + beyond.x, held.y + exp(-held.x) * beyond.y);
 }
