@@ -239,6 +239,14 @@ converged error at 0.1 /m, one sample against 64 of its own on the close cloud, 
 - 0.25 is the default now and the preset's. Below it the steps fall little: a step
   ends where its brick does, and 390 m crosses some twenty bricks of the first
   cascade.
+- **Steps that span bricks, tried and left out.** A step ending where its length does,
+  read in whichever brick its point falls: 16 steps a pixel of the close cloud for 25
+  at `view_steps` 0.25, the error and one sample's noise as they were (7.1, 0.93 for
+  0.81), and the march 3.1 to 4.0 ms for 2.8 in three forms of the loop. With a step
+  held to its brick the rays of a group of pixels cross each brick's end in the same
+  turn of the loop; with phases a pixel apart and steps that span, each crosses where
+  its own point falls, and the group waits on every one. The same loop with steps
+  held to their bricks is 5.1 ms for 4.35 with no lengthening.
 - The walk towards the sun from each step takes its phase from the blue noise tile's
   second channel, moved from step to step by the golden ratio's fraction, in place of
   the hash: one sample's noise 0.21 for 0.22.
