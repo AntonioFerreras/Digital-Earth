@@ -1636,9 +1636,10 @@ void clip(inout float low, inout float high, float at_zero, float slope)
 // depth, which puts them where the light is whatever the part's length. Per node,
 // from the one nearest the sun back: x where along the line it lies, and y the light
 // it stands for per unit of the line's share of the sun's disc, zero where the cloud
-// ahead lets none in. The cloud ahead of a node is that ahead of the one before and
-// what lies between the two: `walked` holds in x the cloud ahead of the line's last
-// node, and in y where that node lies, FLOAT_MAX before the line's first.
+// ahead is deeper than bench.medium.w, the walk having stopped short of it. The cloud
+// ahead of a node is that ahead of the one before and what lies between the two:
+// `walked` holds in x the cloud ahead of the line's last node, and in y where that node
+// lies, FLOAT_MAX before the line's first.
 void deposit_nodes(float3 through, float low, float high, float transport, inout float2 walked, out float2 nodes[GAUSS_NODES])
 {
     float3 sun = frame.sun_direction.xyz;
@@ -1653,7 +1654,8 @@ void deposit_nodes(float3 through, float low, float high, float transport, inout
         float t = high - depth / transport;
         walked.x += brick_optical_depth(through + t * sun, sun, 0, transport, walked.y - t, bench.medium.w - walked.x, 0.5);
         walked.y = t;
-        nodes[back] = float2(t, 0.5 * taken * node.y * exp(depth - walked.x));
+        if (walked.x <= bench.medium.w)
+            nodes[back] = float2(t, 0.5 * taken * node.y * exp(depth - walked.x));
     }
 }
 

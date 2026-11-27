@@ -199,12 +199,13 @@ def face_samples(spheres: np.ndarray, i: int, j: int) -> tuple[np.ndarray, np.nd
 
 
 def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool = True, reach: float = np.inf, limit: float = np.inf,
-          one_ray: np.ndarray | None = None) -> dict:
+          one_ray: np.ndarray | None = None, depth_max: float = np.inf) -> dict:
     """The cells of `spheres` as shaders/modes/cloud_cells.slang measures them, and the sun's deposit in each. A ray
     from a cell's exposed point is followed as far as `reach`; a whole sphere that `one_ray` marks, one the shaders
     cut, takes one ray of each point's fan, for all of it. A sphere whose cell would be more than `limit` transport
     mean free paths in radius is cut into cells about `sites_of`'s sites: cell `first[i] + a` is sphere i's a-th, and
-    with no limit cell i is sphere i's."""
+    with no limit cell i is sphere i's. A node of the sun's deposit deeper than `depth_max` in cloud gets none, as the
+    shaders' walk stops there."""
     n = len(spheres)
     c, r = spheres[:, :3], spheres[:, 3]
     apart = np.linalg.norm(c[:, None, :] - c[None, :, :], axis=2)
@@ -299,7 +300,8 @@ def build(spheres: np.ndarray, transport: float, sun: np.ndarray, through: bool 
             depth = -np.log1p(-0.5 * taken[:, None] * (1.0 + gauss_x[None, :]))
             t = b[:, None] - depth / transport
             at = line + start
-            rate = share * 0.5 * taken[:, None] * gauss_w[None, :] * np.exp(depth - transport * (past[at, None] + half[at, None] - t))
+            ahead = transport * (past[at, None] + half[at, None] - t)
+            rate = np.where(ahead <= depth_max, share * 0.5 * taken[:, None] * gauss_w[None, :] * np.exp(depth - ahead), 0.0)
             points = across[at][:, None, :] + t[:, :, None] * sun[None, None, :] - own[site][:, None, :]
             values = basis(points.reshape(-1, 3))[0].reshape(len(line), GAUSS_NODES, BASIS)
             np.add.at(deposit, first[i] + site, (rate[:, :, None] * values).sum(1))
@@ -630,6 +632,7 @@ def main() -> None:
     parser.add_argument("--radius", type=float, default=0.95, help="the config's sphere_light_radius")
     parser.add_argument("--cell-depth", type=float, default=0.0, help="the config's sphere_light_cell_depth where its sphere_light_cells is cut")
     parser.add_argument("--cut-sweeps", type=int, default=4, help="the config's sphere_light_cut_sweeps")
+    parser.add_argument("--sun-depth-max", type=float, default=6.0, help="the config's sun_depth_max")
     args = parser.parse_args()
     raw = args.dump.read_bytes()
     places, neighbour_count, cut_count, cut_first = (int(v) for v in np.frombuffer(raw[:16], "<u4"))
@@ -661,7 +664,7 @@ def main() -> None:
     index[grown] = np.arange(len(grown))
     spheres = placed[grown]
     transport = (1.0 - common.droplet_mean_cosine()) * args.extinction * common.METRES_PER_UNIT
-    geo = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT, one_ray=ranges[grown, RANGE_CUT_COUNT] > 1)
+    geo = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT, one_ray=ranges[grown, RANGE_CUT_COUNT] > 1, depth_max=args.sun_depth_max)
     valid = geo["valid"]
     relative = lambda got, want: np.abs(got - want).sum() / np.abs(want).sum()
 
@@ -737,7 +740,7 @@ def main() -> None:
               f"{relative((geo['volume'] * swept_u[:, 0])[lit], (geo['volume'] * final_u[:, 0])[lit]):.2e} summed by volume")
 
     if args.cell_depth > 0.0:
-        cut = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT, limit=args.cell_depth)
+        cut = build(spheres, transport, common.sun_direction(args.cos_zenith, args.azimuth), reach=args.reach / common.METRES_PER_UNIT, limit=args.cell_depth, depth_max=args.sun_depth_max)
         counts = np.maximum(ranges[grown, RANGE_CUT_COUNT], 1)
         same = counts == cut["each"]
         apart = [np.abs(cut_cells[ranges[i, RANGE_CUT_FIRST] :][:count, 0, :3] - cut["sites"][first : first + count]).max()
