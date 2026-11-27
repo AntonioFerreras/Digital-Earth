@@ -25,7 +25,7 @@ reference; branch `cloud-network`.
   (python/clouds/light_network/train.py). The loss is the squared error over the
   network's own value squared, whose minimum is the paths' mean whatever their
   noise.
-- **In the bench** (`light_network` in the config, a checkbox in the panel) it
+- **In the bench** (`light = .light_network` in the config, the panel's cloud light) it
   writes the bricks' nodes in place of the sphere light: no cell is made or solved,
   and the view's march is the sphere light's own. Nothing is drawn per pixel, so it
   adds no noise.
@@ -167,7 +167,7 @@ it is 3.4 ms, so reading the 26 ways at 1.5 million nodes is about 3.
 
 ## Not done
 
-- The viewer was not opened: the panel's checkbox and a moving camera are unseen.
+- The viewer was not opened: the panel's choice and a moving camera are unseen.
   The ways' rays are fixed in the bench frame and the cascades snap as before, so a
   camera's move should change nothing between snaps.
 - Clouds cut in two, the config's `cloud_gap`, and the config's own clouds outside a

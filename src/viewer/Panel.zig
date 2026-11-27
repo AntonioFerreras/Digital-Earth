@@ -336,35 +336,30 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const far_spheres_min: u32 = 1;
     const far_spheres_max: u32 = scene.CloudBench.sky_far_spheres_max;
     _ = c.ImGui_SliderScalarEx("sky far spheres", c.ImGuiDataType_U32, &bench.sky_far_spheres, &far_spheres_min, &far_spheres_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-    _ = c.ImGui_Checkbox("sphere light", &bench.sphere_light);
-    enumCombo(scene.CloudBench.SphereLightRead, "sphere light read from", &bench.sphere_light_read);
-    enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);
+    enumCombo(scene.CloudBench.Light, "cloud light", &bench.light);
     enumCombo(scene.CloudBench.CascadesAbout, "cascades about", &bench.cascades_about);
-    {
+    if (bench.light != .octaves) enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);
+    if (bench.light == .sphere_light) {
         const sweeps_min: u32 = 1;
         const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
+        enumCombo(scene.CloudBench.SphereLightRead, "sphere light read from", &bench.sphere_light_read);
         _ = c.ImGui_SliderScalarEx("sphere light sweeps", c.ImGuiDataType_U32, &bench.sphere_light_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-    }
-    _ = c.ImGui_Checkbox("light network", &bench.light_network);
-    enumCombo(scene.CloudBench.SphereLightCells, "sphere light cells", &bench.sphere_light_cells);
-    slider("sphere light cell depth", &bench.sphere_light_cell_depth, ranges.bench_cell_depth);
-    {
-        const sweeps_min: u32 = 1;
-        const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
-        _ = c.ImGui_SliderScalarEx("sphere light cut sweeps", c.ImGuiDataType_U32, &bench.sphere_light_cut_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-    }
-    _ = c.ImGui_Checkbox("sphere light cut skips table", &bench.sphere_light_cut_skips_table);
-    _ = c.ImGui_Checkbox("sphere light surface floor", &bench.sphere_light_surface_floor);
-    {
+        enumCombo(scene.CloudBench.SphereLightCells, "sphere light cells", &bench.sphere_light_cells);
+        switch (bench.sphere_light_cells) {
+            .whole => {},
+            .cut => {
+                slider("sphere light cell depth", &bench.sphere_light_cell_depth, ranges.bench_cell_depth);
+                _ = c.ImGui_SliderScalarEx("sphere light cut sweeps", c.ImGuiDataType_U32, &bench.sphere_light_cut_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+                _ = c.ImGui_Checkbox("sphere light cut skips table", &bench.sphere_light_cut_skips_table);
+            },
+        }
+        _ = c.ImGui_Checkbox("sphere light surface floor", &bench.sphere_light_surface_floor);
         // No far sweeps leave the far light out.
         var far_light = bench.sphere_light_far_sweeps > 0;
         if (c.ImGui_Checkbox("sphere light far light", &far_light))
             bench.sphere_light_far_sweeps = if (far_light) (scene.CloudBench{}).sphere_light_far_sweeps else 0;
-        if (far_light) {
-            const sweeps_min: u32 = 1;
-            const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
+        if (far_light)
             _ = c.ImGui_SliderScalarEx("sphere light far sweeps", c.ImGuiDataType_U32, &bench.sphere_light_far_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-        }
     }
     if (c.ImGui_Button("reset cloud bench")) bench.* = .{};
 }

@@ -169,15 +169,13 @@ pub const CloudBench = struct {
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
-    /// Lights the approximation by the sphere light (shaders/clouds/sphere_graph.slang),
-    /// its cells made and solved each frame, in place of Wrenninge, Kulla and Lundqvist
-    /// 2013's octaves (shaders/modes/cloud_bench.slang's `Octaves`), which bake and
-    /// solve nothing.
-    sphere_light: bool = true,
-    /// Takes that light from a network fitted to path-traced skies of these clouds
+    /// What lights the approximation: Wrenninge, Kulla and Lundqvist 2013's octaves
+    /// (shaders/modes/cloud_bench.slang's `Octaves`), which bake and solve nothing;
+    /// the sphere light (shaders/clouds/sphere_graph.slang), its cells made and
+    /// solved each frame; or a network fitted to path-traced skies of these clouds
     /// (shaders/clouds/light_network.slang), which reads the cloud about each of the
-    /// bricks' nodes, in place of the cells: no cell is made or solved.
-    light_network: bool = false,
+    /// bricks' nodes and writes the light the sphere light's march reads there.
+    light: Light = .sphere_light,
     /// Where the network takes the cloud's depth along each of its directions: from
     /// the ways, rays a brick apart made once a frame, or by a walk from every node,
     /// which is what it was first fitted to and many times slower. With `paths` it reads
@@ -246,6 +244,7 @@ pub const CloudBench = struct {
     pub const cloud_name = "procedural";
     /// `sky_side` at most: the square's clouds fill the sphere pool's blocks
     /// (clouds/Spheres.zig's `clouds_max`).
+    pub const Light = enum { octaves, sphere_light, light_network };
     pub const SphereLightRead = enum(u8) { bricks, spheres };
     pub const LightNetworkReads = enum(u8) { ways, walks, paths };
     pub const SunDepthRead = enum(u8) { walk, rays };
@@ -333,7 +332,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.sphere_light and bench.light_network };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light != .octaves, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network };
         return .{
             .medium = .{ @floatCast(bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
