@@ -61,7 +61,9 @@ sum, with what the paths' noise alone leaves at 0.07:
   at a fifth of the inputs, and the sun as well.
 - What the sun gains from the stencil's sun depths, a ray's once scattered light
   gives in one number a direction.
-- What the spheres tell adds nothing once the depths are read.
+- What the spheres tell adds nothing once the depths are read. Fitted again with all
+  663 scenes beside the ways' reads and beside the walks', it moves the sun from 0.173
+  to 0.177 and from 0.145 to 0.149, the sky from 0.074 to 0.071 and 0.063 to 0.062.
 
 ## Depths along a direction are the sun's rays again
 
