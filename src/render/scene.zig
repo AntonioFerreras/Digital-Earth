@@ -214,7 +214,7 @@ pub const CloudBench = struct {
     sphere_light_cut_sweeps: u32 = 4,
     /// Whether the sun's table leaves a cut sphere's light as its cells solve it: the
     /// table was fitted to the errors of whole cells, which cut ones do not make.
-    sphere_light_cut_skips_table: bool = false,
+    sphere_light_cut_skips_table: bool = true,
     /// Whether a whole sphere's light is read no lower within a transport mean free
     /// path of its surface than the diffusion allows there, a floor its one field
     /// falls through below a free surface it lights from inside.
