@@ -284,6 +284,16 @@ distances under 0.6 and 2.7 ms, the lists and the writes 1.2 and 1.9 ms.
   settles: a sixth less close to a large cloud and a little more at the preset's
   view. With the samples' bounds alone, no scale read past where a sample's own
   density is settled, 8 to 20% of the billows' reads are saved.
+- **The 27 samples in a kernel of their own, measured and not kept.** A group of 32
+  threads to a brick, before the fill, which then skips what it settled. It settles
+  what the count said, 8,261 of 56,310 bricks at the preset's view and 76,505 of
+  178,703 3 km on, nearly all of the latter in the first cascade, and the image is the
+  same. The bricks it settles are the fill's cheap ones, far from the surface, their
+  samples stopping at the coarsest scale: with 43% of the bricks gone the fill is a
+  fifth shorter, 11.9 ms for 14.9, and the settling costs 2.2 ms, so 5% less in all
+  3 km on; at the preset's view 8.2 ms for 6.8. For the first cascade's bricks alone
+  it is 13.1 ms for 15.0 3 km on, an eighth less, and the preset's view as it was.
+  The patch is cache/light_network/settle_pass.patch.
 - **One reading of a scale where it is decisive, tried and left out.** A scale is
   read twice, under the point and where a plane of the scale's slope comes nearest.
   Taking the point as settled after the first reading where that plane lies more than
