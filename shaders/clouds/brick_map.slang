@@ -193,6 +193,11 @@ public float box_entry(float3 pos, float3 dir, float3 inverse, float3 low, float
 // so that it falls in the brick the ray enters and not, by rounding, in the one it
 // leaves.
 static const float WALK_NUDGE = 1e-3;
+// Or, where the ray's point is rounded by more than that, this many units in the last
+// place of the largest of the walk's coordinates and its distance along the ray: the
+// point is a product and a sum away from them, and the brick's place a subtraction.
+static const float WALK_NUDGE_ULPS = 8.0;
+static const float FLOAT_EPSILON = 1.192092896e-7;
 // A walk gives up after this many stretches: far more than a ray across every cascade
 // takes.
 static const uint WALK_STRETCHES_MAX = 4096;
@@ -306,7 +311,8 @@ public struct BrickWalk
         stop = t;
         word = 0;
         stepping = false;
-        float probe = t + WALK_NUDGE * bricks.edge.x;
+        float3 far = abs(pos);
+        float probe = t + max(WALK_NUDGE * bricks.edge.x, WALK_NUDGE_ULPS * FLOAT_EPSILON * (max(far.x, max(far.y, far.z)) + abs(t)));
         float3 at = pos + probe * dir;
         cascade = cascade_of(at, cascade);
         left = cascade < bricks.size.y ? left - 1 : 0;
