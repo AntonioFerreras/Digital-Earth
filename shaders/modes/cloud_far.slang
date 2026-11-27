@@ -4,21 +4,27 @@
 //
 //     far_bounds   the box about every sphere, and the far field's voxels over it
 //     far_clear    no voxel holds cloud yet
-//     far_splat    each whole cell's volume and the light leaving it, in the voxel
-//                  that holds its site
-//     far_resolve  per voxel, the share of it that is cloud and the light its cloud
+//     far_splat    what each whole cell blocks of a voxel's face and the light
+//                  leaving it, in the voxel that holds its site
+//     far_resolve  per voxel, the optical depth across it and the light its cloud
 //                  leaves
 //     far_given    per cell, what its rays see past the reach, the far clouds' light
 //                  and the sky they hide, to order 2 in spherical harmonics, and what
 //                  that gives its equations, added to the frame's
 //
-// A voxel's cloud is taken as spread through it, of the transport extinction times
-// its share, and as giving off the mean light its cells leave. The voxels are half the
-// reach wide, so that the field's blur brings back little of the clouds the rays saw
-// within it.
+// A cell blocks light as a ball of its volume does, by its cross-section and what a
+// mean chord of it takes: cloud spread evenly through a voxel would block far more
+// than the same cloud in lumps with air between them. A voxel gives off the mean light
+// its cells leave, weighted by what each blocks. The voxels are half the reach wide,
+// so that the field's blur brings back little of the clouds the rays saw within it.
+//
+// A cell's rays that pass every cell are held to order 2 in harmonics, which spreads
+// a narrow opening over directions the near cloud closes: the far light along a
+// direction is therefore faded by the bricks' cloud within the reach along it.
 
 import atmosphere.phase;
 import clouds.bench_frame;
+import clouds.brick_map;
 import clouds.cloud_record;
 import clouds.sphere_graph;
 import clouds.sphere_light;
@@ -38,17 +44,17 @@ RWStructuredBuffer<float4> graph_given_target;
 // At 0 xyz the corner of the far field's box and w a voxel's edge, bench units; at 1
 // as bits the voxels along x, y and z.
 RWStructuredBuffer<float4> graph_far_bounds;
-// Per voxel FAR_SUMS sums, in steps: the cloud's volume over the voxel's, then that
-// times the light leaving it in each right-hand side over `far_light_scale`'s.
+// Per voxel FAR_SUMS sums, in steps: what its cells block of its face, then that
+// times the light leaving each in each right-hand side over `far_light_scale`'s.
 RWStructuredBuffer<uint> graph_far_sums;
-// Per voxel: the light its cloud leaves, as the cells' leaving light, and the share of
-// it that is cloud.
+// Per voxel: the light its cloud leaves, as the cells' leaving light, and the optical
+// depth across it.
 [format("rgba16f")]
 RWTexture3D<float4> graph_far_light_target;
 [format("r16f")]
-RWTexture3D<float> graph_far_cover_target;
+RWTexture3D<float> graph_far_depth_target;
 Texture3D<float4> graph_far_light;
-Texture3D<float> graph_far_cover;
+Texture3D<float> graph_far_depth;
 
 static const uint BASIS = GRAPH_BASIS;
 static const uint HARMONICS = SH2_COUNT;
@@ -61,8 +67,9 @@ static const uint FAR_SIDE = 256;
 static const uint FAR_LAYERS = 64;
 static const uint FAR_VOXELS = FAR_SIDE * FAR_SIDE * FAR_LAYERS;
 static const uint FAR_SUMS = 5;
-// Steps to the unit of a voxel's sums: its cover sums to one where its cells fill it,
-// and its light, as a share of `far_light_scale`'s, to about as much.
+// Steps to the unit of a voxel's sums: its cells block no more than the transport
+// depth across a voxel all of cloud, and their light, as a share of
+// `far_light_scale`'s, is about one.
 static const float FAR_STEPS = float(1u << 22);
 // The directions a cell's far rays take, a thread each.
 static const uint FAR_DIRECTIONS = 64;
@@ -152,8 +159,8 @@ void far_clear(uint3 thread: SV_DispatchThreadID)
         graph_far_sums[at] = 0;
 }
 
-// A thread to a place of the pool: its whole cell's volume and light, in the voxel
-// that holds its site.
+// A thread to a place of the pool: what its whole cell blocks and its light, in the
+// voxel that holds its site.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void far_splat(uint3 thread: SV_DispatchThreadID)
@@ -167,11 +174,13 @@ void far_splat(uint3 thread: SV_DispatchThreadID)
     FarBounds bounds = FarBounds();
     uint3 voxel = min(uint3(max((site.xyz - bounds.low) / bounds.edge, 0.0)), bounds.voxels - 1);
     float4 light = graph_solution[GRAPH_UNKNOWNS * cell + UNKNOWN_LEAVING] / far_light_scale();
-    float cover = site.w / (bounds.edge * bounds.edge * bounds.edge);
+    // A ball's mean chord is four thirds of its radius.
+    float radius = pow(0.75 / PI * site.w, 1.0 / 3.0);
+    float blocked = PI * radius * radius * (1.0 - exp(-graph_transport() * 4.0 / 3.0 * radius)) / (bounds.edge * bounds.edge);
     uint first = FAR_SUMS * bounds.index(voxel);
-    InterlockedAdd(graph_far_sums[first], uint(int(round(cover * FAR_STEPS))));
+    InterlockedAdd(graph_far_sums[first], uint(int(round(blocked * FAR_STEPS))));
     for (uint side = 0; side < 4; side++)
-        InterlockedAdd(graph_far_sums[first + 1 + side], uint(int(round(cover * light[side] * FAR_STEPS))));
+        InterlockedAdd(graph_far_sums[first + 1 + side], uint(int(round(blocked * light[side] * FAR_STEPS))));
 }
 
 // A thread to a voxel the textures hold.
@@ -182,17 +191,17 @@ void far_resolve(uint3 voxel: SV_DispatchThreadID)
     if (any(voxel >= uint3(FAR_SIDE, FAR_LAYERS, FAR_SIDE)))
         return;
     FarBounds bounds = FarBounds();
-    float cover = 0.0;
+    float depth = 0.0;
     float4 light = 0.0;
     if (all(voxel < bounds.voxels))
     {
         uint first = FAR_SUMS * bounds.index(voxel);
-        cover = max(float(int(graph_far_sums[first])) / FAR_STEPS, 0.0);
+        depth = max(float(int(graph_far_sums[first])) / FAR_STEPS, 0.0);
         for (uint side = 0; side < 4; side++)
             light[side] = float(int(graph_far_sums[first + 1 + side])) / FAR_STEPS;
     }
-    graph_far_cover_target[voxel] = cover;
-    graph_far_light_target[voxel] = cover > 0.0 ? light / cover * far_light_scale() : 0.0;
+    graph_far_depth_target[voxel] = depth;
+    graph_far_light_target[voxel] = depth > 0.0 ? light / depth * far_light_scale() : 0.0;
 }
 
 // Per direction of a cell's far rays, its share of each harmonic of what they see.
@@ -232,18 +241,21 @@ void far_given(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     float3 high = bounds.low + float3(bounds.voxels) * bounds.edge;
     float3 leaves = select(abs(dir) > 0.0, (select(dir > 0.0, high, bounds.low) - site.xyz) / dir, float3(FLOAT_MAX));
     float end = min(min(leaves.x, leaves.y), leaves.z);
-    float transport = graph_transport();
+    // Where the direction leaves the sphere, from the site.
+    float3 from = site.xyz - cloud_spheres[sphere].xyz;
+    float along = dot(from, dir);
+    float out = sqrt(max(along * along - dot(from, from) + cloud_spheres[sphere].w * cloud_spheres[sphere].w, 0.0)) - along;
     float4 seen = 0.0;
     float passed = 1.0;
     // Each step stands for a voxel's length of the ray about it, the first from the
     // reach beyond the sphere's surface.
-    for (float t = graph.reach.x + cloud_spheres[sphere].w + 0.5 * bounds.edge; t < end && passed > bench.medium.z; t += bounds.edge)
+    for (float t = out + graph.reach.x + 0.5 * bounds.edge; t < end && passed > bench.medium.z; t += bounds.edge)
     {
         float3 at = bounds.texel(site.xyz + t * dir);
-        float cover = graph_far_cover.SampleLevel(linear_clamp, at, 0.0);
-        if (!(cover > 0.0))
+        float depth = graph_far_depth.SampleLevel(linear_clamp, at, 0.0);
+        if (!(depth > 0.0))
             continue;
-        float kept = exp(-transport * cover * bounds.edge);
+        float kept = exp(-depth);
         seen += passed * (1.0 - kept) / PI * graph_far_light.SampleLevel(linear_clamp, at, 0.0);
         passed *= kept;
     }
@@ -255,6 +267,7 @@ void far_given(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
             sky += basis[h] * bench_sun.Load(int3(1 + h, 0, 0)).rgb;
         seen.yzw -= (1.0 - passed) * sky;
     }
+    seen *= exp(-brick_optical_depth(site.xyz + out * dir, dir, 0, graph_transport(), graph.reach.x, bench.medium.w, 0.5));
     for (uint h = 0; h < HARMONICS; h++)
         far_parts[HARMONICS * thread + h] = 4.0 * PI / float(FAR_DIRECTIONS) * basis[h] * seen;
     GroupMemoryBarrierWithGroupSync();

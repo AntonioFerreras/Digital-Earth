@@ -28,10 +28,10 @@ sweep_cut: CloudBench.Kernel,
 light_bricks: CloudBench.Kernel,
 /// The light of the clouds past the rays' reach (shaders/modes/cloud_far.slang): its
 /// kernels in `far_steps`' order, and per voxel the light its cloud leaves and the
-/// share of it that is cloud.
+/// optical depth across it.
 far_kernels: [far_steps.len]CloudBench.Kernel,
 far_light: gpu.Texture,
-far_cover: gpu.Texture,
+far_depth: gpu.Texture,
 /// The sun's correction and the forward series (shaders/clouds/sphere_light.slang).
 sun_table: gpu.Texture,
 series: gpu.Texture,
@@ -146,8 +146,8 @@ pub const Global = enum {
     graph_far_sums,
     graph_far_light,
     graph_far_light_target,
-    graph_far_cover,
-    graph_far_cover_target,
+    graph_far_depth,
+    graph_far_depth_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -236,8 +236,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
     }
     const far_light: gpu.Texture = try .init(device, .{ .kind = .@"3d", .format = .rgba16_float, .width = far_side, .height = far_layers, .depth_or_layers = far_side, .usage = .{ .shader_resource = true, .unordered_access = true }, .label = "sphere light far light" });
     errdefer far_light.deinit();
-    const far_cover: gpu.Texture = try .init(device, .{ .kind = .@"3d", .format = .r16_float, .width = far_side, .height = far_layers, .depth_or_layers = far_side, .usage = .{ .shader_resource = true, .unordered_access = true }, .label = "sphere light far cover" });
-    errdefer far_cover.deinit();
+    const far_depth: gpu.Texture = try .init(device, .{ .kind = .@"3d", .format = .r16_float, .width = far_side, .height = far_layers, .depth_or_layers = far_side, .usage = .{ .shader_resource = true, .unordered_access = true }, .label = "sphere light far cover" });
+    errdefer far_depth.deinit();
     const table_size = [3]u32{ table_nodes, table_nodes, table_nodes * table_nodes };
     const sun_table: gpu.Texture = try .init(device, .{
         .kind = .@"3d",
@@ -272,7 +272,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         .light_bricks = light_bricks,
         .far_kernels = far_kernels,
         .far_light = far_light,
-        .far_cover = far_cover,
+        .far_depth = far_depth,
         .sun_table = sun_table,
         .series = series,
         .series_bake = series_bake,
@@ -284,7 +284,7 @@ pub fn deinit(graph: SphereGraph) void {
     graph.series.deinit();
     graph.sun_table.deinit();
     graph.series_bake.deinit();
-    graph.far_cover.deinit();
+    graph.far_depth.deinit();
     graph.far_light.deinit();
     for (graph.far_kernels) |kernel| kernel.deinit();
     graph.light_bricks.deinit();
@@ -422,7 +422,7 @@ pub const Placeholder = struct {
         return switch (global) {
             .graph => .{ .data = std.mem.asBytes(&placeholder.shared) },
             .graph_cells, .graph_cells_target, .graph_given, .graph_given_target, .graph_solution, .graph_solution_target => .{ .buffer = placeholder.vectors },
-            .graph_sun_table, .graph_far_light, .graph_far_light_target, .graph_far_cover, .graph_far_cover_target => .{ .texture = placeholder.table },
+            .graph_sun_table, .graph_far_light, .graph_far_light_target, .graph_far_depth, .graph_far_depth_target => .{ .texture = placeholder.table },
             .graph_series, .graph_series_target => .{ .texture = placeholder.series },
             else => .{ .buffer = placeholder.words },
         };
@@ -506,7 +506,7 @@ pub fn resource(graph: *const SphereGraph, global: Global) gpu.CommandList.Bindi
         .graph_sun_table => .{ .texture = graph.sun_table },
         .graph_series, .graph_series_target => .{ .texture = graph.series },
         .graph_far_light, .graph_far_light_target => .{ .texture = graph.far_light },
-        .graph_far_cover, .graph_far_cover_target => .{ .texture = graph.far_cover },
+        .graph_far_depth, .graph_far_depth_target => .{ .texture = graph.far_depth },
         inline else => |held| .{ .buffer = graph.buffer(held) },
     };
 }
