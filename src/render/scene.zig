@@ -169,7 +169,8 @@ pub const CloudBench = struct {
     /// The scales of billows the bricks out of the camera's view are filled with, of
     /// the clouds' own: no ray from the camera crosses them, and the light they hold
     /// back or give barely sees the finer scales, which are most of the fill's work.
-    off_screen_billows: u32 = uniforms.billow_scales,
+    /// The coarsest alone keeps the shadows they cast within a few of 255.
+    off_screen_billows: u32 = 1,
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,

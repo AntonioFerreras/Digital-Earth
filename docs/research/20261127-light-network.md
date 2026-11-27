@@ -338,6 +338,7 @@ distances under 0.6 and 2.7 ms, the lists and the writes 1.2 and 1.9 ms.
   view comes out up to 19 of 255 darker (screenshots/light-network/off_screen_billows.png).
   A brick that comes into view as the camera turns takes its billows back at once,
   and the light about it moves by as much.
+  1 is the default.
 - **Left.** The bricks the view does not see, some 40% and 70% of them, are filled
   as finely as those it does, though the light reads little but their means.
 
