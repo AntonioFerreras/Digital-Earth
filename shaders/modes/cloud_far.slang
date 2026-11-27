@@ -72,7 +72,7 @@ static const uint FAR_SUMS = 5;
 // `far_light_scale`'s, is about one.
 static const float FAR_STEPS = float(1u << 22);
 // The directions a cell's far rays take, a thread each.
-static const uint FAR_DIRECTIONS = 64;
+static const uint FAR_DIRECTIONS = 128;
 static const uint BOUNDS_THREADS = 1024;
 // The groups of `far_given` lie in rows of this many.
 static const uint GROUP_ROW = 1u << 10;
