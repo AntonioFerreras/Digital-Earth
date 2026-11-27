@@ -1611,13 +1611,10 @@ void solve_cut_cells(uint3 thread: SV_DispatchThreadID)
 // The lines towards the sun through a sphere that its cell's deposit is summed along,
 // a thread each.
 static const uint SUN_LINES = 64;
-// The Gauss-Legendre rule of 4 nodes over [-1, 1]: x a node, y its weight.
-static const uint GAUSS_NODES = 4;
-static const float2 GAUSS[GAUSS_NODES] = {
-    float2(-0.8611363115940526, 0.3478548451374538), float2(-0.3399810435848563, 0.6521451548625461),
-    float2(0.3399810435848563, 0.6521451548625461),  float2(0.8611363115940526, 0.3478548451374538),
-};
-// Per line, the sun's deposit times each monomial, summed over the line's nodes.
+// The stretches a line's part in a cell is taken in, each the same share of the light
+// a cell all of cloud would take.
+static const uint DEPOSIT_STRETCHES = 4;
+// Per line, the sun's deposit times each monomial, summed over the line's parts.
 static groupshared float line_deposit[SUN_LINES * BASIS];
 
 // The part of [low, high] where at_zero + slope t is not below zero.
@@ -1631,35 +1628,118 @@ void clip(inout float low, inout float high, float at_zero, float slope)
         high = low;
 }
 
-// The sun's deposit along the part [low, high] of the line through `through` towards
-// the sun that a cell holds. It falls off within a transport mean free path of the
-// part's end towards the sun, a small part of a line through a large sphere: the nodes
-// are Gauss-Legendre's in the share of the light a cell all of cloud has taken by a
-// depth, which puts them where the light is whatever the part's length. Per node,
-// from the one nearest the sun back: x where along the line it lies, and y the light
-// it stands for per unit of the line's share of the sun's disc, zero where the cloud
-// ahead is deeper than bench.medium.w, the walk having stopped short of it. The cloud
-// ahead of a node is that ahead of the one before and what lies between the two:
-// `walked` holds in x the cloud ahead of the line's last node, and in y where that node
+// Where the light a stretch of even cloud takes of a beam lies, from its lit end: x
+// the mean and y the variance, in the stretch's length and its square, for a stretch
+// of optical depth `depth`.
+float2 taken_place(float depth)
+{
+    // Each is a difference of two terms near 1 / depth or its square: below this the
+    // series' next terms, depth cubed over 720 and its fourth power over 6048, are
+    // less than a float's rounding of them.
+    if (depth < 0.1)
+        return float2(0.5 - depth / 12.0, 1.0 / 12.0 - depth * depth / 240.0);
+    float kept = exp(-depth);
+    return float2(1.0 / depth - kept / (1.0 - kept), 1.0 / (depth * depth) - kept / ((1.0 - kept) * (1.0 - kept)));
+}
+
+// The cloud ahead of `end` along the line through `through` towards the sun, into
+// `walked`: in x the cloud ahead of the line's last end, and in y where that end
 // lies, FLOAT_MAX before the line's first.
-void deposit_nodes(float3 through, float low, float high, float transport, inout float2 walked, out float2 nodes[GAUSS_NODES])
+void walk_ahead(float3 through, float end, float transport, inout float2 walked)
+{
+    if (!(walked.y > end))
+        return;
+    float3 sun = frame.sun_direction.xyz;
+    walked.x += brick_optical_depth(through + end * sun, sun, 0, transport, walked.y - end, bench.medium.w - walked.x, 0.5);
+    walked.y = end;
+}
+
+// What the cloud along the line between `walked`'s end and `end`, farther from the
+// sun, takes of the beam: x where along the line that light lies in the mean, y the
+// light per unit of the line's share of the sun's disc, and z its variance along the
+// line. It is what the beam loses there, by the cloud the bricks hold, so that a line
+// gives the light it loses whatever the billows put along it, and it lies as in cloud
+// of the stretch's mean density, which a cell all of cloud has.
+float3 deposit_stretch(float3 through, float end, float transport, inout float2 walked)
+{
+    float length = walked.y - end;
+    if (!(walked.x <= bench.medium.w) || !(length > 0.0))
+        return 0.0;
+    float before = walked.x;
+    float lit = walked.y;
+    walk_ahead(through, end, transport, walked);
+    float depth = walked.x - before;
+    float2 place = taken_place(depth);
+    return float3(lit - place.x * length, exp(-before) * (1.0 - exp(-depth)), place.y * length * length);
+}
+
+// A deposit's light times each monomial about the cell's site: the monomials at `at`,
+// the light's mean place from the site, and for those of the second order half their
+// second derivative along the sun's line times `spread`, the light's variance there.
+void add_deposit(inout float deposit[BASIS], float3 at, float light, float spread)
 {
     float3 sun = frame.sun_direction.xyz;
-    float taken = 1.0 - exp(-transport * (high - low));
-    for (uint back = 0; back < GAUSS_NODES; back++)
-    {
-        nodes[back] = 0.0;
-        if (!(walked.x <= bench.medium.w))
-            continue;
-        float2 node = GAUSS[back];
-        float depth = -log(1.0 - 0.5 * taken * (1.0 + node.x));
-        float t = high - depth / transport;
-        walked.x += brick_optical_depth(through + t * sun, sun, 0, transport, walked.y - t, bench.medium.w - walked.x, 0.5);
-        walked.y = t;
-        if (walked.x <= bench.medium.w)
-            nodes[back] = float2(t, 0.5 * taken * node.y * exp(depth - walked.x));
-    }
+    Monomials here = Monomials(at);
+    float curve[BASIS] = { 0.0, 0.0, 0.0, 0.0, sun.x * sun.x, sun.y * sun.y, sun.z * sun.z, sun.x * sun.y, sun.y * sun.z, sun.z * sun.x };
+    for (uint row = 0; row < BASIS; row++)
+        deposit[row] += light * (here.value[row] + spread * curve[row]);
 }
+
+// How far past its surface the bricks may hold a sphere's cloud: as far as its billows
+// rise, and a voxel more, over which the voxels' filter spreads the cloud's edge.
+float cloud_rise(uint index)
+{
+    uint cascade = min(cascade_of(cloud_spheres[index].xyz, 0), bricks.size.y - 1);
+    return sphere_bands[index].y + brick_edge(cascade) / float(BRICK_VOXELS);
+}
+
+// A sphere's line towards the sun: one of `lines` that share evenly the disc the sun
+// sees of the sphere with its billows, which reach `rise` past its surface. The part
+// the sphere holds of it is that nearer the sphere than any other by the power
+// distance, each bound a plane, and within it the part inside the sphere's own
+// surface, which may be none.
+struct SunLine
+{
+    // From the sphere's centre to the line, across the sun.
+    float3 across;
+    float low;
+    float high;
+    float inner_low;
+    float inner_high;
+    // The line's share of the disc.
+    float share;
+
+    __init(Sphere sphere, float rise, uint line, uint lines)
+    {
+        float3 sun = frame.sun_direction.xyz;
+        float radius = sphere.placed.w;
+        float reach = radius + rise;
+        across = reach * local_to_world(disc_point(line, lines), sun);
+        float out = sqrt(max(reach * reach - dot(across, across), 0.0));
+        low = -out;
+        high = out;
+        float power = dot(across, across) - radius * radius;
+        for (uint n = 0; n < sphere.count; n++)
+        {
+            float4 other = cloud_spheres[sphere.neighbour(n)];
+            float3 to = sphere.placed.xyz + across - other.xyz;
+            clip(low, high, dot(to, to) - other.w * other.w - power, 2.0 * dot(sun, sphere.placed.xyz - other.xyz));
+        }
+        float half = sqrt(max(-power, 0.0));
+        inner_high = clamp(half, low, max(low, high));
+        inner_low = clamp(-half, low, inner_high);
+        share = PI * reach * reach / float(lines);
+    }
+
+    // The point `t` along the line from the sphere's centre, no farther out than
+    // `radius`: the light the billows take outside the sphere is its surface's.
+    float3 at(float t, float radius)
+    {
+        float3 point = across + t * frame.sun_direction.xyz;
+        float away = length(point);
+        return away > radius ? point * (radius / away) : point;
+    }
+};
 
 // The sky's part of row `row` of what the frame gives `cell`'s equations, in yzw: its
 // radiance to order 2 on the cell's exposed points, zero where it is off.
@@ -1672,13 +1752,12 @@ float4 sky_given(uint cell, uint row)
 }
 
 // What the frame gives a cell's equations. The sun's deposit times each monomial, over
-// the cell: along lines towards the sun that share the sphere's disc as the sun sees
-// it evenly, spread over it by a Fibonacci spiral. The cell is the part of the
-// sphere's ball nearer the sphere than any other by the power distance, each bound a
-// plane, which cut an interval of a line; the deposit at a node of it falls off with
-// the cloud ahead, which is the bricks' voxels, so that a line's light passes the
-// billows and every sphere's cloud as they are. A thread walks one line, from node to
-// node and on from the last; a row of the cell's is then a thread's.
+// the cell: along `SunLine`s spread by a Fibonacci spiral, each giving what the beam
+// loses to the bricks' cloud along its part, so that a line's light passes the billows
+// and every sphere's cloud as they are and none of it is lost or made. The part inside
+// the sphere is taken in stretches, the billows past either end each as one, their
+// light the surface's. A thread walks one line from the sun's end back; a row of the
+// cell's is then a thread's.
 [shader("compute")]
 [numthreads(SUN_LINES, 1, 1)]
 void gather_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
@@ -1693,31 +1772,25 @@ void gather_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     Sphere sphere = Sphere(cell);
     float3 sun = frame.sun_direction.xyz;
     float transport = graph_transport();
-    float3 across = sphere.placed.w * local_to_world(disc_point(thread, SUN_LINES), sun);
-    float half = sqrt(max(sphere.placed.w * sphere.placed.w - dot(across, across), 0.0));
-    float low = -half;
-    float high = half;
-    float power = dot(across, across) - sphere.placed.w * sphere.placed.w;
-    for (uint n = 0; n < sphere.count; n++)
-    {
-        float4 other = cloud_spheres[sphere.neighbour(n)];
-        float3 to = sphere.placed.xyz + across - other.xyz;
-        clip(low, high, dot(to, to) - other.w * other.w - power, 2.0 * dot(sun, sphere.placed.xyz - other.xyz));
-    }
+    float radius = sphere.placed.w;
+    SunLine line = SunLine(sphere, cloud_rise(cell), thread, SUN_LINES);
     float deposit[BASIS] = {};
-    if (high > low && (bench.options.z & CLOUD_BENCH_SUN) != 0)
+    if (line.high > line.low && (bench.options.z & CLOUD_BENCH_SUN) != 0)
     {
-        // The line's share of the disc.
-        float share = PI * sphere.placed.w * sphere.placed.w / float(SUN_LINES);
+        float3 through = sphere.placed.xyz + line.across;
         float2 walked = float2(0.0, FLOAT_MAX);
-        float2 nodes[GAUSS_NODES];
-        deposit_nodes(sphere.placed.xyz + across, low, high, transport, walked, nodes);
-        for (uint node = 0; node < GAUSS_NODES; node++)
+        walk_ahead(through, line.high, transport, walked);
+        float3 billows = deposit_stretch(through, line.inner_high, transport, walked);
+        add_deposit(deposit, line.at(billows.x, radius), line.share * billows.y, 0.0);
+        float taken = 1.0 - exp(-transport * (line.inner_high - line.inner_low));
+        for (uint part = 1; part <= DEPOSIT_STRETCHES; part++)
         {
-            Monomials at = Monomials(across + nodes[node].x * sun);
-            for (uint row = 0; row < BASIS; row++)
-                deposit[row] += share * nodes[node].y * at.value[row];
+            float end = part < DEPOSIT_STRETCHES ? line.inner_high + log(1.0 - taken * float(part) / float(DEPOSIT_STRETCHES)) / transport : line.inner_low;
+            float3 stretch = deposit_stretch(through, end, transport, walked);
+            add_deposit(deposit, line.across + stretch.x * sun, line.share * stretch.y, stretch.z);
         }
+        billows = deposit_stretch(through, line.low, transport, walked);
+        add_deposit(deposit, line.at(billows.x, radius), line.share * billows.y, 0.0);
     }
     for (uint row = 0; row < BASIS; row++)
         line_deposit[BASIS * thread + row] = deposit[row];
@@ -1733,6 +1806,37 @@ void gather_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     graph_given_target[GRAPH_UNKNOWNS * cell + thread] = given + sky_given(cell, thread);
 }
 
+// Of the `count` sites the group holds, the one nearest `at`, in radii from the
+// sphere's centre.
+uint cut_site_nearest(float3 at, uint count)
+{
+    uint site = 0;
+    float least = FLOAT_MAX;
+    for (uint other = 0; other < count; other++)
+    {
+        float3 to = at - cut_sites_held[other];
+        if (dot(to, to) < least)
+        {
+            least = dot(to, to);
+            site = other;
+        }
+    }
+    return site;
+}
+
+// `light`, in steps, at the point `at` of the sphere's surface, in radii from its
+// centre, to the sums of the cell that holds it.
+void add_cut_deposit(float3 at, uint count, float light)
+{
+    if (!(light > 0.0))
+        return;
+    uint site = cut_site_nearest(at, count);
+    float deposit[BASIS] = {};
+    add_deposit(deposit, at - cut_sites_held[site], light, 0.0);
+    for (uint row = 0; row < BASIS; row++)
+        InterlockedAdd(cut_sums[BASIS * site + row], uint(int(round(deposit[row]))));
+}
+
 // The lines towards the sun through a cut sphere, to `cut_spread` of its cells.
 static const uint CUT_SUN_LINES = 16;
 // The least of a line a cell is given, in the sphere's radii: a cell is found by a
@@ -1744,9 +1848,9 @@ static const float CUT_PART_MIN = 1e-4;
 // own cloud shared out among the cells, a cell's the part nearest its site, which the
 // planes midway to the other sites bound. A line's parts are taken from the sun's end
 // back, so that the cloud ahead is walked once for them all and no farther than light
-// goes. A thread takes every CUT_THREADS-th line and adds what its nodes give each
-// cell to the group's sums, the monomials in radii; a row of a cell's is then a
-// thread's.
+// goes; the billows past a line's ends give the cell that holds the surface there. A
+// thread takes every CUT_THREADS-th line and adds what its stretches give each cell to
+// the group's sums, the monomials in radii; a row of a cell's is then a thread's.
 [shader("compute")]
 [numthreads(CUT_THREADS, 1, 1)]
 void gather_cut_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
@@ -1764,46 +1868,29 @@ void gather_cut_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     float transport = graph_transport();
     float radius = sphere.placed.w;
     uint lines = CUT_SUN_LINES * cut_spread(cells.y);
-    // A node stands for no more light than its weight over one less its place, with no
-    // cloud ahead of a cell so deep that it takes all, and a monomial is 4 at most, a
-    // point lying within two radii of a site: steps that let the sum over every line
-    // fit a word.
-    float most = 0.0;
-    for (uint node = 0; node < GAUSS_NODES; node++)
-        most += GAUSS[node].y / (1.0 - GAUSS[node].x);
-    float steps = float(1u << 31) / (4.0 * most * float(lines));
-    for (uint line = thread; line < lines && (bench.options.z & CLOUD_BENCH_SUN) != 0; line += CUT_THREADS)
+    // A line gives its cells no more light than the beam holds, and a monomial with its
+    // variance's part is under 5, a point lying within two radii of a site and a
+    // stretch being no longer: steps that let the sum over every line fit a word.
+    float steps = float(1u << 31) / (5.0 * float(lines));
+    float rise = cloud_rise(index);
+    for (uint number = thread; number < lines && (bench.options.z & CLOUD_BENCH_SUN) != 0; number += CUT_THREADS)
     {
-        float3 unit = local_to_world(disc_point(line, lines), sun);
-        float3 across = radius * unit;
-        float half = sqrt(max(radius * radius - dot(across, across), 0.0));
-        float low = -half;
-        float high = half;
-        float power = dot(across, across) - radius * radius;
-        for (uint n = 0; n < sphere.count; n++)
-        {
-            float4 other = cloud_spheres[sphere.neighbour(n)];
-            float3 to = sphere.placed.xyz + across - other.xyz;
-            clip(low, high, dot(to, to) - other.w * other.w - power, 2.0 * dot(sun, sphere.placed.xyz - other.xyz));
-        }
+        SunLine line = SunLine(sphere, rise, number, lines);
+        if (!(line.high > line.low))
+            continue;
+        float3 through = sphere.placed.xyz + line.across;
+        float3 unit = line.across / radius;
         float2 walked = float2(0.0, FLOAT_MAX);
-        // In radii along the line: what is left of it, from its end away from the sun.
-        float2 left = float2(low, high) / radius;
+        walk_ahead(through, line.high, transport, walked);
+        float3 billows = deposit_stretch(through, line.inner_high, transport, walked);
+        add_cut_deposit(line.at(billows.x, radius) / radius, cells.y, billows.y * steps);
+        // In radii along the line: what is left of its part inside the sphere, from its
+        // end away from the sun.
+        float2 left = float2(line.inner_low, line.inner_high) / radius;
         while (left.y - left.x > CUT_PART_MIN && walked.x <= bench.medium.w)
         {
             // The cell the line is in just short of what is left of it.
-            float3 probe = unit + (left.y - CUT_PART_MIN) * sun;
-            uint site = 0;
-            float least = FLOAT_MAX;
-            for (uint other = 0; other < cells.y; other++)
-            {
-                float3 to = probe - cut_sites_held[other];
-                if (dot(to, to) < least)
-                {
-                    least = dot(to, to);
-                    site = other;
-                }
-            }
+            uint site = cut_site_nearest(unit + (left.y - CUT_PART_MIN) * sun, cells.y);
             // The squared distance to a site along the line is the line's own square
             // and a line in t, so one site is the nearer of two on one side of a t.
             float3 from = unit - cut_sites_held[site];
@@ -1815,19 +1902,23 @@ void gather_cut_deposits(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
                     clip(part.x, part.y, dot(from_other, from_other) - dot(from, from), 2.0 * dot(cut_sites_held[site] - cut_sites_held[other], sun));
             }
             part.x = min(part.x, left.y - CUT_PART_MIN);
-            float2 nodes[GAUSS_NODES];
-            deposit_nodes(sphere.placed.xyz + across, radius * part.x, radius * left.y, transport, walked, nodes);
-            for (uint node = 0; node < GAUSS_NODES; node++)
+            float taken = 1.0 - exp(-transport * radius * (left.y - part.x));
+            float deposit[BASIS] = {};
+            for (uint k = 1; k <= DEPOSIT_STRETCHES; k++)
             {
-                Monomials at = Monomials(from + nodes[node].x / radius * sun);
-                for (uint row = 0; row < BASIS; row++)
-                    InterlockedAdd(cut_sums[BASIS * site + row], uint(int(round(nodes[node].y * at.value[row] * steps))));
+                float end = k < DEPOSIT_STRETCHES ? radius * left.y + log(1.0 - taken * float(k) / float(DEPOSIT_STRETCHES)) / transport : radius * part.x;
+                float3 stretch = deposit_stretch(through, end, transport, walked);
+                add_deposit(deposit, from + stretch.x / radius * sun, stretch.y * steps, stretch.z / (radius * radius));
             }
+            for (uint row = 0; row < BASIS; row++)
+                InterlockedAdd(cut_sums[BASIS * site + row], uint(int(round(deposit[row]))));
             left.y = part.x;
         }
+        billows = deposit_stretch(through, line.low, transport, walked);
+        add_cut_deposit(line.at(billows.x, radius) / radius, cells.y, billows.y * steps);
     }
     GroupMemoryBarrierWithGroupSync();
-    float share = PI * radius * radius / float(lines);
+    float share = PI * (radius + rise) * (radius + rise) / float(lines);
     for (uint job = thread; job < GRAPH_UNKNOWNS * cells.y; job += CUT_THREADS)
     {
         uint site = job / GRAPH_UNKNOWNS;
