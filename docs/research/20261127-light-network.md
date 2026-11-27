@@ -251,6 +251,42 @@ converged error at 0.1 /m, one sample against 64 of its own on the close cloud, 
   second channel, moved from step to step by the golden ratio's fraction, in place of
   the hash: one sample's noise 0.21 for 0.22.
 
+## The bricks' fill, measured and not sped up
+
+`bricks: fill` is 6.6 ms at the preset's view and 14.8 ms 3 km on, far clouds at 128
+spheres. A slot's 729 samples each test 4.5 to 7 spheres and read the billows 1.0 to
+1.35 times; the billows are 65 to 80% of the time (5 and 10 ms), the spheres'
+distances under 0.6 and 2.7 ms, the lists and the writes 1.2 and 1.9 ms.
+
+- **What is filled for nothing.** Of the bricks filled, 29% and 35% come out all
+  air, 8% and 22% all cloud. Of the samples, 37% and 16% lie outside every band, 3%
+  are settled deep in a sphere, 30% and 41% read the billows to find air, 23% and
+  36% to find cloud, and 6% and 3.5% fall in the voxel the surface fades over.
+- **The band is wide.** It is a sphere's least to its most shift of the coarsest
+  scale over its whole surface, and the finer scales' reach past both: wider than a
+  brick for 87% and 97% of the samples that read billows, than four for 38% and 84%.
+- **The scales read.** 55% of the reads stop at the coarsest scale, 28% at the
+  second and 17% read all three; the coarsest is 62% of the scales read.
+- **The coarsest scale between a brick's corners, tried and left out.** It is not
+  smooth across a brick: it holds three octaves, the finest a quarter of its size,
+  and creases. On the largest clouds, a brick a quarter of that finest octave, the
+  distance between the corners' is more than a voxel from the sample's own for 24% of
+  the samples, more than two for 10%.
+- **A brick settled by 27 of its samples, tried and left out.** The samples every
+  four voxels read as far as it takes to tell whether each lies more than 4.8 voxels
+  to either side, half a voxel and 1.25 times the way from a cell's corner to its
+  middle: all on one side, the brick is all air or all cloud. That settles 15% of
+  the filled bricks at the preset's view and 43% 3 km on, with 1 and 23 samples of 41
+  and 130 million told wrong, and the image is the same to 1 of 255. In the fill's
+  own kernel it is slower, 11.8 ms for 6.6 and 22.5 for 14.6: while one group of 27
+  threads reads, the other 700 of the brick's wait. In a kernel of its own, a group
+  to a brick, it would cost about a fifth of the fill again and save 0.87 of what it
+  settles: a sixth less close to a large cloud and a little more at the preset's
+  view. With the samples' bounds alone, no scale read past where a sample's own
+  density is settled, 8 to 20% of the billows' reads are saved.
+- **Left.** The bricks the view does not see, some 40% and 70% of them, are filled
+  as finely as those it does, though the light reads little but their means.
+
 ## Not done
 
 - The viewer was not opened: the panel's choice and a moving camera are unseen.
