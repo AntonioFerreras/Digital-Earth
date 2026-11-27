@@ -172,21 +172,22 @@ void reference_main(uint3 thread: SV_DispatchThreadID)
 }
 
 // Wrenninge, Kulla and Lundqvist 2013's octaves ("Oz: The Great and Volumetric") for
-// a view: each light scattered `count` times over, octave i with its optical depth to
-// the point times a^i, a share b^i, and a Henyey-Greenstein lobe of eccentricity c^i g,
-// g the phase's mean cosine (a, b, c: bench.octaves.yzw), so that light scattered many
-// times arrives from about its source, spread wider and attenuated less the more it has
-// scattered. Octave 0 is single scattering, by the phase itself.
+// a view: each light scattered OCTAVE_COUNT times over, octave i with its optical depth
+// to the point times a^i, a share b^i, and a Henyey-Greenstein lobe of eccentricity
+// c^i g, g the phase's mean cosine, so that light scattered many times arrives from
+// about its source, spread wider and attenuated less the more it has scattered. Octave
+// 0 is single scattering, by the phase itself. The sky's light is taken to reach a
+// point along one ray, outwards from the centre of its cloud.
 struct Octaves
 {
     uint count;
-    float scales[OCTAVES_MAX];
+    float scales[OCTAVE_COUNT];
     // Per unit of the sun's irradiance: each octave's share times its lobe at the angle
     // between the sun's light and the view's.
-    float sun[OCTAVES_MAX];
+    float sun[OCTAVE_COUNT];
     // Each octave's share times the sky's radiance through its lobe about the view: the
     // sky's harmonics to order 3, each band times the lobe's Legendre moment.
-    float3 sky[OCTAVES_MAX];
+    float3 sky[OCTAVE_COUNT];
     // Past these depths every octave's term is below exp(-bench.medium.w) of what an
     // isotropic scatter of unattenuated light gives, the deepest of them deciding.
     float sun_depth_max;
@@ -194,7 +195,7 @@ struct Octaves
 
     __init(float3 dir, Light light, float single_phase, bool on)
     {
-        count = on ? min(uint(bench.octaves.x), OCTAVES_MAX) : 0;
+        count = on ? OCTAVE_COUNT : 0;
         float cos_theta = dot(dir, light.sun_direction);
         float basis[SH3_COUNT] = sh_basis<3>(dir);
         float3 harmonics[SH3_COUNT];
@@ -205,7 +206,7 @@ struct Octaves
         float eccentricity = cloud_phase_mean_cosine(false);
         sun_depth_max = 0.0;
         sky_depth_max = 0.0;
-        for (uint i = 0; i < OCTAVES_MAX; i++)
+        for (uint i = 0; i < OCTAVE_COUNT; i++)
         {
             scales[i] = scale;
             sun[i] = i == 0 ? single_phase : share * hg_phase(cos_theta, eccentricity);
@@ -223,9 +224,9 @@ struct Octaves
                 sun_depth_max = max(sun_depth_max, (bench.medium.w + log(max(4.0 * PI * sun[i], 1.0))) / scale);
                 sky_depth_max = max(sky_depth_max, max(bench.medium.w + log(share), 0.0) / scale);
             }
-            scale *= bench.octaves.y;
-            share *= bench.octaves.z;
-            eccentricity *= bench.octaves.w;
+            scale *= OCTAVE_ATTENUATION;
+            share *= OCTAVE_CONTRIBUTION;
+            eccentricity *= OCTAVE_ECCENTRICITY;
         }
     }
 
@@ -249,8 +250,11 @@ struct Octaves
     }
 };
 
-// src/viewer/Panel.zig's `bench_octaves` holds the count below it.
-static const uint OCTAVES_MAX = 16;
+// The paper's: 8 octaves, and a, b and c each one half.
+static const uint OCTAVE_COUNT = 8;
+static const float OCTAVE_ATTENUATION = 0.5;
+static const float OCTAVE_CONTRIBUTION = 0.5;
+static const float OCTAVE_ECCENTRICITY = 0.5;
 
 // A march along the view: what it has gathered so far, and what each step adds.
 interface IViewMarch

@@ -75,8 +75,6 @@ approximation_key: ?struct {
     key: Key,
     scene: uniforms.SceneUniforms,
     march: [4]f32,
-    /// Null where the approximation takes the sun's single scattering alone.
-    octaves: ?[4]f32,
 },
 
 /// The bench's globals that a kernel may declare, named as in the shaders.
@@ -254,7 +252,6 @@ const Key = struct {
         key.frame.frame[0] = 0;
         key.bench.options[0] = 0;
         key.bench.march = @splat(0);
-        key.bench.octaves = @splat(0);
         return key;
     }
 };
@@ -498,7 +495,6 @@ pub fn record(
         .key = key,
         .scene = frame.scene,
         .march = frame.cloud_bench.march,
-        .octaves = if (frame.cloud_bench.options[1] > 1) frame.cloud_bench.octaves else null,
     };
     if (mode.approximation_key == null or !std.meta.eql(mode.approximation_key.?, approximation_key)) {
         accumulations.approximation_samples = 0;

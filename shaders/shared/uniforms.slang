@@ -136,9 +136,6 @@ public struct CloudBenchUniforms {
     public uint4 options;
     // x: the reference's samples before this frame, y: the approximation's; zw: unused.
     public uint4 samples;
-    // The octaves (modes/cloud_bench.slang's `Octaves`). x: their count; y, z, w: the
-    // attenuation, contribution and eccentricity attenuation each octave multiplies in.
-    public float4 octaves;
     // The sky of clouds in place of the config's (clouds/sphere_pool.slang). x: its
     // clouds along a side, zero for none; y: the edge of a cloud's tile, bench units;
     // zw: how far the wind has carried it along x and z.

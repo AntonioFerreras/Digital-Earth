@@ -51,19 +51,12 @@ pub const ranges = struct {
     pub const bench_bounce_limit: Range = .{ .min = 1, .max = 16384 };
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
-    /// One octave is each light's single scattering alone; OCTAVES_MAX in
-    /// shaders/modes/cloud_bench.slang.
-    pub const bench_octaves: Range = .{ .min = 1, .max = 16 };
-    /// Below 0.1 the sixteenth octave's depth is scaled past any cloud's.
-    pub const bench_octave_attenuation: Range = .{ .min = 0.1, .max = 1 };
     pub const bench_cell_depth: Range = .{ .min = 1.5, .max = 10 };
     pub const bench_sky_coverage: Range = .{ .min = 0, .max = 1 };
     pub const bench_sky_patchiness: Range = .{ .min = 0, .max = 4 };
     pub const bench_sky_patch_m: Range = .{ .min = 3000, .max = 96000 };
     pub const bench_sky_size: Range = .{ .min = 0.25, .max = 4 };
     pub const bench_sky_size_power: Range = .{ .min = 0, .max = 3 };
-    pub const bench_octave_contribution: Range = .{ .min = 0, .max = 1 };
-    pub const bench_octave_eccentricity: Range = .{ .min = 0, .max = 1 };
     /// From the ground to the tropopause, where the storms top out.
     pub const bench_volume_base_altitude_m: Range = .{ .min = 0, .max = 14000 };
     pub const bench_volume_offset_m: Range = .{ .min = -20000, .max = 20000 };
@@ -343,14 +336,6 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const far_spheres_min: u32 = 1;
     const far_spheres_max: u32 = scene.CloudBench.sky_far_spheres_max;
     _ = c.ImGui_SliderScalarEx("sky far spheres", c.ImGuiDataType_U32, &bench.sky_far_spheres, &far_spheres_min, &far_spheres_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-    {
-        const octaves_min: u32 = @intFromFloat(ranges.bench_octaves.min);
-        const octaves_max: u32 = @intFromFloat(ranges.bench_octaves.max);
-        _ = c.ImGui_SliderScalarEx("octaves", c.ImGuiDataType_U32, &bench.octaves, &octaves_min, &octaves_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-        slider("octave attenuation", &bench.octave_attenuation, ranges.bench_octave_attenuation);
-        slider("octave contribution", &bench.octave_contribution, ranges.bench_octave_contribution);
-        slider("octave eccentricity", &bench.octave_eccentricity, ranges.bench_octave_eccentricity);
-    }
     _ = c.ImGui_Checkbox("sphere light", &bench.sphere_light);
     enumCombo(scene.CloudBench.SphereLightRead, "sphere light read from", &bench.sphere_light_read);
     enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);
@@ -370,9 +355,15 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     _ = c.ImGui_Checkbox("sphere light cut skips table", &bench.sphere_light_cut_skips_table);
     _ = c.ImGui_Checkbox("sphere light surface floor", &bench.sphere_light_surface_floor);
     {
-        const sweeps_min: u32 = 0;
-        const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
-        _ = c.ImGui_SliderScalarEx("sphere light far sweeps", c.ImGuiDataType_U32, &bench.sphere_light_far_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+        // No far sweeps leave the far light out.
+        var far_light = bench.sphere_light_far_sweeps > 0;
+        if (c.ImGui_Checkbox("sphere light far light", &far_light))
+            bench.sphere_light_far_sweeps = if (far_light) (scene.CloudBench{}).sphere_light_far_sweeps else 0;
+        if (far_light) {
+            const sweeps_min: u32 = 1;
+            const sweeps_max: u32 = scene.CloudBench.sphere_light_sweeps_max;
+            _ = c.ImGui_SliderScalarEx("sphere light far sweeps", c.ImGuiDataType_U32, &bench.sphere_light_far_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+        }
     }
     if (c.ImGui_Button("reset cloud bench")) bench.* = .{};
 }
@@ -443,10 +434,6 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .bench_bounce_limit = @as(f64, @floatFromInt(defaults.cloud_bench.bounce_limit)),
         .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
         .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
-        .bench_octaves = @as(f64, @floatFromInt(defaults.cloud_bench.octaves)),
-        .bench_octave_attenuation = defaults.cloud_bench.octave_attenuation,
-        .bench_octave_contribution = defaults.cloud_bench.octave_contribution,
-        .bench_octave_eccentricity = defaults.cloud_bench.octave_eccentricity,
         .bench_volume_base_altitude_m = defaults.cloud_bench.volumes[0].base_altitude_m,
         .bench_volume_offset_m = defaults.cloud_bench.volumes[0].x_m,
         .bench_volume_yaw_degrees = defaults.cloud_bench.volumes[0].yaw_degrees,

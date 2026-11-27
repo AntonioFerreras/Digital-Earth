@@ -166,25 +166,13 @@ pub const CloudBench = struct {
     sky_near_m: f64 = 5000,
     sky_far_m: f64 = 15000,
     sky_far_spheres: u32 = 64,
-    /// The approximation's light past the sun's single scattering, by Wrenninge, Kulla
-    /// and Lundqvist 2013's octaves ("Oz: The Great and Volumetric"), which bake and
-    /// solve nothing: at each step of the view each light is scattered `octaves` times
-    /// over, the i-th with its optical depth times the attenuation to the i, its share
-    /// the contribution to the i, and a Henyey-Greenstein lobe whose eccentricity is the phase's mean cosine times the
-    /// eccentricity attenuation to the i, so that light scattered many times arrives
-    /// from about its source, spread wider and attenuated less the more it has
-    /// scattered. The sky's light is taken to reach a point along one ray, outwards
-    /// from the centre of its cloud. The paper's defaults: 8 octaves, each parameter
-    /// one half.
-    octaves: u32 = 8,
-    octave_attenuation: f64 = 0.5,
-    octave_contribution: f64 = 0.5,
-    octave_eccentricity: f64 = 0.5,
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
     /// Lights the approximation by the sphere light (shaders/clouds/sphere_graph.slang),
-    /// its cells made and solved each frame, in place of the octaves.
+    /// its cells made and solved each frame, in place of Wrenninge, Kulla and Lundqvist
+    /// 2013's octaves (shaders/modes/cloud_bench.slang's `Octaves`), which bake and
+    /// solve nothing.
     sphere_light: bool = true,
     /// The sweeps of its solve, from nothing each frame, and the radius their weights
     /// take the sweep's eigenvalues to lie within.
@@ -226,7 +214,7 @@ pub const CloudBench = struct {
     /// which the cells' light after the sweeps before gives off, through a field of
     /// voxels as wide as the reach (shaders/modes/cloud_far.slang); none to leave that
     /// light out, the rays seeing the clear sky past the reach.
-    sphere_light_far_sweeps: u32 = 0,
+    sphere_light_far_sweeps: u32 = 2,
     /// The approximation's steps along the view, as a multiple of those its march would
     /// take at MARCH_STEP_VOXELS (modes/cloud_bench.slang): fewer leave the converged
     /// image as it is, the march being jittered, and add a little noise.
@@ -342,7 +330,6 @@ pub const CloudBench = struct {
             .march = .{ @floatCast(bench.view_steps), @floatCast(bench.sphere_light_reach_m / metres_per_unit), @floatFromInt(bench.sphere_light_sweeps), @floatCast(bench.sphere_light_radius) },
             .options = .{ @backingInt(bench.view), if (single_scattering) 1 else bench.bounce_limit, @bitCast(flags), bench.sphere_light_cut_sweeps },
             .samples = @splat(0),
-            .octaves = .{ @floatFromInt(bench.octaves), @floatCast(bench.octave_attenuation), @floatCast(bench.octave_contribution), @floatCast(bench.octave_eccentricity) },
             .sky = .{
                 @floatFromInt(bench.sky_side),
                 @floatCast(bench.sky_tile_m / metres_per_unit),

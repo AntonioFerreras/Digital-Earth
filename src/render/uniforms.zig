@@ -62,7 +62,6 @@ pub const CloudBenchUniforms = extern struct {
     march: [4]f32,
     options: [4]u32,
     samples: [4]u32,
-    octaves: [4]f32,
     sky: [4]f32,
     sky_far: [4]f32,
     sky_cover: [4]f32,
