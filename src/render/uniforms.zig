@@ -52,7 +52,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     view_cascades: bool = false,
     sphere_light_cut_skips_table: bool = false,
     sphere_light_surface_floor: bool = false,
-    _: u23 = 0,
+    light_network: bool = false,
+    _: u22 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -93,6 +94,10 @@ pub const brick_cascades_max = 8;
 pub const SphereGraphUniforms = extern struct {
     capacities: [4]u32,
     reach: [4]f32,
+};
+
+pub const LightNetworkUniforms = extern struct {
+    counts: [4]u32,
 };
 
 pub const BrickMapUniforms = extern struct {

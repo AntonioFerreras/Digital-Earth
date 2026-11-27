@@ -56,6 +56,13 @@ const usage =
     \\  --out-graph <file>             also the cloud bench's sphere light's cells as the
     \\                                 last frame left them, for
     \\                                 python/clouds/sphere_graph_check.py
+    \\  --out-samples <file>           also samples for fitting a network to the cloud
+    \\                                 bench's light, for python/clouds/light_network:
+    \\                                 every frame traces 64 paths from each
+    \\  --samples <n>                  how many of them (default: 32768)
+    \\  --light-network <file.f32>     the cloud bench's light network, from
+    \\                                 python/clouds/light_network/export.py, in place
+    \\                                 of the one built in
     \\  --seed <n>                     first frame of the random-number key (default: 0);
     \\                                 renders seeded --spp apart are independent
     \\  --jobs <file.zon>              several images on one renderer: a list of
@@ -109,6 +116,9 @@ const RenderArguments = struct {
     sample_count: u32 = 64,
     out_linear_path: ?[]const u8 = null,
     out_graph_path: ?[]const u8 = null,
+    out_samples_path: ?[]const u8 = null,
+    light_network_path: ?[]const u8 = null,
+    network_samples: u32 = 32768,
     single_scattering: bool = false,
     no_clouds: bool = false,
     clouds_only: bool = false,
@@ -226,6 +236,12 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.render.out_linear_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--out-graph")) {
             arguments.render.out_graph_path = try nextValue(args, &index);
+        } else if (std.mem.eql(u8, arg, "--light-network")) {
+            arguments.render.light_network_path = try nextValue(args, &index);
+        } else if (std.mem.eql(u8, arg, "--out-samples")) {
+            arguments.render.out_samples_path = try nextValue(args, &index);
+        } else if (std.mem.eql(u8, arg, "--samples")) {
+            arguments.render.network_samples = try parseCount(arg, try nextValue(args, &index), render.CloudBench.samples_max);
         } else if (std.mem.eql(u8, arg, "--single-scattering")) {
             arguments.render.single_scattering = true;
         } else if (std.mem.eql(u8, arg, "--no-clouds")) {
@@ -390,6 +406,8 @@ const RenderJob = struct {
     out_linear: ?[]const u8 = null,
     bench_view: ?render.scene.CloudBench.View = null,
     spp: u32 = 64,
+    out_samples: ?[]const u8 = null,
+    samples_seed: u32 = 0,
 };
 
 /// Headless: renders `--spp` frames on a device without a window, then writes the
@@ -404,7 +422,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
     defer data_root.close(io);
     var jobs_arena: std.heap.ArenaAllocator = .init(gpa);
     defer jobs_arena.deinit();
-    const single = [_]RenderJob{.{ .out = arguments.out_path orelse "render.png", .out_linear = options.out_linear_path, .spp = options.sample_count }};
+    const single = [_]RenderJob{.{ .out = arguments.out_path orelse "render.png", .out_linear = options.out_linear_path, .spp = options.sample_count, .out_samples = options.out_samples_path, .samples_seed = arguments.seed }};
     const jobs: []const RenderJob = if (arguments.jobs_path) |path| try loadJobs(gpa, jobs_arena.allocator(), io, path) else &single;
 
     const start = Io.Timestamp.now(io, .awake);
@@ -416,6 +434,14 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
     defer renderer.deinit();
     const pixels = try gpa.alloc(u8, @as(usize, options.size[0]) * options.size[1] * 4);
     defer gpa.free(pixels);
+    if (options.light_network_path) |path| switch (renderer.mode) {
+        .cloud_bench => |*mode| {
+            const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
+            defer gpa.free(bytes);
+            try mode.setLightWeights(bytes);
+        },
+        else => return error.InvalidArguments,
+    };
     log.info("setup {d:.0} ms", .{milliseconds(start.durationTo(Io.Timestamp.now(io, .awake)))});
 
     for (jobs) |job| {
@@ -437,6 +463,10 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         }
         renderer.cloud_bench = job_config.cloud_bench;
         renderer.restart();
+        if (job.out_samples != null) switch (renderer.mode) {
+            .cloud_bench => |*mode| try mode.askSamples(.{ .samples = options.network_samples, .seed = job.samples_seed }),
+            else => return error.InvalidArguments,
+        };
         const frame_view = job_config.camera.view(job_config.sunDirection());
         try streamTiles(io, device, &renderer, frame_view, job_config.tone());
         const render_start = Io.Timestamp.now(io, .awake);
@@ -462,6 +492,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
                     std.debug.print("sphere light: {d} neighbours of {d}; {d} spheres with no room for theirs; {d} cells out of slots for exchanges; {d} cells of cut spheres, {d} spheres left whole for want of room, {d} cut cells out of slots for faces\n", .{ cells.neighbours, neighbours_max, cells.neighbour_spills, cells.exchange_spills, cells.cut_cells, cells.cut_spills, cells.cut_face_spills });
                 }
                 if (options.out_graph_path) |path| try mode.saveGraph(gpa, io, .cwd(), path);
+                if (job.out_samples) |path| try mode.saveSamples(gpa, io, .cwd(), path, job_config.cloud_bench.benchUniforms(false), .{ @floatCast(frame_view.position[0]), @floatCast(frame_view.position[1]), @floatCast(frame_view.position[2]), 0 });
             },
             else => {},
         }

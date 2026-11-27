@@ -174,6 +174,16 @@ pub const CloudBench = struct {
     /// 2013's octaves (shaders/modes/cloud_bench.slang's `Octaves`), which bake and
     /// solve nothing.
     sphere_light: bool = true,
+    /// Takes that light from a network fitted to path-traced skies of these clouds
+    /// (shaders/clouds/light_network.slang), which reads the cloud about each of the
+    /// bricks' nodes, in place of the cells: no cell is made or solved.
+    light_network: bool = false,
+    /// Where the network takes the cloud's depth along each of its directions: from
+    /// the ways, rays a brick apart made once a frame, or by a walk from every node,
+    /// which is what it was first fitted to and many times slower. With `paths` it reads
+    /// nothing: the nodes' light is what paths traced from them find, more of them
+    /// each frame, which is what the network is fitted to and far slower still.
+    light_network_reads: LightNetworkReads = .ways,
     /// The sweeps of its solve, from nothing each frame, and the radius their weights
     /// take the sweep's eigenvalues to lie within.
     sphere_light_sweeps: u32 = 16,
@@ -237,6 +247,7 @@ pub const CloudBench = struct {
     /// `sky_side` at most: the square's clouds fill the sphere pool's blocks
     /// (clouds/Spheres.zig's `clouds_max`).
     pub const SphereLightRead = enum(u8) { bricks, spheres };
+    pub const LightNetworkReads = enum(u8) { ways, walks, paths };
     pub const SunDepthRead = enum(u8) { walk, rays };
     pub const SphereLightCells = enum(u8) { whole, cut };
     pub const CascadesAbout = enum(u8) { camera, view };
@@ -322,7 +333,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.sphere_light, .sphere_light_direct = bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.sphere_light and bench.light_network };
         return .{
             .medium = .{ @floatCast(bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
@@ -339,7 +350,7 @@ pub const CloudBench = struct {
             .sky_far = .{ @floatCast(bench.sky_near_m / metres_per_unit), @floatCast(bench.sky_far_m / metres_per_unit), @floatFromInt(bench.sky_far_spheres), 0 },
             .sky_cover = .{ @floatCast(bench.sky_coverage), @floatCast(bench.sky_patchiness), @floatCast(bench.sky_patch_m / bench.sky_tile_m), @floatFromInt(@backingInt(bench.sky_shapes)) },
             .sky_sizes = .{ @floatCast(bench.sky_size_min), @floatCast(@max(bench.sky_size_min, bench.sky_size_max)), @floatCast(bench.sky_size_power), @floatFromInt(bench.sky_seed) },
-            .far_light = .{ bench.sphere_light_far_sweeps, 0, 0, 0 },
+            .far_light = .{ bench.sphere_light_far_sweeps, @backingInt(bench.light_network_reads), 0, 0 },
         };
     }
 };

@@ -480,9 +480,11 @@ struct LightMarch : IViewMarch
         if (sun_shines)
         {
             float forward = forward_series(towards + view_depth + 0.5 * extinction * dt, single_phase, series_angle);
-            radiance += light.sun * (rescaled * exp(-share * towards) + extinction * dt * forward);
+            // The network's fluence is the whole less this beam at the bricks' nodes,
+            // which between them may come out below none.
+            radiance += light.sun * (rescaled * max(exp(-share * towards) + fluence.x, 0.0) + extinction * dt * forward);
         }
-        radiance += rescaled * (light.sun * fluence.x + fluence.yzw);
+        radiance += rescaled * fluence.yzw;
         transmittance *= exp(-step_depth);
         view_depth += extinction * dt;
     }

@@ -325,11 +325,7 @@ pub fn build(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, reach:
 /// `cut_sweeps` plain sweeps of their cells, on from the whole cells' numbers.
 pub fn solve(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweeps: u32, radius: f32, cut_sweeps: u32, far_sweeps: u32) gpu.Error!void {
     if (pool_threads == 0) return;
-    if (!graph.series_baked) {
-        try run.dispatch(graph.series_bake, graph.series_bake.groups(.{ series_size[0], series_size[1], 1 }));
-        graph.series_baked = true;
-        try run.lap("light: series");
-    }
+    try graph.bakeSeries(run);
     for (0..2) |_| {
         try run.dispatch(graph.clear, graph.clear.groups(Spheres.rows(@as(u64, pool_threads) * unknowns)));
         graph.latest ^= 1;
@@ -385,6 +381,14 @@ fn sweepWhole(graph: *SphereGraph, run: CloudBench.Run, pool_threads: u32, sweep
 pub fn lightBricks(graph: *const SphereGraph, run: CloudBench.Run, slot_groups: gpu.Buffer) gpu.Error!void {
     try run.dispatchIndirect(graph.light_bricks, slot_groups, 0);
     try run.lap("light: bricks");
+}
+
+/// Fills the forward series' table, which the light's march reads, where no frame has.
+pub fn bakeSeries(graph: *SphereGraph, run: CloudBench.Run) gpu.Error!void {
+    if (graph.series_baked) return;
+    try run.dispatch(graph.series_bake, graph.series_bake.groups(.{ series_size[0], series_size[1], 1 }));
+    graph.series_baked = true;
+    try run.lap("light: series");
 }
 
 /// What a kernel that declares the light's globals binds while no frame has asked for

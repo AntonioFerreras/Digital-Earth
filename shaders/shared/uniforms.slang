@@ -98,6 +98,9 @@ public static const uint CLOUD_BENCH_CUT_SKIPS_TABLE = 1u << 7;
 // A whole sphere's light is read no lower near its surface than the diffusion allows
 // there (clouds/sphere_light.slang's `surface_floor`).
 public static const uint CLOUD_BENCH_SURFACE_FLOOR = 1u << 8;
+// The bricks' light is the light network's (clouds/light_network.slang), no cell of
+// the sphere light made or solved.
+public static const uint CLOUD_BENCH_LIGHT_NETWORK = 1u << 9;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
@@ -111,6 +114,13 @@ public struct SphereGraphUniforms {
     // is cut into cells, zero for none cut; w: not zero for a sweep of the cut cells,
     // zero for one of every sphere's whole cell.
     public float4 reach;
+};
+
+// The light network's samples (modes/cloud_network.slang).
+public struct LightNetworkUniforms {
+    // x: the samples; y: which of the paths' dispatches this is; z: the paths a sample
+    // traces in one; w: the seed its draws are keyed by.
+    public uint4 counts;
 };
 
 // The cloud bench (modes/cloud_bench.slang).
@@ -147,7 +157,8 @@ public struct CloudBenchUniforms {
     public float4 sky_cover;
     public float4 sky_sizes;
     // x: the sphere light's sweeps on from the light of the clouds past its rays'
-    // reach (modes/cloud_far.slang), none to leave that light out; yzw: unused.
+    // reach (modes/cloud_far.slang), none to leave that light out; y: where the
+    // light network takes its nodes' light, scene.zig's `LightNetworkReads`; zw: unused.
     public uint4 far_light;
 };
 

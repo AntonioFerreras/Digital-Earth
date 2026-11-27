@@ -150,6 +150,7 @@ typedef enum en_format {
     EN_FORMAT_RGBA32_FLOAT = 5,
     /* Read with Load only: integer formats do not filter. */
     EN_FORMAT_R16_SINT = 6,
+    EN_FORMAT_RG16_FLOAT = 7,
 } en_format;
 
 enum {
