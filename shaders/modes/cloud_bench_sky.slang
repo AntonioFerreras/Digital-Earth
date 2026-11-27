@@ -87,18 +87,23 @@ void bake_sky_view(uint3 thread: SV_DispatchThreadID)
     bench_sky_view_target[thread.xy] = float4(sky_radiance(frame.camera_position.xyz, camera_direction(point)), 0.0);
 }
 
-// One thread, after `bake_sky`.
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void bake_sun(uint3 thread: SV_DispatchThreadID)
-{
-    bench_sun_target[uint2(0, 0)] = float4(sun_irradiance(bench.centre.xyz, frame.sun_direction.xyz), 0.0);
+// The threads that share the projection's directions out, each taking every
+// PROJECTION_THREADS-th: one thread looping over them all is slow however idle the GPU.
+static const uint PROJECTION_THREADS = 64;
+// Per thread and harmonic, the sky's radiance times the harmonic, summed over the
+// thread's directions.
+static groupshared float3 projection_sums[PROJECTION_THREADS * SH3_COUNT];
 
+// One group, after `bake_sky`.
+[shader("compute")]
+[numthreads(PROJECTION_THREADS, 1, 1)]
+void bake_sun(uint thread: SV_GroupIndex)
+{
     // A Fibonacci sphere of directions, each reading its nearest texel.
     float3 sky[SH3_COUNT];
     for (uint j = 0; j < SH3_COUNT; j++)
         sky[j] = 0.0;
-    for (uint i = 0; i < SKY_PROJECTION_DIRECTION_COUNT; i++)
+    for (uint i = thread; i < SKY_PROJECTION_DIRECTION_COUNT; i += PROJECTION_THREADS)
     {
         float z = 1.0 - (2.0 * float(i) + 1.0) / float(SKY_PROJECTION_DIRECTION_COUNT);
         float phi = float(i) * PI * (3.0 - sqrt(5.0));
@@ -110,7 +115,16 @@ void bake_sun(uint3 thread: SV_DispatchThreadID)
         for (uint j = 0; j < SH3_COUNT; j++)
             sky[j] += radiance * basis[j];
     }
-    float weight = 4.0 * PI / float(SKY_PROJECTION_DIRECTION_COUNT);
     for (uint j = 0; j < SH3_COUNT; j++)
-        bench_sun_target[uint2(1 + j, 0)] = float4(weight * sky[j], 0.0);
+        projection_sums[SH3_COUNT * thread + j] = sky[j];
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0)
+        bench_sun_target[uint2(0, 0)] = float4(sun_irradiance(bench.centre.xyz, frame.sun_direction.xyz), 0.0);
+    // A harmonic's sum is then a thread's.
+    if (thread >= SH3_COUNT)
+        return;
+    float3 summed = 0.0;
+    for (uint other = 0; other < PROJECTION_THREADS; other++)
+        summed += projection_sums[SH3_COUNT * other + thread];
+    bench_sun_target[uint2(1 + thread, 0)] = float4(4.0 * PI / float(SKY_PROJECTION_DIRECTION_COUNT) * summed, 0.0);
 }
