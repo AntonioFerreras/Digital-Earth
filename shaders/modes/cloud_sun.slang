@@ -4,9 +4,10 @@
 //
 //     mark_sun_rays     per brick that holds cloud, its rays, and of each cascade's
 //                       lattice the rays some brick's depths are read from
-//     trace_sun_rays    a marked ray from the sun's end of the cascades to where it
-//                       leaves its own: the optical depth so far, written where it
-//                       enters its cascade and at every brick of it that it enters
+//     trace_sun_rays    a marked ray from the sun's end of the cascades to their far
+//                       end: the optical depth so far, written where it enters its
+//                       cascade and at every brick of it that it enters, and the
+//                       whole of it
 //     plane_sun_depths  per brick and ray, the depth at the brick's sun plane: walked
 //                       from there as far as the next depth the ray has written
 //
@@ -36,6 +37,9 @@ RWTexture3D<float> brick_sun_leaving_target;
 // cascade on to the sun. What a frame leaves the next reads as no mark.
 [format("r16f")]
 RWTexture2DArray<float> sun_rays_target;
+// clouds/brick_map.slang's `sun_ray_depths`.
+[format("r16f")]
+RWTexture2DArray<float> sun_ray_depths_target;
 
 // The groups of a kernel a group to a slot lie in rows of this many, as
 // modes/cloud_bricks.slang's `count_bricks` counts them.
@@ -114,21 +118,18 @@ void trace_sun_rays(uint3 ray: SV_DispatchThreadID)
     if (entry == FLOAT_MAX)
     {
         sun_rays_target[ray] = 1.0;
+        sun_ray_depths_target[ray] = 0.0;
         return;
     }
-    // Past its own cascade the ray meets no brick it writes at.
-    float3 own = bricks.corners[ray.z].xyz;
-    float leave = box_exit(origin, away, inverse, own, own + brick_edge(ray.z) * float(bricks.size.x)) - entry;
     float extinction = bench.medium.x * bench.origin.w;
     float depth = 0.0;
-    bool within = false;
-    for (BrickWalk walk = BrickWalk(origin + entry * away, away, 0.0, last); walk.active() && walk.start < leave; walk.advance())
+    // The depth where the ray enters its cascade, negative before it does.
+    float entered = -1.0;
+    // The ray is walked through every cascade, for its whole depth.
+    for (BrickWalk walk = BrickWalk(origin + entry * away, away, 0.0, last); walk.active(); walk.advance())
     {
-        if (!within && walk.cascade <= ray.z)
-        {
-            within = true;
-            sun_rays_target[ray] = 1.0 + depth;
-        }
+        if (entered < 0.0 && walk.cascade <= ray.z)
+            entered = depth;
         if (walk.air())
             continue;
         uint slot = walk.word >> BRICK_SLOT_SHIFT;
@@ -139,13 +140,11 @@ void trace_sun_rays(uint3 ray: SV_DispatchThreadID)
             if (all(sample < SUN_SAMPLES))
                 brick_sun_leaving_target[sun_texel(slot - 1) + uint3(sample, 0)] = depth;
         }
-        // Deeper than the series tells depths apart, no brick behind reads more.
-        if (depth <= SERIES_DEPTH_MAX)
-            depth += walk.optical_depth(FLOAT_MAX, extinction, depth, 0.5);
+        depth += walk.optical_depth(FLOAT_MAX, extinction, depth, 0.5);
     }
     // A ray beside the cascade's box never enters it.
-    if (!within)
-        sun_rays_target[ray] = 1.0 + depth;
+    sun_rays_target[ray] = 1.0 + (entered < 0.0 ? depth : entered);
+    sun_ray_depths_target[ray] = depth;
 }
 
 // A group to a slot, a thread to a ray of its brick that is read.
@@ -177,7 +176,7 @@ void plane_sun_depths(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
         return;
     }
     float depth = 0.0;
-    for (BrickWalk walk = BrickWalk(from, sun, 0.0, brick.cascade); walk.active() && walk.start < leave && depth <= SERIES_DEPTH_MAX; walk.advance())
+    for (BrickWalk walk = BrickWalk(from, sun, 0.0, brick.cascade); walk.active() && walk.start < leave; walk.advance())
     {
         if (walk.air())
             continue;

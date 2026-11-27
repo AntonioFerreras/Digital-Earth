@@ -44,6 +44,10 @@ public Texture3D<float> brick_sun;
 // Per slot, the first of its brick's rays along each axis of the lattice, x in the
 // low half and y in the high.
 public StructuredBuffer<uint> brick_sun_first;
+// Per cascade, a texel to a ray of its lattice: the optical depth of the whole of it,
+// from the sun's end of the cascades to their far end, where a brick reads the ray.
+// Less the depth from a point on to the sun it is the depth on past the point.
+public Texture2DArray<float> sun_ray_depths;
 
 public static const uint BRICK_VOXELS = 8;
 public static const uint BRICK_SAMPLES = BRICK_VOXELS + 1;
@@ -433,13 +437,33 @@ public struct BrickWalk
         uint slot = word >> BRICK_SLOT_SHIFT;
         if (slot == 0 || depth > depth_max)
             return depth;
-        // A point on the brick's edge may round to just outside its rays.
-        float2 within = clamp(sun_ray(cascade, at) - float2(sun_first(brick_sun_first[slot - 1])), 0.0, float(SUN_SAMPLES - 1));
-        uint side = bricks.size.w;
-        float3 texels = float3(SUN_SAMPLES * side, SUN_SAMPLES * side, bricks.size.z / (side * side));
-        return depth + brick_sun.SampleLevel(linear_clamp, (float3(sun_texel(slot - 1)) + float3(0.5 + within, 0.5)) / texels, 0.0);
+        return depth + sun_plane_depth(slot - 1, cascade, at);
     }
 };
+
+// The optical depth from the sun plane of the brick of `slot`, in `cascade`, on to the
+// sun, between the brick's rays about `at`, a point of the brick.
+public float sun_plane_depth(uint slot, uint cascade, float3 at)
+{
+    // A point on the brick's edge may round to just outside its rays.
+    float2 within = clamp(sun_ray(cascade, at) - float2(sun_first(brick_sun_first[slot])), 0.0, float(SUN_SAMPLES - 1));
+    uint side = bricks.size.w;
+    float3 texels = float3(SUN_SAMPLES * side, SUN_SAMPLES * side, bricks.size.z / (side * side));
+    return brick_sun.SampleLevel(linear_clamp, (float3(sun_texel(slot)) + float3(0.5 + within, 0.5)) / texels, 0.0);
+}
+
+// The optical depth of the whole of the sun's ray through `at`, between the rays of
+// `cascade`'s lattice about it, which a brick that holds `at` reads.
+public float sun_ray_depth(uint cascade, float3 at)
+{
+    float2 ray = sun_ray(cascade, at);
+    float2 below = floor(ray);
+    float2 weight = ray - below;
+    int4 texel = int4(int2(below), int(cascade), 0);
+    float2 near = float2(sun_ray_depths.Load(texel), sun_ray_depths.Load(texel + int4(1, 0, 0, 0)));
+    float2 far = float2(sun_ray_depths.Load(texel + int4(0, 1, 0, 0)), sun_ray_depths.Load(texel + int4(1, 1, 0, 0)));
+    return lerp(lerp(near.x, near.y, weight.x), lerp(far.x, far.y, weight.x), weight.y);
+}
 
 // `depth_ahead` of the walk from `pos`, near cascade `near`, along `dir`.
 public float brick_optical_depth(float3 pos, float3 dir, uint near, float extinction, float reach, float depth_max, float offset)

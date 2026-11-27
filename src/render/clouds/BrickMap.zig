@@ -34,6 +34,8 @@ sun: gpu.Texture,
 sun_leaving: gpu.Texture,
 sun_first: gpu.Buffer,
 sun_rays: gpu.Texture,
+/// Per ray of `sun_rays`, the optical depth of the whole of it.
+sun_ray_depths: gpu.Texture,
 /// The kernels that make the sun depths, in `sun_steps`' order.
 sun_kernels: [sun_steps.len]CloudBench.Kernel,
 /// The kernels that make the bricks, in `steps`' order.
@@ -121,6 +123,8 @@ pub const Global = enum {
     brick_sun_first,
     brick_sun_first_target,
     sun_rays_target,
+    sun_ray_depths,
+    sun_ray_depths_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -193,6 +197,16 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .label = "cloud sun rays",
     });
     errdefer sun_rays.deinit();
+    const sun_ray_depths: gpu.Texture = try .init(device, .{
+        .kind = .@"2d_array",
+        .format = .r16_float,
+        .width = ray_side,
+        .height = ray_side,
+        .depth_or_layers = settings.cascades,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud sun rays' whole depths",
+    });
+    errdefer sun_ray_depths.deinit();
     var sun_kernels: [sun_steps.len]CloudBench.Kernel = undefined;
     var sun_compiled: usize = 0;
     errdefer for (sun_kernels[0..sun_compiled]) |kernel| kernel.deinit();
@@ -237,6 +251,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .sun_leaving = sun_leaving,
         .sun_first = sun_first,
         .sun_rays = sun_rays,
+        .sun_ray_depths = sun_ray_depths,
         .sun_kernels = sun_kernels,
         .kernels = kernels,
     };
@@ -287,6 +302,7 @@ fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_argume
 pub fn deinit(map: BrickMap) void {
     for (map.kernels) |kernel| kernel.deinit();
     for (map.sun_kernels) |kernel| kernel.deinit();
+    map.sun_ray_depths.deinit();
     map.sun_rays.deinit();
     map.sun_first.deinit();
     map.sun_leaving.deinit();
@@ -486,5 +502,6 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .brick_sun_leaving_target => .{ .texture = map.sun_leaving },
         .brick_sun_first, .brick_sun_first_target => .{ .buffer = map.sun_first },
         .sun_rays_target => .{ .texture = map.sun_rays },
+        .sun_ray_depths, .sun_ray_depths_target => .{ .texture = map.sun_ray_depths },
     };
 }

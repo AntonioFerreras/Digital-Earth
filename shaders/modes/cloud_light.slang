@@ -339,8 +339,9 @@ void spread_cells(uint3 thread: SV_DispatchThreadID)
 static const uint GROUP_ROW = 1u << 10;
 
 // A group to a slot, a thread to a node of its brick: the solve's fluence there, the
-// sun's corrected by the cloud towards the sun and past the node, which is walked
-// through the voxels. The view's march then reads the light with one fetch.
+// sun's corrected by the cloud towards the sun and past the node, read from the
+// bricks' sun depths, or walked through the voxels where a frame makes none. The
+// view's march then reads the light with one fetch.
 [shader("compute")]
 [numthreads(LIGHT_SAMPLES, LIGHT_SAMPLES, LIGHT_SAMPLES)]
 void light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
@@ -365,7 +366,17 @@ void light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     if ((bench.options.z & CLOUD_BENCH_SUN) != 0)
     {
         float full = bench.medium.x * bench.origin.w;
-        depths = float2(brick_optical_depth(pos, sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5), brick_optical_depth(pos, -sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5));
+        if ((bench.options.z & CLOUD_BENCH_SUN_RAYS) != 0)
+        {
+            // The brick's own sun depths, and what the ray's whole depth leaves past
+            // the node.
+            float edge = brick_edge(cascade);
+            float towards = brick_optical_depth(pos, sun, cascade, full, sun_plane(pos, sun, bricks.corners[cascade].xyz + float3(brick) * edge, edge), FLOAT_MAX, 0.5)
+                + sun_plane_depth(slot, cascade, pos);
+            depths = float2(towards, max(sun_ray_depth(cascade, pos) - towards, 0.0));
+        }
+        else
+            depths = float2(brick_optical_depth(pos, sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5), brick_optical_depth(pos, -sun, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, 0.5));
     }
     float tabled = (bench.options.z & CLOUD_BENCH_CUT_SKIPS_TABLE) != 0 ? whole : 1.0;
     brick_light_target[light_texel(slot) + node] = corrected_fluence(fluence, gradient, sun, depths, transport, tabled);
