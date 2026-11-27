@@ -341,7 +341,10 @@ void network_light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     uint side = bricks.size.x;
     uint cascade = index / (side * side * side);
     uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);
-    float3 pos = bricks.corners[cascade].xyz + (float3(brick) + float3(node) / float(LIGHT_SAMPLES - 1)) * brick_edge(cascade);
+    float3 low = bricks.corners[cascade].xyz + float3(brick) * brick_edge(cascade);
+    if (!brick_seen(low, brick_edge(cascade)))
+        return;
+    float3 pos = low + float3(node) / float(LIGHT_SAMPLES - 1) * brick_edge(cascade);
     float inputs[NETWORK_INPUTS] = network_reads(slot, cascade, brick, pos, network.counts.y != 0);
     // Held to the range the network was fitted within, whatever it reads.
     float outputs[NETWORK_OUTPUTS] = network_outputs(inputs);

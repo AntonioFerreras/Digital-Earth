@@ -4,7 +4,8 @@
 // depths.
 //
 //     mark_ways    per brick that holds cloud and way, its rays, and of each cascade's
-//                  lattice the rays some brick's depths are read from
+//                  lattice the rays the depths of some brick the view may read are
+//                  read from
 //     trace_ways   a marked ray from the way's end of the cascades to their far end:
 //                  the depth so far, written where it enters its cascade and at every
 //                  brick of it that it enters
@@ -136,7 +137,7 @@ void mark_ways(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
         way_first_target[WAY_COUNT * brick.slot + sample.z] = first.x | first.y << 16;
     uint2 ray = first + sample.xy;
     float reach = READ_REACH * brick.edge;
-    bool read = all(ray < way_rays())
+    bool read = brick_seen(brick.low, brick.edge) && all(ray < way_rays())
         && box_entry(way.ray_point(brick.cascade, float2(ray)), way.towards, safe_inverse(way.towards), brick.low - reach, brick.low + brick.edge + reach) != FLOAT_MAX;
     uint3 texel = way_texel(brick.slot, sample.z) + uint3(sample.xy, 0);
     way_depths_target[texel] = float2(read ? -1.0 : 0.0, 0.0);

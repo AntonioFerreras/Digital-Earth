@@ -36,6 +36,21 @@ public static const uint NETWORK_OUTPUTS = 4;
 // The transport depth past which a direction's read stops.
 public static const float DIRECTION_DEPTH_MAX = 32.0;
 
+// Whether the view's march may read the light of the brick at `low`, of edge `edge`:
+// the ball about it reaches into the camera's frustum. A brick it does not is left
+// without light.
+public bool brick_seen(float3 low, float edge)
+{
+    float3 from = low + 0.5 * edge - to_bench(frame.camera_position.xyz);
+    float radius = 0.5 * sqrt(3.0) * edge;
+    float ahead = dot(from, frame.camera_forward.xyz);
+    // The tangents of the frustum's half angles across and up.
+    float2 half = frame.camera_forward.w * float2(frame.camera_right.w, 1.0);
+    float2 aside = abs(float2(dot(from, frame.camera_right.xyz), dot(from, frame.camera_up.xyz)));
+    // A side plane's unit normal makes the ball's radius this much more aside.
+    return all(aside <= ahead * half + radius * sqrt(1.0 + half * half));
+}
+
 // The frame the cloud is read in: the bench's.
 public struct ReadFrame
 {
