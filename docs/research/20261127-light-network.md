@@ -79,7 +79,10 @@ Against a walk from the point the ways are coarse: their depths correlate 0.97 i
 second cascade and 0.92 in the fourth, their once scattered sun 0.87 and 0.69 at
 0.1 /m and 0.77 and 0.56 at 0.2 /m. A brick of the second cascade is 0.9 transport
 mean free paths at 0.1 /m and 1.8 at 0.2 /m, and the light a view sees lies within
-about one of the surface. `light_network_reads = .walks` reads the same inputs by a
+about one of the surface. The loss is across the rays and not along them: with the
+sun's beam walked to each stretch's own point and taken four times a stretch for
+twice, the once scattered sun's correlation at 0.2 /m moves from 0.71 to 0.78 and the
+depths' not at all. `light_network_reads = .walks` reads the same inputs by a
 walk from every node along every direction, every quarter of a transport mean free
 path of it lit by the sun's depths at its own middle: exact, and a frame takes
 seconds.
