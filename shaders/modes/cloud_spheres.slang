@@ -310,7 +310,8 @@ struct Cluster
             float leaning = random.uniform(0.0, 0.5);
             float3 at = float3(half_length * random.uniform(-0.6, 0.6), TOWER_REST + radius, 0.5 * ROW_APART * float(rows - 1) * random.uniform(-0.6, 0.6));
             uint spheres = 2 + random.below(2 + uint(float(VARIED_TOWER_SPHERES_MAX - 3) * vigour));
-            for (uint k = 0; k < spheres && towers.y < VARIED_TOWERS_SPHERES_MAX; k++)
+            // A tower's spheres are those the cloud had room for.
+            for (uint k = 0; k < spheres && towers.y < VARIED_TOWERS_SPHERES_MAX && count < limit; k++)
             {
                 add(float4(at, radius), NO_PARENT);
                 towers.y++;
@@ -509,8 +510,13 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
                 }
             }
             GroupMemoryBarrierWithGroupSync();
+            // Every thread reads `trying` before the leader, on to the next step, writes
+            // it again: one that read the next step's would stay in this one alone.
             if (!trying)
+            {
+                GroupMemoryBarrierWithGroupSync();
                 break;
+            }
             float3 pos = tried.xyz + tried.w * fibonacci_direction(probe, PROBE_COUNT);
             bool held = false;
             for (uint other = 0; other < grown_count && !held; other++)
