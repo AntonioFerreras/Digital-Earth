@@ -207,7 +207,7 @@ pub const CloudBench = struct {
     /// thicker than about 3 loses the sun's light under its lit surface, and at 5.2
     /// clouds 2 and 4 times the recipe's size at 0.2 per metre are lit as well as one
     /// of its size (docs/outlines/20261126-sphere-light-cut-cells.md).
-    sphere_light_cells: SphereLightCells = .whole,
+    sphere_light_cells: SphereLightCells = .cut,
     sphere_light_cell_depth: f64 = 5.2,
     /// The sweeps of the cut cells and the whole ones about them, unweighted, on from
     /// the solve of every sphere's whole cell.

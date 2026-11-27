@@ -236,7 +236,7 @@ stages of 16 weighted and 8 plain sweeps, the six clouds: size 2, 19.4% uncut an
 
 ## The cut on the device
 
-The cut is in the bench behind `sphere_light_cells`, off by default
+The cut is in the bench behind `sphere_light_cells`, the default since 2026-11-27
 (`shaders/modes/cloud_cells.slang`'s `place_cuts` and the kernels named `*_cut_*`,
 `shaders/modes/cloud_light.slang`'s `spread_cells` and `sweep_cut`). A frame's dump
 checks against `sphere_graph_solve.py` part by part, on one cloud of size 2 with the

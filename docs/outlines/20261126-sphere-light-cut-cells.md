@@ -1,7 +1,7 @@
 # The sphere light's cells cut on the device: outline
 
-Proposed 2026-11-26 and built the same day behind `sphere_light_cells`, off by
-default. The sphere light is wrong on optically large spheres, and cutting a sphere's
+Proposed 2026-11-26 and built the same day behind `sphere_light_cells`, the default
+since 2026-11-27. The sphere light is wrong on optically large spheres, and cutting a sphere's
 cell into smaller ones mends it (`docs/research/20261126_2-sphere-light-large-clouds.md`,
 which has what the built cut measures against the reference and what it costs); the
 NumPy solve does so (`python/clouds/sphere_graph_solve.py`, `build`'s `limit`). This
