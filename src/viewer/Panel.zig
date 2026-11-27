@@ -9,6 +9,7 @@ const EarthMaps = @import("../assets/EarthMaps.zig");
 const Renderer = @import("../render/Renderer.zig");
 const View = @import("../render/View.zig");
 const scene = @import("../render/scene.zig");
+const uniforms = @import("../render/uniforms.zig");
 const Post = @import("../render/Post.zig");
 const Config = @import("Config.zig");
 const InputList = @import("InputList.zig");
@@ -340,6 +341,11 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const far_spheres_min: u32 = 1;
     const far_spheres_max: u32 = scene.CloudBench.sky_far_spheres_max;
     _ = c.ImGui_SliderScalarEx("sky far spheres", c.ImGuiDataType_U32, &bench.sky_far_spheres, &far_spheres_min, &far_spheres_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    {
+        const billows_min: u32 = 0;
+        const billows_max: u32 = uniforms.billow_scales;
+        _ = c.ImGui_SliderScalarEx("billows off screen", c.ImGuiDataType_U32, &bench.off_screen_billows, &billows_min, &billows_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    }
     enumCombo(scene.CloudBench.Light, "cloud light", &bench.light);
     enumCombo(scene.CloudBench.CascadesAbout, "cascades about", &bench.cascades_about);
     if (bench.light != .octaves) enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);

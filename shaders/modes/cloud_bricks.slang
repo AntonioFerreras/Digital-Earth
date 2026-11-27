@@ -333,9 +333,9 @@ static groupshared uint reaching_count;
 static groupshared uint density_sum;
 static const uint DENSITY_STEPS = 255;
 
-// From `point` to the surface of the pool's sphere `index` as its cloud's billows
-// displace it, where the density fades over `fade`.
-float displaced(uint index, float3 point, float fade)
+// From `point` to the surface of the pool's sphere `index` as its cloud's first
+// `scales_max` scales of billows displace it, where the density fades over `fade`.
+float displaced(uint index, float3 point, float fade, uint scales_max)
 {
     float4 sphere = cloud_spheres[index];
     float2 band = sphere_bands[index];
@@ -347,7 +347,7 @@ float displaced(uint index, float3 point, float fade)
     float rest = billow_reach(1, cloud.seed.z);
     float2 held = band / cloud.place.w + float2(rest, -rest);
     float4 recipe_sphere = float4(cloud.to_recipe(sphere.xyz), sphere.w / cloud.place.w);
-    return cloud.place.w * displaced_distance(cloud.to_recipe(point), recipe_sphere, cloud.seed.x, billows_shown(cloud.seed.z, recipe_fade), recipe_fade, held).x;
+    return cloud.place.w * displaced_distance(cloud.to_recipe(point), recipe_sphere, cloud.seed.x, min(billows_shown(cloud.seed.z, recipe_fade), scales_max), recipe_fade, held).x;
 }
 
 // A group to a slot, a thread to a sample. The threads first keep, of the spheres the
@@ -407,6 +407,9 @@ void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint t
     }
     GroupMemoryBarrierWithGroupSync();
     uint reached = min(reaching_count, REACHING_MAX);
+    // No ray from the camera crosses a brick out of view: only the light reads it, and
+    // what it reads of a brick the finer scales barely change.
+    uint scales_max = brick_seen(low, edge) ? BILLOWS_MAX : bench.detail.x;
     float3 point = low + float3(sample) * voxel;
     // How near the union's surface is, negative inside, as far as the spheres settle it
     // with no billow read, and the sphere that holds the sample deepest.
@@ -435,7 +438,7 @@ void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint t
         // Farther than a surface already read, even were it displaced the most.
         if (distance(point, sphere.xyz) - sphere.w - sphere_bands[of_pool].y > min(nearest, 0.5 * voxel))
             continue;
-        nearest = min(nearest, displaced(of_pool, point, voxel));
+        nearest = min(nearest, displaced(of_pool, point, voxel, scales_max));
         settled = nearest < -0.5 * voxel;
     }
     float density = settled ? 1.0 : saturate(0.5 - nearest / voxel);

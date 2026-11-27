@@ -163,6 +163,9 @@ public struct CloudBenchUniforms {
     // reach (modes/cloud_far.slang), none to leave that light out; y: where the
     // light network takes its nodes' light, scene.zig's `LightNetworkReads`; zw: unused.
     public uint4 far_light;
+    // x: the scales of billows a brick out of the camera's frustum is filled with;
+    // yzw: unused.
+    public uint4 detail;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).

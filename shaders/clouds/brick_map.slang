@@ -137,6 +137,20 @@ public float3 sun_ray_point(uint cascade, float2 ray)
     return bricks.corners[cascade].xyz + across.x * bricks.sun_across[0].xyz + across.y * bricks.sun_across[1].xyz;
 }
 
+// Whether the ball about the brick at `low`, of edge `edge`, reaches into the camera's
+// frustum: whether a ray from the camera may cross the brick.
+public bool brick_seen(float3 low, float edge)
+{
+    float3 from = low + 0.5 * edge - to_bench(frame.camera_position.xyz);
+    float radius = 0.5 * sqrt(3.0) * edge;
+    float ahead = dot(from, frame.camera_forward.xyz);
+    // The tangents of the frustum's half angles across and up.
+    float2 half = frame.camera_forward.w * float2(frame.camera_right.w, 1.0);
+    float2 aside = abs(float2(dot(from, frame.camera_right.xyz), dot(from, frame.camera_up.xyz)));
+    // A side plane's unit normal makes the ball's radius this much more aside.
+    return all(aside <= ahead * half + radius * sqrt(1.0 + half * half));
+}
+
 bool cascade_holds(uint cascade, float3 pos)
 {
     float3 local = pos - bricks.corners[cascade].xyz;

@@ -166,6 +166,10 @@ pub const CloudBench = struct {
     sky_near_m: f64 = 5000,
     sky_far_m: f64 = 15000,
     sky_far_spheres: u32 = sky_far_spheres_max,
+    /// The scales of billows the bricks out of the camera's view are filled with, of
+    /// the clouds' own: no ray from the camera crosses them, and the light they hold
+    /// back or give barely sees the finer scales, which are most of the fill's work.
+    off_screen_billows: u32 = uniforms.billow_scales,
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
@@ -356,6 +360,7 @@ pub const CloudBench = struct {
             .sky_cover = .{ @floatCast(bench.sky_coverage), @floatCast(bench.sky_patchiness), @floatCast(bench.sky_patch_m / bench.sky_tile_m), @floatFromInt(@backingInt(bench.sky_shapes)) },
             .sky_sizes = .{ @floatCast(bench.sky_size_min), @floatCast(@max(bench.sky_size_min, bench.sky_size_max)), @floatCast(bench.sky_size_power), @floatFromInt(bench.sky_seed) },
             .far_light = .{ bench.sphere_light_far_sweeps, @backingInt(bench.light_network_reads), 0, 0 },
+            .detail = .{ bench.off_screen_billows, 0, 0, 0 },
         };
     }
 };

@@ -320,6 +320,24 @@ distances under 0.6 and 2.7 ms, the lists and the writes 1.2 and 1.9 ms.
   stead, the fill is as long: 13.8 to 14.4 ms 3 km on for 14.6. The time is the
   arithmetic of the billows and of the distance about them, by how much of it is
   done.
+- **Fewer billows out of view.** `off_screen_billows`: a brick whose ball does not
+  reach the camera's frustum is filled with the clouds' first scales of billows
+  alone, none with 0. No ray from the camera crosses it, so what the view shows of
+  the cloud itself is unchanged; its shadows and light are what change. 0.1 /m, the
+  fill's GPU ms, the error against the full detail's reference at the preset's view,
+  and the image's change from full detail, mean over every pixel and most, of 255:
+
+  | scales out of view | fill, preset's view | fill, 3 km on | error | change, preset's view | 3 km on |
+  | --- | --- | --- | --- | --- | --- |
+  | 3, all | 7.0 | 15.3 | 7.1 | | |
+  | 2 | 6.4 | 13.9 | 7.1 | 0.05, 5 | 0.08, 3 |
+  | 1 | 5.9 | 12.9 | 7.2 | 0.10, 7 | 0.19, 8 |
+  | 0 | 4.8 | 10.2 | 7.3 | 0.21, 11 | 0.40, 19 |
+
+  With none out of view the plain spheres shade more: a cloud's top under one out of
+  view comes out up to 19 of 255 darker (screenshots/light-network/off_screen_billows.png).
+  A brick that comes into view as the camera turns takes its billows back at once,
+  and the light about it moves by as much.
 - **Left.** The bricks the view does not see, some 40% and 70% of them, are filled
   as finely as those it does, though the light reads little but their means.
 
