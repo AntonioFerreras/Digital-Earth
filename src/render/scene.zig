@@ -165,7 +165,7 @@ pub const CloudBench = struct {
     /// `sky_far_spheres` at its most every cloud grows them all.
     sky_near_m: f64 = 5000,
     sky_far_m: f64 = 15000,
-    sky_far_spheres: u32 = 64,
+    sky_far_spheres: u32 = sky_far_spheres_max,
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
