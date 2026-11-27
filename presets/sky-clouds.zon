@@ -88,7 +88,7 @@
         .sky_time_s = 0,
         .sky_seed = 2,
         .blue_noise = true,
-        .view_steps = 0.4,
+        .view_steps = 0.25,
         .view_depth_max = 6.907755278982137,
         .sun_depth_max = 6,
         .volumes = .{

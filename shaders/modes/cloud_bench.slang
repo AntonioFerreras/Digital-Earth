@@ -38,25 +38,30 @@ Texture2D<float4> blue_noise;
 // varies within one.
 static const float MARCH_STEP_VOXELS = 0.5;
 
-// Where along its length each of the approximation's steps is read, in [0, 1): with
-// CLOUD_BENCH_BLUE_NOISE the blue noise tile at the pixel, shifted per accumulated
-// sample by a step of the R4 sequence (Roberts 2018), so that the phases of a sample
-// stay blue across the screen while a pixel's samples stratify; the shift wraps in
-// 32-bit fixed point, which no sample count degrades. Without it, the hash.
-float step_phase(uint2 pixel, uint sample, Rng rng)
+// Where along its length each of the approximation's steps is read, in [0, 1), and
+// in y where along theirs the steps of its first step's walk towards the sun are: with
+// CLOUD_BENCH_BLUE_NOISE two channels of the blue noise tile at the pixel, each shifted
+// per accumulated sample by a step of the R4 sequence (Roberts 2018), so that the
+// phases of a sample stay blue across the screen while a pixel's samples stratify; the
+// shift wraps in 32-bit fixed point, which no sample count degrades. Without it, the
+// hash.
+float2 step_phases(uint2 pixel, uint sample, Rng rng)
 {
     if ((bench.options.z & CLOUD_BENCH_BLUE_NOISE) == 0)
     {
         Rng hash = rng;
-        return hash.next4().x;
+        return hash.next4().xy;
     }
     uint2 size;
     blue_noise.GetDimensions(size.x, size.y);
-    uint fixed = uint(blue_noise.Load(int3(pixel % size, 0)).x * 4294967295.0) + sample * PHASE_SAMPLE_SHIFT;
-    return float(fixed >> 8u) * (1.0 / 16777216.0);
+    uint2 fixed = uint2(blue_noise.Load(int3(pixel % size, 0)).xy * 4294967295.0) + sample * PHASE_SAMPLE_SHIFT;
+    return float2(fixed >> 8u) * (1.0 / 16777216.0);
 }
 // 2^32 times the R4 sequence's first step.
 static const uint PHASE_SAMPLE_SHIFT = 3518318545u;
+// The R1 sequence's step, the golden ratio's fraction: by it the sun walks' phase
+// moves from one of a march's steps to the next, so that they stratify along the view.
+static const float PHASE_STEP = 0.6180339887498949;
 
 // The light: the sun's irradiance and the sky's radiance, each unless it is off, and
 // the direction towards the sun.
@@ -349,11 +354,15 @@ struct ViewMarch : IViewMarch
 // one, unless the density it reads makes that more optical depth than `march_steps`
 // allows a step: it is then cut to what is allowed, though no shorter than half a
 // voxel of the first cascade, and read again. A far cascade's voxel is many mean
-// free paths, and a step that long would read its light too deep in the cloud.
+// free paths, and a step that long would read its light too deep in the cloud. With
+// CLOUD_BENCH_DEEP_STEPS the half voxel lengthens with the depth marched as the
+// allowed depth does: what a longer step misses of the filter counts the less there
+// too.
 void march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, inout Rng rng)
 {
     float extinction = bench_extinction();
     float shortest = MARCH_STEP_VOXELS * brick_edge(0) / float(BRICK_VOXELS) / bench.march.x;
+    bool deep_steps = (bench.options.z & CLOUD_BENCH_DEEP_STEPS) != 0;
     for (BrickWalk walk = BrickWalk(pos, dir, 0.0, 0); walk.active() && march.active(); walk.advance())
     {
         if (walk.air())
@@ -363,7 +372,7 @@ void march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float p
         float t = walk.start;
         while (t < walk.stop && march.active())
         {
-            float dt = min(longest, walk.stop - t);
+            float dt = min(deep_steps ? longest * (1.0 + march.depth()) : longest, walk.stop - t);
             float3 position = pos + (t + phase * dt) * dir;
             float density = walk.density(position);
             float allowed = max(STEP_MAJORANT_DEPTH * (1.0 + march.depth()) / (bench.march.x * extinction * density), shortest);
@@ -389,7 +398,7 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
-    float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    float phase = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng).x;
     ViewMarch march = ViewMarch(ray.pos, ray.dir, bench.options.y > 1);
     march_bricks(march, ray.pos, ray.dir, phase, ray.s.rng);
     float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
@@ -423,9 +432,13 @@ struct LightMarch : IViewMarch
     float transmittance;
     // The optical depth along the view so far.
     float view_depth;
+    // Where along their length the steps of the next step's walk towards the sun are
+    // read.
+    float sun_phase;
 
-    __init(float3 dir)
+    __init(float3 dir, float sun_phase)
     {
+        this.sun_phase = sun_phase;
         cascade = 0;
         light = Light();
         sun_shines = any(light.sun > 0.0);
@@ -462,7 +475,8 @@ struct LightMarch : IViewMarch
     {
         float step_depth = share * extinction * dt;
         float rescaled = share * extinction * transmittance * step_integral(step_depth) * dt / (4.0 * PI);
-        float2 offsets = rng.next4().xy;
+        float2 offsets = float2(sun_phase, rng.next4().y);
+        sun_phase = frac(sun_phase + PHASE_STEP);
         float full = bench_extinction();
         // The optical depth towards the sun, as far as the series tells depths apart.
         float towards = 0.0;
@@ -501,9 +515,9 @@ void sphere_light_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
-    float phase = step_phase(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
-    LightMarch march = LightMarch(ray.dir);
-    march_bricks(march, ray.pos, ray.dir, phase, ray.s.rng);
+    float2 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    LightMarch march = LightMarch(ray.dir, phases.y);
+    march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
     float behind = exp(-march.view_depth);
     float3 radiance = march.radiance + behind * march.light.sky_background(ray.s.pixel) + (march.transmittance - behind) * march.light.sky_smoothed(ray.dir);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];

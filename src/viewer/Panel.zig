@@ -49,6 +49,7 @@ pub const ranges = struct {
     pub const cloud_profile_strength: Range = .{ .min = 0, .max = 1 };
     pub const cloud_profile_depth: Range = .{ .min = 0.1, .max = 100 };
     pub const bench_bounce_limit: Range = .{ .min = 1, .max = 16384 };
+    pub const bench_view_steps: Range = .{ .min = 0.05, .max = 1 };
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_cell_depth: Range = .{ .min = 1.5, .max = 10 };
@@ -310,6 +311,9 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     const bounce_limit_min: u32 = @intFromFloat(ranges.bench_bounce_limit.min);
     const bounce_limit_max: u32 = @intFromFloat(ranges.bench_bounce_limit.max);
     _ = c.ImGui_SliderScalarEx("bounces", c.ImGuiDataType_U32, &bench.bounce_limit, &bounce_limit_min, &bounce_limit_max, "%u", c.ImGuiSliderFlags_AlwaysClamp | c.ImGuiSliderFlags_Logarithmic);
+    _ = c.ImGui_Checkbox("blue noise", &bench.blue_noise);
+    slider("view steps", &bench.view_steps, ranges.bench_view_steps);
+    _ = c.ImGui_Checkbox("view steps lengthen", &bench.view_steps_lengthen);
     slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
     const side_min: u32 = 0;
@@ -428,6 +432,7 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .cloud_profile_strength = defaults.cloud_scattering.profile_strength,
         .cloud_profile_depth = defaults.cloud_scattering.profile_depth,
         .bench_bounce_limit = @as(f64, @floatFromInt(defaults.cloud_bench.bounce_limit)),
+        .bench_view_steps = defaults.cloud_bench.view_steps,
         .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
         .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
         .bench_volume_base_altitude_m = defaults.cloud_bench.volumes[0].base_altitude_m,

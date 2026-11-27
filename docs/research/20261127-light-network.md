@@ -218,6 +218,31 @@ to them are gone, and the ways' pools are 230 MB for 870.
   on three nodes an axis, an eighth of them corners, and between corners their reads
   are the corners' mean.
 
+## The view's march
+
+The march runs until the rescaled medium has let 0.001 through, 39 optical depths:
+390 m of cloud at 0.1 /m. Its step was half a voxel over `view_steps` whatever the
+depth, 5 m in the first cascade, the depth's lengthening of a step capped by it: a
+pixel of a cloud that fills the first cascade took 76 steps, the last 44 of them for
+a twentieth of the light. With `view_steps_lengthen` the half voxel lengthens with
+the depth marched as the allowed depth of a step does. Steps a pixel on cloud, the
+converged error at 0.1 /m, one sample against 64 of its own on the close cloud, of
+255, and the march's GPU ms:
+
+| | steps, close cloud | steps, preset | error | one sample | march, close cloud | preset |
+| --- | --- | --- | --- | --- | --- | --- |
+| as it was, `view_steps` 0.4 | 76 | 37 | 7.1 | 0.22 | 8.3 | 3.8 |
+| lengthened, 0.4 | 33 | 24 | 7.1 | 0.51 | 3.5 | 3.0 |
+| lengthened, 0.25 | 25 | 17 | 7.1 | 0.81 | 3.0 | 3.0 |
+| lengthened, 0.15 | 20 | 12 | 7.2 | 1.35 | 2.2 | |
+
+- 0.25 is the default now and the preset's. Below it the steps fall little: a step
+  ends where its brick does, and 390 m crosses some twenty bricks of the first
+  cascade.
+- The walk towards the sun from each step takes its phase from the blue noise tile's
+  second channel, moved from step to step by the golden ratio's fraction, in place of
+  the hash: one sample's noise 0.21 for 0.22.
+
 ## Not done
 
 - The viewer was not opened: the panel's choice and a moving camera are unseen.

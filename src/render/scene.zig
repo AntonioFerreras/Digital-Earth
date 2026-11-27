@@ -225,8 +225,14 @@ pub const CloudBench = struct {
     sphere_light_far_sweeps: u32 = 2,
     /// The approximation's steps along the view, as a multiple of those its march would
     /// take at MARCH_STEP_VOXELS (modes/cloud_bench.slang): fewer leave the converged
-    /// image as it is, the march being jittered, and add a little noise.
-    view_steps: f64 = 0.4,
+    /// image as it is, the march being jittered, and add a little noise, which the
+    /// blue noise keeps fine.
+    view_steps: f64 = 0.25,
+    /// Whether those steps lengthen with the depth the march has attenuated by: its
+    /// light falls as exp(-depth), so that deep in a cloud a step may be as many
+    /// times longer as it is one more than that depth, where without it every step of
+    /// a cloud that fills the first cascade is as short as at its surface.
+    view_steps_lengthen: bool = true,
     /// The optical depths past which the approximation stops marching: along the view,
     /// where what lies behind is dimmed by exp(-depth), and towards the sun, where the
     /// beam is, deeper by the log of the phase over the isotropic one.
@@ -332,7 +338,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light != .octaves, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light != .octaves, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen };
         return .{
             .medium = .{ @floatCast(bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,

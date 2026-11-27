@@ -101,6 +101,9 @@ public static const uint CLOUD_BENCH_SURFACE_FLOOR = 1u << 8;
 // The bricks' light is the light network's (clouds/light_network.slang), no cell of
 // the sphere light made or solved.
 public static const uint CLOUD_BENCH_LIGHT_NETWORK = 1u << 9;
+// The approximation's steps along the view lengthen with the depth it has marched
+// (modes/cloud_bench.slang's `march_bricks`).
+public static const uint CLOUD_BENCH_DEEP_STEPS = 1u << 10;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
