@@ -284,6 +284,23 @@ distances under 0.6 and 2.7 ms, the lists and the writes 1.2 and 1.9 ms.
   settles: a sixth less close to a large cloud and a little more at the preset's
   view. With the samples' bounds alone, no scale read past where a sample's own
   density is settled, 8 to 20% of the billows' reads are saved.
+- **One reading of a scale where it is decisive, tried and left out.** A scale is
+  read twice, under the point and where a plane of the scale's slope comes nearest.
+  Taking the point as settled after the first reading where that plane lies more than
+  K times the scales' reach left from it, and filling every sample both ways:
+
+  | K | readings saved, preset's view, 3 km on | samples told otherwise, of 41 and 130 million | of them from air to cloud or back |
+  | --- | --- | --- | --- |
+  | 1 | 26%, 28% | 40,484, 79,637 | 494, 8,139 |
+  | 1.25 | 20%, 22% | 1,938, 3,293 | 23, 401 |
+  | 1.5 | 14%, 17% | 330, 683 | 2, 20 |
+  | 2 | 7%, 10% | 21, 121 | 0, 0 |
+  | 3 | 2%, 4% | 0, 15 | 0, 0 |
+
+  The fill's time moves far less than its readings: with K 1.5 none at the preset's
+  view and 6% less 3 km on, with K 2 none and 2.5%, medians of eight runs each beside
+  the fill as it is, another program on the GPU throughout. A thread that stops
+  after one reading waits on those of its group that read twice.
 - **Left.** The bricks the view does not see, some 40% and 70% of them, are filled
   as finely as those it does, though the light reads little but their means.
 
