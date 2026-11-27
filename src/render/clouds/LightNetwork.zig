@@ -19,7 +19,12 @@ points: CloudBench.Kernel,
 paths: CloudBench.Kernel,
 /// The network, and the kernel that writes its light into the bricks.
 weights: gpu.Buffer,
-light_bricks: CloudBench.Kernel,
+light_kernels: [light_steps.len]CloudBench.Kernel,
+/// The nodes the network lights in a frame, how many they are, and the groups that
+/// light them.
+nodes: gpu.Buffer,
+node_cursor: gpu.Buffer,
+node_arguments: gpu.Buffer,
 /// The ways (shaders/modes/cloud_ways.slang): the slots' bricks' depths along every
 /// way, those where the rays leave the bricks, the first ray of each brick, the rays
 /// that are read and the whole depth of each.
@@ -74,6 +79,17 @@ const way_steps = [_]struct { entry: [*:0]const u8, over: enum { slots, rays }, 
     .{ .entry = "plane_ways", .over = .slots, .lap = "ways: planes" },
 };
 
+/// shaders/modes/cloud_network.slang's entries that light the bricks, in the order they
+/// run: a group to a slot of the bricks' pool, one group, or the groups `count_nodes`
+/// counted. BRICK_NODES there is the nodes a slot lists at most.
+const light_steps = [_]struct { entry: [*:0]const u8, over: enum { slots, one, nodes }, lap: ?[]const u8 }{
+    .{ .entry = "list_nodes", .over = .slots, .lap = null },
+    .{ .entry = "count_nodes", .over = .one, .lap = "network: list" },
+    .{ .entry = "network_light_nodes", .over = .nodes, .lap = "network: nodes" },
+    .{ .entry = "share_nodes", .over = .slots, .lap = "network: share" },
+};
+const brick_nodes = 27;
+
 /// The bricks the ways are made over (clouds/BrickMap.zig's `Settings`).
 pub const Bricks = struct { bricks: u32, cascades: u32, pool_side: u32, pool_depth: u32 };
 
@@ -82,6 +98,9 @@ pub const Global = enum {
     network_samples,
     network_tally,
     network_weights,
+    network_nodes,
+    network_cursor,
+    network_arguments,
     way_depths,
     way_depths_target,
     way_leaving_target,
@@ -126,14 +145,27 @@ pub fn init(device: gpu.Device, capacity: u32, bricks: Bricks) gpu.Kernel.Layout
         .label = "network weights",
     }, default_weights);
     errdefer weights.deinit();
-    const light_bricks: CloudBench.Kernel = try .init(device, "modes/cloud_network", "network_light_bricks", &.{});
-    errdefer light_bricks.deinit();
+    var light_kernels: [light_steps.len]CloudBench.Kernel = undefined;
+    var lighting: usize = 0;
+    errdefer for (light_kernels[0..lighting]) |kernel| kernel.deinit();
+    for (&light_kernels, light_steps) |*kernel, step| {
+        kernel.* = try .init(device, "modes/cloud_network", step.entry, &.{});
+        lighting += 1;
+    }
+    const slots = @as(u64, bricks.pool_side) * bricks.pool_side * bricks.pool_depth;
+    const nodes = try initCounts(device, slots * brick_nodes, false, null, "network nodes");
+    errdefer nodes.deinit();
+    // `count_nodes` empties the list for the frame after; the first frame's starts so.
+    const node_cursor = try initCounts(device, 2, false, std.mem.asBytes(&[2]u32{ 0, 0 }), "network node cursor");
+    errdefer node_cursor.deinit();
+    const node_arguments = try initCounts(device, 3, true, null, "network node arguments");
+    errdefer node_arguments.deinit();
     const way_depths = try initWayDepths(device, bricks, "network way depths");
     errdefer way_depths.deinit();
     const way_leaving = try initWayDepths(device, bricks, "network way depths, leaving");
     errdefer way_leaving.deinit();
     const way_first: gpu.Buffer = try .init(device, .{
-        .size = @as(u64, bricks.pool_side) * bricks.pool_side * bricks.pool_depth * way_count * @sizeOf(u32),
+        .size = slots * way_count * @sizeOf(u32),
         .element_size = @sizeOf(u32),
         .usage = .{ .shader_resource = true, .unordered_access = true },
         .memory = .device,
@@ -170,7 +202,10 @@ pub fn init(device: gpu.Device, capacity: u32, bricks: Bricks) gpu.Kernel.Layout
         .points = points,
         .paths = paths,
         .weights = weights,
-        .light_bricks = light_bricks,
+        .light_kernels = light_kernels,
+        .nodes = nodes,
+        .node_cursor = node_cursor,
+        .node_arguments = node_arguments,
         .way_depths = way_depths,
         .way_leaving = way_leaving,
         .way_first = way_first,
@@ -216,8 +251,14 @@ pub fn lightBricks(network: *LightNetwork, bench_run: CloudBench.Run, slot_group
     const asked = network.shared.counts[1];
     network.shared.counts[1] = @intFromBool(walked);
     defer network.shared.counts[1] = asked;
-    try bench_run.dispatchIndirect(network.light_bricks, slot_groups, 0);
-    try bench_run.lap("network: bricks");
+    for (network.light_kernels, light_steps) |kernel, step| {
+        switch (step.over) {
+            .slots => try bench_run.dispatchIndirect(kernel, slot_groups, 0),
+            .one => try bench_run.dispatch(kernel, .{ 1, 1, 1 }),
+            .nodes => try bench_run.dispatchIndirect(kernel, network.node_arguments, 0),
+        }
+        if (step.lap) |lap| try bench_run.lap(lap);
+    }
 }
 
 /// Paths from the nodes of every brick whose slot `slot_groups` counts, and their
@@ -238,6 +279,17 @@ pub fn setWeights(network: *const LightNetwork, device: gpu.Device, bytes: []con
     try network.weights.upload(device, 0, bytes);
 }
 
+/// Counts the kernels write.
+fn initCounts(device: gpu.Device, elements: u64, indirect_arguments: bool, initial: ?[]const u8, label: [*:0]const u8) gpu.Error!gpu.Buffer {
+    return .init(device, .{
+        .size = elements * @sizeOf(u32),
+        .element_size = @sizeOf(u32),
+        .usage = .{ .shader_resource = true, .unordered_access = true, .indirect_arguments = indirect_arguments },
+        .memory = .device,
+        .label = label,
+    }, initial);
+}
+
 fn initBuffer(device: gpu.Device, elements: u64, label: [*:0]const u8) gpu.Error!gpu.Buffer {
     return .init(device, .{
         .size = elements * @sizeOf(f32),
@@ -255,7 +307,10 @@ pub fn deinit(network: LightNetwork) void {
     network.way_first.deinit();
     network.way_leaving.deinit();
     network.way_depths.deinit();
-    network.light_bricks.deinit();
+    network.node_arguments.deinit();
+    network.node_cursor.deinit();
+    network.nodes.deinit();
+    for (network.light_kernels) |kernel| kernel.deinit();
     network.weights.deinit();
     network.paths.deinit();
     network.points.deinit();
@@ -317,6 +372,9 @@ pub fn resource(network: *const LightNetwork, global: Global) gpu.CommandList.Bi
         .network_samples => .{ .buffer = network.samples },
         .network_tally => .{ .buffer = network.tally },
         .network_weights => .{ .buffer = network.weights },
+        .network_nodes => .{ .buffer = network.nodes },
+        .network_cursor => .{ .buffer = network.node_cursor },
+        .network_arguments => .{ .buffer = network.node_arguments },
         .way_depths, .way_depths_target => .{ .texture = network.way_depths },
         .way_leaving_target => .{ .texture = network.way_leaving },
         .way_first, .way_first_target => .{ .buffer = network.way_first },

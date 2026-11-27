@@ -165,6 +165,32 @@ brick, way and ray a walk from the brick's plane to the next brick the ray wrote
 23 million of them. Of `network: bricks` the network is the lesser part: 32 wide
 it is 3.4 ms, so reading the 26 ways at 1.5 million nodes is about 3.
 
+## Only what the view reads
+
+Both the ways and the network cost by the bricks that hold cloud, and close to a large
+cloud the first cascade fills with them: 3 km on along the preset's view, 176,521
+bricks for its 56,801. Two cuts, far clouds growing all 128 of their spheres as they
+now do by default, GPU ms a frame of the light in all:
+
+| | the preset's view | 3 km on |
+| --- | --- | --- |
+| every brick, each its 27 nodes | 15.1 | 66.7 |
+| the bricks whose ball reaches the view's frustum | 9.9 | 21.5 |
+| and a node shared by bricks lit once | 8.0 | 18.7 |
+| the sphere light | 34.0 | 34.4 |
+
+- **The frustum.** A brick the view's march cannot reach takes no ray of the ways and
+  no light; the image is the same to 1 of 255.
+- **Shared nodes.** A node on a brick's face is its neighbour's too, 27 a brick for
+  about 8 of their own. The lit bricks list the nodes each lights, the network runs
+  over that list, and the others copy: `network: nodes` 1.0 ms and 1.3 ms for 5.0
+  and 13.5. Two bricks read a node they share a little apart, each by its own
+  rays, which showed as seams along the bricks' faces in a cloud's shade; lit once
+  they are gone, and the error at 0.1 /m is 7.8 for 7.7.
+- **What is left** is `ways: planes`, 3.6 ms and 11.2 ms.
+- **Not cut: bricks too deep to see.** The march runs to 6.9 transport depths of the
+  view, 490 m of cloud at 0.1 /m, which few clouds are deeper than.
+
 ## Not done
 
 - The viewer was not opened: the panel's choice and a moving camera are unseen.
@@ -188,9 +214,6 @@ it is 3.4 ms, so reading the 26 ways at 1.5 million nodes is about 3.
 2. **The planes.** Keeping the ways, store a ray's light where it leaves the brick
    rather than at the brick's plane: only the rays that miss the brick then need a
    walk.
-3. **The nodes that count.** 27 nodes a brick are 8 once the faces' are shared, and
-   a view reads only the bricks within a few transport mean free paths of what it
-   sees.
-4. **From 6.8 to 4.9.** Neither scenes nor weights: a read the walks lack, of which
+3. **From 6.8 to 4.9.** Neither scenes nor weights: a read the walks lack, of which
    the likeliest is the light scattered twice, the first read's own sum along each
    ray.

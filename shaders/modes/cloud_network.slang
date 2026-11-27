@@ -319,32 +319,139 @@ void network_paths(uint3 thread: SV_DispatchThreadID)
 static const float OUTPUT_MIN = -12.0;
 static const float OUTPUT_MAX = 6.0;
 
-// The groups of `network_light_bricks` lie in rows of this many, as
-// modes/cloud_bricks.slang's `count_bricks` counts them.
+// The groups of a kernel a group to a slot, and of `network_light_nodes`, lie in rows of
+// this many, as modes/cloud_bricks.slang's `count_bricks` counts the first.
 static const uint GROUP_ROW = 1u << 10;
+static const uint BRICK_NODES = LIGHT_SAMPLES * LIGHT_SAMPLES * LIGHT_SAMPLES;
+// The nodes `network_light_nodes` lights in one group.
+static const uint NODE_GROUP = 32;
 
-// A group to a slot, a thread to a node of its brick: the network's light there, the
-// sun's less the beam through the rescaled medium, which the view's march adds at each
-// of its steps. With `network.counts.y` not zero each direction is walked from the
-// node, which is slow and what the ways' depths stand in for.
+// The nodes the network lights, each once though as many as eight bricks hold it: per
+// node, BRICK_NODES times its slot and its place among its brick's.
+RWStructuredBuffer<uint> network_nodes;
+// The nodes listed so far, and those of the list `count_nodes` closed.
+RWStructuredBuffer<uint> network_cursor;
+RWStructuredBuffer<uint> network_arguments;
+
+// A brick the network lights: one of a slot that the view may read.
+struct LitBrick
+{
+    uint slot;
+    uint cascade;
+    uint3 place;
+    float edge;
+    float3 low;
+
+    // False where the group's slot holds no such brick.
+    [mutating]
+    bool find(uint3 group)
+    {
+        slot = group.y * GROUP_ROW + group.x;
+        if (slot >= min(brick_cursor[0], bricks.size.z))
+            return false;
+        uint index = brick_slots[slot];
+        // A brick whose voxels came out all air has given its slot up.
+        if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
+            return false;
+        uint side = bricks.size.x;
+        cascade = index / (side * side * side);
+        place = uint3(index % side, index / side % side, index / (side * side) % side);
+        edge = brick_edge(cascade);
+        low = bricks.corners[cascade].xyz + float3(place) * edge;
+        return brick_seen(low, edge);
+    }
+};
+
+// Which brick's node lights `node` of the lit brick at `place`: a node on a brick's
+// face is its neighbour's too, and of the lit bricks that hold it the one highest
+// along x, then y, then z lights it for them all. x the slot, yzw the node.
+uint4 node_owner(uint cascade, uint3 place, uint3 node)
+{
+    // In half edges, which the nodes are apart.
+    uint3 at = (LIGHT_SAMPLES - 1) * place + node;
+    bool3 on_face = at % (LIGHT_SAMPLES - 1) == 0;
+    float edge = brick_edge(cascade);
+    for (uint choice = 0; choice < 8; choice++)
+    {
+        bool3 lower = (choice & uint3(1, 2, 4)) != 0;
+        if (any(lower && !on_face))
+            continue;
+        int3 other = int3(at / (LIGHT_SAMPLES - 1)) - int3(lower);
+        if (any(other < 0) || any(other >= int(bricks.size.x)))
+            continue;
+        uint slot = brick_table[brick_index(cascade, uint3(other))] >> BRICK_SLOT_SHIFT;
+        if (slot != 0 && brick_seen(bricks.corners[cascade].xyz + float3(other) * edge, edge))
+            return uint4(slot - 1, at - (LIGHT_SAMPLES - 1) * uint3(other));
+    }
+    // The brick itself is among them.
+    return 0;
+}
+
+// Per node of the group's brick, whether the brick lights it; and where its nodes
+// start in the list.
+static groupshared uint node_listed[BRICK_NODES];
+static groupshared uint nodes_first;
+
+// A group to a slot, a thread to a node of its brick: lists the nodes the brick
+// lights.
 [shader("compute")]
 [numthreads(LIGHT_SAMPLES, LIGHT_SAMPLES, LIGHT_SAMPLES)]
-void network_light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
+void list_nodes(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID, uint thread: SV_GroupIndex)
 {
-    uint slot = group.y * GROUP_ROW + group.x;
-    if (slot >= min(brick_cursor[0], bricks.size.z))
+    LitBrick brick;
+    bool own = brick.find(group) && node_owner(brick.cascade, brick.place, node).x == brick.slot;
+    node_listed[thread] = uint(own);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0)
+    {
+        uint count = 0;
+        for (uint i = 0; i < BRICK_NODES; i++)
+            count += node_listed[i];
+        InterlockedAdd(network_cursor[0], count, nodes_first);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!own)
         return;
+    uint before = 0;
+    for (uint i = 0; i < thread; i++)
+        before += node_listed[i];
+    network_nodes[nodes_first + before] = BRICK_NODES * brick.slot + thread;
+}
+
+// Closes the list for `network_light_nodes`, whose groups it counts, and empties it for
+// the next frame's.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void count_nodes()
+{
+    uint nodes = network_cursor[0];
+    network_cursor[0] = 0;
+    network_cursor[1] = nodes;
+    uint groups = (nodes + NODE_GROUP - 1) / NODE_GROUP;
+    network_arguments[0] = min(groups, GROUP_ROW);
+    network_arguments[1] = (groups + GROUP_ROW - 1) / GROUP_ROW;
+    network_arguments[2] = 1;
+}
+
+// A thread to a listed node: the network's light there, the sun's less the beam
+// through the rescaled medium, which the view's march adds at each of its steps. With
+// `network.counts.y` not zero each direction is walked from the node, which is slow and
+// what the ways' depths stand in for.
+[shader("compute")]
+[numthreads(NODE_GROUP, 1, 1)]
+void network_light_nodes(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID)
+{
+    uint at = (group.y * GROUP_ROW + group.x) * NODE_GROUP + thread.x;
+    if (at >= network_cursor[1])
+        return;
+    uint slot = network_nodes[at] / BRICK_NODES;
+    uint within = network_nodes[at] % BRICK_NODES;
+    uint3 node = uint3(within % LIGHT_SAMPLES, within / LIGHT_SAMPLES % LIGHT_SAMPLES, within / (LIGHT_SAMPLES * LIGHT_SAMPLES));
     uint index = brick_slots[slot];
-    // A brick whose voxels came out all air has given its slot up.
-    if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
-        return;
     uint side = bricks.size.x;
     uint cascade = index / (side * side * side);
     uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);
-    float3 low = bricks.corners[cascade].xyz + float3(brick) * brick_edge(cascade);
-    if (!brick_seen(low, brick_edge(cascade)))
-        return;
-    float3 pos = low + float3(node) / float(LIGHT_SAMPLES - 1) * brick_edge(cascade);
+    float3 pos = bricks.corners[cascade].xyz + (float3(brick) + float3(node) / float(LIGHT_SAMPLES - 1)) * brick_edge(cascade);
     float inputs[NETWORK_INPUTS] = network_reads(slot, cascade, brick, pos, network.counts.y != 0);
     // Held to the range the network was fitted within, whatever it reads.
     float outputs[NETWORK_OUTPUTS] = network_outputs(inputs);
@@ -354,6 +461,20 @@ void network_light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     float3 bare = (bench.options.z & CLOUD_BENCH_SKY) != 0 ? sqrt(4.0 * PI) * bench_sun.Load(int3(1, 0, 0)).rgb : float3(0.0);
     // The first input is the log of one more than the transport depth towards the sun.
     brick_light_target[light_texel(slot) + node] = float4(exp(outputs[0]) - exp(1.0 - exp(inputs[0])), exp(float3(outputs[1], outputs[2], outputs[3])) * bare);
+}
+
+// A group to a slot, a thread to a node of its brick: a node another brick lit takes
+// that brick's light.
+[shader("compute")]
+[numthreads(LIGHT_SAMPLES, LIGHT_SAMPLES, LIGHT_SAMPLES)]
+void share_nodes(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
+{
+    LitBrick brick;
+    if (!brick.find(group))
+        return;
+    uint4 owner = node_owner(brick.cascade, brick.place, node);
+    if (owner.x != brick.slot)
+        brick_light_target[light_texel(brick.slot) + node] = brick_light_target[light_texel(owner.x) + owner.yzw];
 }
 
 // A group to a slot, a thread to a node of its brick: the light there by
