@@ -44,13 +44,13 @@ paths_each: u32,
 dispatches: u32,
 
 /// SAMPLE_VALUES and TALLY_VALUES in shaders/modes/cloud_network.slang.
-pub const sample_values = 570;
+pub const sample_values = 574;
 pub const tally_values = 47;
 
 /// NETWORK_INPUTS, NETWORK_WIDTH, NETWORK_LAYERS and NETWORK_OUTPUTS in
 /// shaders/clouds/light_network.slang, and the floats of the network they make: the
 /// inputs' means and scales, then every layer's weights and biases.
-const inputs = 57;
+const inputs = 59;
 const width = 64;
 const layers = 3;
 const outputs = 4;

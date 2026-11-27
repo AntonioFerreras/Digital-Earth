@@ -315,6 +315,10 @@ void network_paths(uint3 thread: SV_DispatchThreadID)
         network_tally[TALLY_VALUES * index + value] += tally[value];
 }
 
+// python/clouds/light_network/train.py's clamp of the outputs.
+static const float OUTPUT_MIN = -12.0;
+static const float OUTPUT_MAX = 6.0;
+
 // The groups of `network_light_bricks` lie in rows of this many, as
 // modes/cloud_bricks.slang's `count_bricks` counts them.
 static const uint GROUP_ROW = 1u << 10;
@@ -339,7 +343,10 @@ void network_light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);
     float3 pos = bricks.corners[cascade].xyz + (float3(brick) + float3(node) / float(LIGHT_SAMPLES - 1)) * brick_edge(cascade);
     float inputs[NETWORK_INPUTS] = network_reads(slot, cascade, brick, pos, network.counts.y != 0);
+    // Held to the range the network was fitted within, whatever it reads.
     float outputs[NETWORK_OUTPUTS] = network_outputs(inputs);
+    for (uint o = 0; o < NETWORK_OUTPUTS; o++)
+        outputs[o] = clamp(outputs[o], OUTPUT_MIN, OUTPUT_MAX);
     // The bare sky's fluence: its radiance over every direction.
     float3 bare = (bench.options.z & CLOUD_BENCH_SKY) != 0 ? sqrt(4.0 * PI) * bench_sun.Load(int3(1, 0, 0)).rgb : float3(0.0);
     // The first input is the log of one more than the transport depth towards the sun.

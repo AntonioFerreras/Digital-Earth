@@ -23,7 +23,9 @@ SUN_TAPS = slice(TAPS.stop, TAPS.stop + SUN_DIRECTIONS * len(RADII))
 SPHERES = slice(SUN_TAPS.stop, SUN_TAPS.stop + 18)
 # The network's inputs as the bricks' nodes take them from the ways (clouds/light_network.slang's `network_reads`), and
 # as walks from the point give them.
-NETWORK_INPUTS = 57
+# A point's own reads come first, then per direction the depth along it and the sun's light from it.
+NETWORK_OWN = 7
+NETWORK_INPUTS = NETWORK_OWN + 2 * DIRECTIONS
 INPUTS = slice(SPHERES.stop, SPHERES.stop + NETWORK_INPUTS)
 WALKED = slice(INPUTS.stop, INPUTS.stop + NETWORK_INPUTS)
 SH_COUNT = 16
@@ -62,12 +64,33 @@ def sky_parts(table, sun):
 
 
 def directions():
-    """The read frame's directions, x under the sun and y up, in the shader's order: (DIRECTIONS, 3), and which of
-    them the sun's taps follow."""
-    cells = [c for c in range(27) if c != 13]
-    offsets = np.array([[c % 3 - 1, c // 3 % 3 - 1, c // 9 - 1] for c in cells], np.float64)
+    """The read frame's directions, the bench's axes and diagonals, in the shader's order: (DIRECTIONS, 3), and which
+    of them the sun's taps follow."""
+    offsets = direction_cells()
     length = (offsets**2).sum(1)
     return offsets / np.sqrt(length)[:, None], length != 2
+
+
+def direction_cells():
+    """Each direction's neighbour of a cube's middle cell, as steps along x, y and z: (DIRECTIONS, 3) of -1, 0 or 1."""
+    return np.array([[c % 3 - 1, c // 3 % 3 - 1, c // 9 - 1] for c in range(27) if c != 13], np.float64)
+
+
+def symmetries():
+    """The turns and mirrorings of the frame about the vertical that take its directions to one another, eight of them:
+    per symmetry the directions' permutation, so that a read along direction d becomes that along `permutation[d]`, and
+    the 2 x 2 matrix that takes x and z along."""
+    cells = direction_cells()
+    index = {tuple(c): i for i, c in enumerate(cells.astype(int))}
+    out = []
+    for turn in range(4):
+        for mirror in (1, -1):
+            angle = turn * math.pi / 2
+            matrix = np.array([[round(math.cos(angle)), -round(math.sin(angle))], [round(math.sin(angle)), round(math.cos(angle))]], np.float64) @ np.diag([1.0, mirror])
+            moved = cells.copy()
+            moved[:, [0, 2]] = cells[:, [0, 2]] @ matrix.T
+            out.append((np.array([index[tuple(m)] for m in moved.astype(int)]), matrix))
+    return out
 
 
 class Samples:

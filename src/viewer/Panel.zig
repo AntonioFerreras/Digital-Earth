@@ -346,7 +346,6 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
         _ = c.ImGui_SliderScalarEx("sphere light sweeps", c.ImGuiDataType_U32, &bench.sphere_light_sweeps, &sweeps_min, &sweeps_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
     }
     _ = c.ImGui_Checkbox("light network", &bench.light_network);
-    if (bench.light_network) enumCombo(scene.CloudBench.LightNetworkReads, "light network reads", &bench.light_network_reads);
     enumCombo(scene.CloudBench.SphereLightCells, "sphere light cells", &bench.sphere_light_cells);
     slider("sphere light cell depth", &bench.sphere_light_cell_depth, ranges.bench_cell_depth);
     {

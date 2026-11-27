@@ -108,11 +108,18 @@ class Scenes:
                 # As the shader made them, so that the bench's own reads are the network's.
                 out.append(reads[:, S.INPUTS.start - S.HEAD : S.INPUTS.stop - S.HEAD])
             elif name == "ways_depths":
-                out.append(reads[:, S.INPUTS.start - S.HEAD : S.INPUTS.start - S.HEAD + 5 + S.DIRECTIONS])
+                out.append(reads[:, S.INPUTS.start - S.HEAD : S.INPUTS.start - S.HEAD + S.NETWORK_OWN + S.DIRECTIONS])
             elif name == "walked":
                 out.append(reads[:, S.WALKED.start - S.HEAD : S.WALKED.stop - S.HEAD])
+            elif name in ("walked_d_ways_i", "ways_d_walked_i"):
+                # A point's own reads and one set's depths with the other's light, to tell which of the two the ways lose.
+                ways = reads[:, S.INPUTS.start - S.HEAD : S.INPUTS.stop - S.HEAD]
+                walked = reads[:, S.WALKED.start - S.HEAD : S.WALKED.stop - S.HEAD]
+                first, second = (walked, ways) if name == "walked_d_ways_i" else (ways, walked)
+                split = S.NETWORK_OWN + S.DIRECTIONS
+                out.append(torch.cat([first[:, :split], second[:, split:]], 1))
             elif name == "walked_depths":
-                out.append(reads[:, S.WALKED.start - S.HEAD : S.WALKED.start - S.HEAD + 5 + S.DIRECTIONS])
+                out.append(reads[:, S.WALKED.start - S.HEAD : S.WALKED.start - S.HEAD + S.NETWORK_OWN + S.DIRECTIONS])
             elif name == "suntaps":
                 out.append(torch.log1p(self.share * reads[:, SUN_TAPS[0] : SUN_TAPS[1]]))
             elif name == "spheres":
@@ -145,6 +152,16 @@ class Scenes:
         """What the network's outputs' exponentials are fitted to: (rows, outputs)."""
         sun, sky = self.sun[rows, None], self.sky[rows] / self.bare[rows]
         return sun if light == "sun" else sky if light == "sky" else torch.cat([sun, sky], 1)
+
+
+def turned(inputs, symmetry, device):
+    """The shader's inputs, (rows, S.NETWORK_INPUTS), as the same clouds give them in a frame turned or mirrored by
+    `symmetry`, one of S.symmetries(): the light there is the same, so every sample is eight."""
+    permutation, matrix = symmetry
+    own = S.NETWORK_OWN
+    into = torch.tensor(np.argsort(permutation), device=device)
+    sun = inputs[:, 5:7] @ torch.tensor(matrix.T, dtype=inputs.dtype, device=device)
+    return torch.cat([inputs[:, :5], sun, inputs[:, own : own + S.DIRECTIONS][:, into], inputs[:, own + S.DIRECTIONS :][:, into]], 1)
 
 
 class Network(torch.nn.Module):
@@ -183,6 +200,7 @@ def main():
     parser.add_argument("--batch", type=int, default=16384)
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=3)
+    parser.add_argument("--decay", type=float, default=0.0, help="the weights' decay")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out")
     args = parser.parse_args()
@@ -199,12 +217,17 @@ def main():
     network = Network(probe.shape[1], args.width, args.layers, outputs).to(device)
     network.mean.copy_(probe.mean(0))
     network.scale.copy_(1.0 / probe.std(0).clamp_min(1e-3))
-    optimizer = torch.optim.Adam(network.parameters(), 2e-3)
+    optimizer = torch.optim.AdamW(network.parameters(), 2e-3, weight_decay=args.decay)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, 4e-3, total_steps=args.steps, pct_start=0.05)
     start = time.time()
+    symmetries = S.symmetries()
+    whole = sets in (["ways"], ["walked"])
     for step in range(args.steps):
         rows = torch.randint(0, train.count, (args.batch,), device=device)
-        prediction = torch.exp(network(train.reads_of(sets, rows)).clamp(-12.0, 6.0))
+        reads = train.reads_of(sets, rows)
+        if whole:
+            reads = turned(reads, symmetries[step % len(symmetries)], device)
+        prediction = torch.exp(network(reads).clamp(-12.0, 6.0))
         truth = train.truth(args.light, rows)
         loss = ((prediction - truth) ** 2 / (prediction.detach() ** 2 + 1e-4)).mean()
         optimizer.zero_grad()

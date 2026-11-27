@@ -1,7 +1,9 @@
 // The light network (src/render/clouds/LightNetwork.zig, python/clouds/light_network):
 // the sun's fluence and the sky's at a point from what is read of the cloud about it,
 // in place of the sphere light's solve. Its reads are dimensionless, lengths in
-// transport mean free paths, in a frame whose y is up and whose x lies under the sun.
+// transport mean free paths, along the bench frame's own axes and diagonals: the
+// bricks' nodes lie on lines along those, so that a line's light serves every node on
+// it.
 
 module light_network;
 
@@ -20,8 +22,9 @@ public StructuredBuffer<float> network_weights;
 // cell.
 public static const uint NETWORK_DIRECTIONS = 26;
 // A point's own reads: the transport depths towards the sun and on past the point,
-// the density there, the sun's height, and its cascade's voxel.
-public static const uint NETWORK_OWN = 5;
+// the density there, the sun's height, its cascade's voxel, and where the sun lies
+// about the vertical.
+public static const uint NETWORK_OWN = 7;
 // Then per direction the transport depth along it, and per direction the sun's light
 // that arrives from it after one scatter in the rescaled medium.
 public static const uint NETWORK_INPUTS = NETWORK_OWN + 2 * NETWORK_DIRECTIONS;
@@ -33,7 +36,7 @@ public static const uint NETWORK_OUTPUTS = 4;
 // The transport depth past which a direction's read stops.
 public static const float DIRECTION_DEPTH_MAX = 32.0;
 
-// The frame the cloud is read in.
+// The frame the cloud is read in: the bench's.
 public struct ReadFrame
 {
     public float3 x;
@@ -41,10 +44,8 @@ public struct ReadFrame
 
     public __init()
     {
-        float3 sun = frame.sun_direction.xyz;
-        float2 under = sun.xz;
-        x = dot(under, under) > 1e-6 ? normalize(float3(under.x, 0.0, under.y)) : float3(1.0, 0.0, 0.0);
-        z = cross(x, float3(0.0, 1.0, 0.0));
+        x = float3(1.0, 0.0, 0.0);
+        z = float3(0.0, 0.0, 1.0);
     }
 
     // The `index`-th of NETWORK_DIRECTIONS, and in w the square of its length before
@@ -250,6 +251,8 @@ public void own_reads(out float inputs[NETWORK_INPUTS], float2 depths, float den
     inputs[2] = density;
     inputs[3] = frame.sun_direction.y;
     inputs[4] = log(1.0 + brick_edge(cascade) / float(BRICK_VOXELS) * graph_transport());
+    inputs[5] = frame.sun_direction.x;
+    inputs[6] = frame.sun_direction.z;
 }
 
 // The network's outputs for `inputs`.
