@@ -1,0 +1,191 @@
+# A network for the clouds' light
+
+Asked: MRPNN served the sun well and the sky badly on the VDB clouds, and reading the
+density symmetrically about the point never held on dense or large clouds. Try it
+again on the spheres' clouds with their billows, since the sphere light's cost grows
+with the spheres; keep the sun's rays' depths; then see what the cloud's own making
+could hand a network. `presets/sky-clouds.zon`, 1920x1080, against the path traced
+reference; branch `cloud-network`.
+
+## What was built
+
+- **Samples from the bench itself.** `earth render --out-samples`
+  (shaders/modes/cloud_network.slang) draws points of a frame's clouds where a view
+  from the camera first scatters in the rescaled medium, which is how the sphere
+  light's march weighs its light, half of them moved to one of the eight nodes about
+  them that the bricks hold their light at. From each it traces paths as the
+  reference's, a direction drawn evenly and every scatter with the phase's reduced
+  peak: the sun's fluence past its first scatter, the sky's fluence in each colour,
+  and what the sphere light holds there. A scene of 8,192 points and 2,048 paths
+  takes 6 s. At 1,024 paths the sun's fluence at a point is known to 24% at the
+  median, a shaded point's worse; the sky's paths all end in the sky and are far
+  quieter.
+- **The network.** One of three layers of 64, 12,538 weights, from 59 inputs to the
+  log of the sun's whole fluence and of the sky's in each colour over the bare sky's
+  (python/clouds/light_network/train.py). The loss is the squared error over the
+  network's own value squared, whose minimum is the paths' mean whatever their
+  noise.
+- **In the bench** (`light_network` in the config, a checkbox in the panel) it
+  writes the bricks' nodes in place of the sphere light: no cell is made or solved,
+  and the view's march is the sphere light's own. Nothing is drawn per pixel, so it
+  adds no noise.
+
+## What it reads
+
+Every read is in transport mean free paths, so a cloud twice the size at half the
+extinction reads the same. A point's own: the transport depths towards the sun and on
+past the point, from the sun's rays as the sphere light's table takes them; the
+density; the sun's direction; its cascade's voxel. Then, along the 26 directions
+towards a cube's neighbours:
+
+- the transport depth to the cascades' end, and
+- the sun's light that arrives from there after one scatter in the rescaled medium.
+
+The first fits, on 40 scenes and scored at the points of 8 others, every read by a
+walk from the point in a frame turned to the sun; absolute error over the truth's
+sum, with what the paths' noise alone leaves at 0.07:
+
+| reads beside the point's own | inputs | sun | sky |
+| --- | --- | --- | --- |
+| the sphere light, for scale | | 0.254 | 0.130 |
+| none | 5 | 0.253 | 0.208 |
+| the spheres': how far outside the nearest, its radius and direction, its cloud | 22 | 0.220 | 0.101 |
+| depths along 14 directions | 19 | 0.165 | 0.072 |
+| depths along 26 | 31 | 0.154 | 0.061 |
+| those and the spheres' | 48 | 0.154 | 0.061 |
+| the density at 26 directions by 6 radii, MRPNN's symmetric stencil | 161 | 0.147 | 0.095 |
+| that stencil with the sun's depth at 14 by 6 of its points | 245 | 0.126 | 0.077 |
+| depths along 26 and the sun's once scattered light along 14 | 45 | 0.131 | |
+
+- The depths along 26 directions serve the sky better than the stencil's 156 taps do,
+  at a fifth of the inputs, and the sun as well.
+- What the sun gains from the stencil's sun depths, a ray's once scattered light
+  gives in one number a direction.
+- What the spheres tell adds nothing once the depths are read.
+
+## Depths along a direction are the sun's rays again
+
+A direction's depth at every node is what `sun: rays` makes for the sun. The ways
+(shaders/modes/cloud_ways.slang) are that pass for the 26 directions with rays a
+brick apart, 16 to a brick and way, each carrying the once scattered sun with its
+depth: a ray from the far end of the cascades adds what of the sun's beam each
+stretch scatters, by the bricks' sun depths, and fades what came from behind it. The
+directions are the bench frame's own axes and diagonals, with the sun's direction an
+input, so that a symmetry of the grid makes every sample eight.
+
+Against a walk from the point the ways are coarse: their depths correlate 0.97 in the
+second cascade and 0.92 in the fourth, their once scattered sun 0.87 and 0.69 at
+0.1 /m and 0.77 and 0.56 at 0.2 /m. A brick of the second cascade is 0.9 transport
+mean free paths at 0.1 /m and 1.8 at 0.2 /m, and the light a view sees lies within
+about one of the surface. `light_network_reads = .walks` reads the same inputs by a
+walk from every node along every direction, every quarter of a transport mean free
+path of it lit by the sun's depths at its own middle: exact, and a frame takes
+seconds.
+
+## What the nodes can hold
+
+`light_network_reads = .paths` lights the nodes by paths traced from them, what the
+network is fitted to, and the view's march reads them as it reads any light: the
+least error a light held at the bricks' nodes leaves. 64 frames of 16 paths a node:
+
+| | 0.1 /m | 0.2 /m |
+| --- | --- | --- |
+| the sphere light | 9.0 | 10.0 |
+| paths at the nodes | 4.9 | 4.7 |
+
+Half the sphere light's error is its light, and the rest the march's own.
+
+## Scenes matter more than reads
+
+The preset looks 14 degrees off a sun 7 degrees up: every cloud it sees is seen from
+its shaded side. Scenes with a camera and a sun drawn apart rarely are, and a
+network fitted to 45 of them came out a fifth too dark at the preset's points
+(log2 -0.38) though unbiased at their own. With 663 scenes, half of them looking
+within 40 degrees of the sun's bearing and half with a sun under 17 degrees, it is
+-0.10 and -0.02 there. 8,192 points a scene serve as well as 32,768: a scene is one
+sun, one sky and one extinction, and the fit was short of those. Past about 300
+scenes nothing moves: not more scenes, 60,000 steps for 14,000, a width of 128 for
+64, nor a decay of the weights. A width of 32 loses a point of the sun's 17.
+
+## Results
+
+Of 255, mean over 8 pixel blocks on cloud, against 256 samples of the reference;
+the approximation 32 samples, 8 with the walks:
+
+| | sphere light | network, ways | network, walks | paths at the nodes |
+| --- | --- | --- | --- | --- |
+| 0.1 /m | 9.0 | 7.6 | 6.8 | 4.9 |
+| the preset, 0.2 /m | 10.0 | 7.6 | 6.9 | 4.7 |
+| sun alone | 12.3 | 8.5 | 7.9 | |
+| sky alone | 6.2 | 3.6 | 3.1 | |
+| no billows | 7.4 | 7.4 | 6.9 | |
+
+A network 32 wide on the ways: 8.2, 7.9, 8.9, 3.9, 8.1.
+
+At the samples' points, absolute error over the truth's sum, the sun's then the
+sky's; the paths' noise leaves 0.05 of the sun's:
+
+| | sphere light | network, ways | network, walks |
+| --- | --- | --- | --- |
+| 6 scenes held out | 0.243, 0.179 | 0.171, 0.063 | 0.148, 0.057 |
+| the preset at 0.1 /m | 0.218, 0.119 | 0.182, 0.050 | 0.161, 0.041 |
+| the preset at 0.2 /m | 0.298, 0.119 | 0.207, 0.056 | 0.179, 0.044 |
+
+The sphere light's patches a sphere wide, lit or dark against their neighbours, are
+gone: the network's error is smooth, a cloud's whole shaded body a little bright or
+dark (screenshots/light-network/sheet_final_ways.png). With the sun alone the
+darkest tenth of the blocks still reads 1.2 to 1.35 times the reference.
+
+Under a sun moved half a degree a step, five steps, patches of 24 pixels at 0.1 /m:
+the reference changes 1.17 of 255 a step, the sphere light 0.91, the network 0.79;
+0.9% of the patches jump by more than 12 in each, and the network's changes follow
+the reference's, correlation 0.91, the sphere light's 0.89.
+
+## Cost
+
+1920x1080, the preset, 56,160 bricks, GPU ms a frame:
+
+| | sphere light, 0.1 /m | 0.2 /m | network, ways, either |
+| --- | --- | --- | --- |
+| cells, 12 kernels | 10.5 | 14.5 | |
+| sweeps, far light, cut sweeps | 9.6 | 12.2 | |
+| sun: mark, rays, planes | 1.8 | 1.8 | 1.8 |
+| ways: mark, rays, planes | | | 0.6, 1.2, 6.4 |
+| light: bricks, or network: bricks | 0.4 | 0.4 | 4.7 |
+| the light in all | 22.1 | 28.9 | 14.7 |
+
+The sphere light's cost follows the spheres and their optical size, the network's the
+bricks that hold cloud and nothing else. `ways: planes` is the largest part: per
+brick, way and ray a walk from the brick's plane to the next brick the ray wrote at,
+23 million of them. Of `network: bricks` the network is the lesser part: 32 wide
+it is 3.4 ms, so reading the 26 ways at 1.5 million nodes is about 3.
+
+## Not done
+
+- The viewer was not opened: the panel's checkbox and a moving camera are unseen.
+  The ways' rays are fixed in the bench frame and the cascades snap as before, so a
+  camera's move should change nothing between snaps.
+- Clouds cut in two, the config's `cloud_gap`, and the config's own clouds outside a
+  sky were in no scene.
+- The sky's light is fitted for the bench's own atmosphere, the sun's direction its
+  only handle on it. A sky to order 3 in harmonics was tallied and reads 12% off the
+  true sky's fluence, and by 24 parts of the sphere 5%, so a network for any sky
+  wants the parts or finer.
+
+## Next
+
+1. **Exact reads at the ways' cost.** The walks are 0.7 better than the ways in
+   every case and no model closes that. The ways' loss is their spacing: a ray a
+   brick from a node stands in for the ray through it. With the 26 directions along
+   the grid's own axes and diagonals, every node already lies on a line of nodes, and
+   a ray along each such line would serve its nodes with no reading between rays and
+   no `planes` pass: four times the rays, each writing its nodes as it passes.
+2. **The planes.** Keeping the ways, store a ray's light where it leaves the brick
+   rather than at the brick's plane: only the rays that miss the brick then need a
+   walk.
+3. **The nodes that count.** 27 nodes a brick are 8 once the faces' are shared, and
+   a view reads only the bricks within a few transport mean free paths of what it
+   sees.
+4. **From 6.8 to 4.9.** Neither scenes nor weights: a read the walks lack, of which
+   the likeliest is the light scattered twice, the first read's own sum along each
+   ray.

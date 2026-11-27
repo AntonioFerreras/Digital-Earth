@@ -111,6 +111,13 @@ class Scenes:
                 out.append(reads[:, S.INPUTS.start - S.HEAD : S.INPUTS.start - S.HEAD + S.NETWORK_OWN + S.DIRECTIONS])
             elif name == "walked":
                 out.append(reads[:, S.WALKED.start - S.HEAD : S.WALKED.stop - S.HEAD])
+            elif name in ("ways14", "walked14"):
+                # The axes and the cube's diagonals alone, for what the twelve other directions are worth.
+                whole = S.INPUTS if name == "ways14" else S.WALKED
+                inputs = reads[:, whole.start - S.HEAD : whole.stop - S.HEAD]
+                kept = torch.tensor(self.kept_directions("14"), device=reads.device)
+                own = S.NETWORK_OWN
+                out.append(torch.cat([inputs[:, :own], inputs[:, own : own + S.DIRECTIONS][:, kept], inputs[:, own + S.DIRECTIONS :][:, kept]], 1))
             elif name in ("walked_d_ways_i", "ways_d_walked_i"):
                 # A point's own reads and one set's depths with the other's light, to tell which of the two the ways lose.
                 ways = reads[:, S.INPUTS.start - S.HEAD : S.INPUTS.stop - S.HEAD]
