@@ -104,6 +104,9 @@ public static const uint CLOUD_BENCH_LIGHT_NETWORK = 1u << 9;
 // The approximation's steps along the view lengthen with the depth it has marched
 // (modes/cloud_bench.slang's `march_bricks`).
 public static const uint CLOUD_BENCH_DEEP_STEPS = 1u << 10;
+// A step of a cloud's growth stops once a run of its draws fail
+// (modes/cloud_spheres.slang's FAILED_IN_A_ROW_MAX).
+public static const uint CLOUD_BENCH_GROWTH_CAP = 1u << 11;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {

@@ -333,6 +333,7 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     logSlider("sky size most", &bench.sky_size_max, ranges.bench_sky_size);
     slider("sky size power", &bench.sky_size_power, ranges.bench_sky_size_power);
     enumCombo(scene.CloudBench.SkyShapes, "sky shapes", &bench.sky_shapes);
+    _ = c.ImGui_Checkbox("cap sphere growth", &bench.growth_capped);
     // To the corners of the sky's square.
     const far_min: f64 = 0;
     const far_max: f64 = @as(f64, @floatFromInt(bench.sky_side)) * bench.sky_tile_m * std.math.sqrt1_2;

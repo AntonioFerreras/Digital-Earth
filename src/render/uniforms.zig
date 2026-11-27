@@ -54,7 +54,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     sphere_light_surface_floor: bool = false,
     light_network: bool = false,
     deep_steps: bool = false,
-    _: u21 = 0,
+    growth_cap: bool = false,
+    _: u20 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {

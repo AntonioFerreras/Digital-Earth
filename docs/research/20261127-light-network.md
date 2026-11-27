@@ -342,6 +342,35 @@ distances under 0.6 and 2.7 ms, the lists and the writes 1.2 and 1.9 ms.
 - **Left.** The bricks the view does not see, some 40% and 70% of them, are filled
   as finely as those it does, though the light reads little but their means.
 
+## The spheres' growth
+
+`spheres: grow` is a group of 96 threads to a cloud, a draw tried a turn, each step
+drawing until its spheres grow or TRIES_MAX, 20,000, draws are spent. A flat cloud
+whose towers lie buried in its rows finds no room for its towers' last lobes and spends
+them all: 18.8 ms of a frame while it is in the sky's square, for 1.2 ms without it, the
+whole frame waiting on its one group.
+
+Over 40 skies, 22,534 clouds and 2,112,237 spheres: 223 draws a cloud; the longest run
+of failed draws before one grew 9, 10,511, 20 and 42 in the four steps; 3 steps never
+done; 39 spheres grew after more than 500 failed draws in a row, 25 after more than
+1,000.
+
+- **Several draws a turn, tried and left out.** The leader draws the next few, all are
+  tried at once against the cloud as it is, the first that passes kept and its random
+  state restored, so that every cloud is the same, as a hash of every sphere over the
+  40 skies shows. In the 96 threads, nothing: the time is the probes' arithmetic. With
+  96 threads a draw, 4 draws a turn take the buried cloud from 19.8 ms to 11.7, and 8
+  or 10 make every other sky 2 to 3 times slower: the leader's draws are left.
+- **Lobes only on the towers' spheres with some top bare, tried and left out.** It
+  changes 2,941 of the clouds and leaves a run of 12,673 and 2 steps never done: a lobe
+  must have two fifths of itself out, which a bare top seldom leaves room for.
+- **A step stops after 500 failed draws in a row**, `growth_capped`, the default. 41 of
+  the 2,112,237 spheres do not grow, and their clouds' later spheres are drawn otherwise;
+  the buried cloud's growth is 1.3 to 1.9 ms for 19.6 to 20.1, other skies' as they were.
+- Two faults of the growth on the way, mended with every sphere as it was: a tower
+  counted the spheres a full cloud no longer had room for, and the leader, on to the
+  next step, could set whether to draw again before every thread had read it.
+
 ## Not done
 
 - The viewer was not opened: the panel's choice and a moving camera are unseen.

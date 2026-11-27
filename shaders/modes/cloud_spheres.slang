@@ -21,6 +21,7 @@ import clouds.sphere_pool;
 import common.constants;
 import common.rng;
 import shared.bindings;
+import shared.uniforms;
 
 RWStructuredBuffer<CloudRecord> cloud_records_target;
 RWStructuredBuffer<float2> sphere_bands_target;
@@ -40,6 +41,11 @@ static groupshared float4 tried;
 static groupshared uint tried_outside;
 static groupshared bool trying;
 static const uint TRIES_MAX = 20000;
+// With CLOUD_BENCH_GROWTH_CAP a step stops once this many of its draws in a row fail:
+// nearly every sphere that grows at all grows within it
+// (docs/research/20261127-light-network.md), and a step with no room left would draw
+// until TRIES_MAX, the whole frame waiting on its one group.
+static const uint FAILED_IN_A_ROW_MAX = 500;
 static const uint NO_GROUP = 0xffffffff;
 // 3 less the root of 5: the golden angle over pi.
 static const float GOLDEN_TURN = 0.7639320225002103;
@@ -497,12 +503,14 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
             step.wanted = uint(wanted[index]);
         uint left = step.wanted;
         uint tries = 0;
+        uint failed = 0;
+        uint failed_max = (bench.options.z & CLOUD_BENCH_GROWTH_CAP) != 0 ? FAILED_IN_A_ROW_MAX : TRIES_MAX;
         while (true)
         {
             uint parent = NO_PARENT;
             if (leads)
             {
-                trying = left > 0 && tries < TRIES_MAX && cluster.count < cluster.limit;
+                trying = left > 0 && tries < TRIES_MAX && failed < failed_max && cluster.count < cluster.limit;
                 if (trying)
                 {
                     tried = cluster.draw(step, parents, parent);
@@ -533,7 +541,10 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
                 {
                     cluster.add(tried, parent);
                     left--;
+                    failed = 0;
                 }
+                else
+                    failed++;
                 tries++;
             }
         }
