@@ -115,7 +115,7 @@ public float2 multiple_scattering_mu_s_h(float2 uv)
 // the sun direction `sun`, one value per bundle member.
 public struct MultipleScatteringLookup
 {
-    float2 uv;
+    public float2 uv;
 
     public __init(float3 position, float3 sun)
     {

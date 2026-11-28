@@ -11,8 +11,15 @@
 //     plane_sun_depths  per brick and ray, the depth at the brick's sun plane: walked
 //                       from there as far as the next depth the ray has written
 //
+// and the clouds' shadows on the air, a dispatch to a cascade from the last:
+//
+//     trace_shadow_lines  per line of the cascade's shadows, its stretch walked from
+//                         the sunward end, where the next cascade's shadows give the
+//                         beam
+//
 // A ray is walked once for every brick along it, its air crossed once.
 
+import atmosphere.phase;
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.sphere_light;
@@ -40,6 +47,10 @@ RWTexture2DArray<float> sun_rays_target;
 // clouds/brick_map.slang's `sun_ray_depths`.
 [format("r16f")]
 RWTexture2DArray<float> sun_ray_depths_target;
+// clouds/brick_map.slang's `sun_shadows` and `sun_shadow_band`.
+[format("r16f")]
+RWTexture3D<float> sun_shadows_target;
+RWStructuredBuffer<float> sun_shadow_band_target;
 
 // The groups of a kernel a group to a slot lie in rows of this many, as
 // modes/cloud_bricks.slang's `count_bricks` counts them.
@@ -195,4 +206,76 @@ void plane_sun_depths(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
         }
     }
     brick_sun_target[texel] = depth + beyond;
+}
+
+// The density integrated over [from, to) of the walk's stretch, along `dir` from
+// `pos`, by the midpoint rule at half a brick of its cascade.
+float stretch_depth(BrickWalk walk, float3 pos, float3 dir, float from, float to)
+{
+    if (walk.air() || !(to > from))
+        return 0.0;
+    if (walk.solid())
+        return to - from;
+    float half_brick = 0.5 * brick_edge(walk.cascade);
+    uint samples = uint(ceil((to - from) / half_brick));
+    float dt = (to - from) / float(samples);
+    float sum = 0.0;
+    for (uint k = 0; k < samples; k++)
+        sum += walk.density(pos + (from + (float(k) + 0.5) * dt) * dir);
+    return sum * dt;
+}
+
+// A thread to a line of the shadows of the cascade `bricks.lists.w`, whose next
+// cascade's lines a dispatch before traced. No cloud lies between the sunward end of
+// a line's stretch and where it leaves the box, nor on a line that crosses no clouds'
+// heights within the box, so the next cascade's beam there is the line's own. The
+// lines lie a brick apart, so each is sampled half a brick apart, twice as finely, at
+// the midpoints: a brick's mean density in their place would darken the shadows, the
+// mean of a transmittance being more than that of its mean depth.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void trace_shadow_lines(uint3 line: SV_DispatchThreadID)
+{
+    uint side = bricks.lists.z / SHADOW_LINE_RAYS;
+    if (any(line.xy >= side))
+        return;
+    uint cascade = bricks.lists.w;
+    uint last = bricks.size.y - 1;
+    float2 band = cloud_band();
+    if (cascade == last && all(line.xy == 0))
+    {
+        sun_shadow_band_target[0] = band.x;
+        sun_shadow_band_target[1] = band.y;
+    }
+    float3 sun = frame.sun_direction.xyz;
+    float3 origin = sun_ray_point(cascade, float2(line.xy * SHADOW_LINE_RAYS));
+    float2 box;
+    float2 stretch;
+    shadow_line(cascade, origin, band, box, stretch);
+    bool crossed = stretch.x < stretch.y;
+    float3 end = origin + (crossed ? stretch.y : box.y) * sun;
+    float beam = cascade < last && box.x < box.y ? cascade_shadow(cascade + 1, end, band) : 1.0;
+    uint3 first = uint3(line.xy, cascade * SHADOW_SLICES);
+    float length = crossed ? stretch.y - stretch.x : 0.0;
+    float spacing = length / float(SHADOW_SLICES - 1);
+    float extinction = (1.0 - cloud_phase_mean_cosine(true)) * bench.medium.x * bench.origin.w;
+    float depth = 0.0;
+    uint slice = 0;
+    // Past the view's own cut-off the beam is gone, and so it stays.
+    for (BrickWalk walk = BrickWalk(end, -sun, 0.0, cascade); crossed && walk.active() && slice < SHADOW_SLICES && beam * exp(-depth) > bench.medium.z; walk.advance())
+    {
+        // The places within the stretch the walk is on, each with the depth up to it.
+        float from = walk.start;
+        while (slice < SHADOW_SLICES && float(slice) * spacing < walk.stop)
+        {
+            float at = float(slice) * spacing;
+            depth += stretch_depth(walk, end, -sun, from, at) * extinction;
+            from = max(at, from);
+            sun_shadows_target[first + uint3(0, 0, slice)] = beam * exp(-depth);
+            slice++;
+        }
+        depth += stretch_depth(walk, end, -sun, from, walk.stop) * extinction;
+    }
+    for (; slice < SHADOW_SLICES; slice++)
+        sun_shadows_target[first + uint3(0, 0, slice)] = beam * exp(-depth);
 }

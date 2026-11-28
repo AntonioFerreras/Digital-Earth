@@ -125,6 +125,13 @@ pub const CloudBench = struct {
     /// Each off leaves the other as the only light.
     sun: bool = true,
     sky: bool = true,
+    /// Whether the air between the camera and the clouds lights and dims them, or the
+    /// clouds lie over the sky behind them.
+    aerial_perspective: bool = true,
+    /// Whether the clouds' shadows dim the air's light: the sun's beam by the shadows
+    /// themselves, and the light of the air's many scatterings by the same blurred
+    /// over a far cascade's lines.
+    air_cloud_shadows: bool = true,
     /// Scattering in the dense core goes on for thousands of bounces.
     bounce_limit: u32 = 4096,
     /// A sky of clouds in place of the config's: a square of `sky_side` tiles a side
@@ -347,7 +354,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light != .octaves, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light != .octaves, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read == .rays, .view_cascades = bench.cascades_about == .view, .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows };
         return .{
             .medium = .{ @floatCast(bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,

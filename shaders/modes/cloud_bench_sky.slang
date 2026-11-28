@@ -1,66 +1,117 @@
-// The cloud bench's light for the sun of `frame`: the sky's radiance by direction
-// from the clouds' centre, marched through the atmosphere by the ray marcher's
-// segment march (earth/segment_march.slang) as Hillaire's sky-view table, for the
-// lighting; the sky through the camera's pixels from the camera, for the background;
-// and the sun's irradiance through the atmosphere at the clouds' centre. Below the
-// horizon the march ends at a black planet. All are linear Rec.709, averaged over
-// wavelength bundles that stratify the CIE sampling.
+// The cloud bench's light for the sun of `frame`, linear Rec.709: the air in the
+// channels (clouds/air.slang), made of the spectral atmosphere; the sky's
+// radiance by direction from the clouds' centre, marched through that air without the
+// clouds, for the lighting; and the sun's irradiance through the air at the clouds'
+// centre. Below the horizon the march ends at a black planet.
 
 import atmosphere.media;
-import atmosphere.phase;
 import atmosphere.scattering_luts;
-import atmosphere.sunlight;
+import clouds.air;
 import clouds.bench_frame;
 import common.constants;
-import common.geometry;
 import common.spherical_harmonics;
-import earth.cloud_shadow;
-import earth.cloud_shell;
-import earth.segment_march;
 import shared.bindings;
 import shared.uniforms;
 import spectral.cie;
 import spectral.planck;
 
+// The ray marcher's multiple-scattering table, as atmosphere/scattering_luts.slang
+// lays it out.
+Texture3D<float4> multiple_scattering_lut;
+[format("rgba32f")]
+RWTexture2D<float4> bench_air_target;
 [format("rgba16f")]
 RWTexture2D<float4> bench_sky_target;
-// The sky through the camera, a texel per SKY_VIEW_STRIDE pixels of the frame.
-[format("rgba16f")]
-RWTexture2D<float4> bench_sky_view_target;
 // Texel (0, 0): the sun's irradiance; texels (1 + j, 0): the sky's radiance projected
 // onto spherical harmonic j, for the approximation's sky light.
 [format("rgba32f")]
 RWTexture2D<float4> bench_sun_target;
 
-static const uint SKY_BUNDLE_COUNT = 16;
 static const uint SKY_PROJECTION_DIRECTION_COUNT = 4096;
-static const uint SKY_VIEW_STRIDE = 4;
 
-// The sky's radiance along `dir` from `pos`.
+// The colour of `spectrum` lit by the sun, XYZ, summed over the bundles of the
+// multiple-scattering table's slices, which stratify the CIE sampling from end to end.
+interface ISunlitSpectrum
+{
+    Spectrum at(WavelengthBundle bundle, uint slice);
+}
+
+float3 sunlit_xyz<S : ISunlitSpectrum>(S spectrum)
+{
+    float3 xyz = 0.0;
+    for (uint slice = 0; slice < MULTIPLE_SCATTERING_LUT_SIZE.z; slice++)
+    {
+        WavelengthBundle bundle = sample_wavelength_bundle(cie, multiple_scattering_slice_u(slice));
+        Spectrum value = spectrum.at(bundle, slice);
+        for (int k = 0; k < BUNDLE_WAVELENGTH_COUNT; k++)
+            value[k] *= solar_irradiance(bundle.wavelength[k]);
+        xyz += mul(bundle.xyz_weight, value);
+    }
+    return xyz / float(MULTIPLE_SCATTERING_LUT_SIZE.z);
+}
+
+// The sun's own light.
+struct Sunlight : ISunlitSpectrum
+{
+    Spectrum at(WavelengthBundle bundle, uint slice)
+    {
+        return Spectrum(1.0);
+    }
+};
+
+// One medium's extinction at unit density: Rayleigh, Mie or ozone.
+struct Extinction : ISunlitSpectrum
+{
+    uint medium;
+
+    Spectrum at(WavelengthBundle bundle, uint slice)
+    {
+        SpectralMediumBundle media = SpectralMediumBundle(ozone_cross_section, ozone_profile, bundle.wavelength, scene.media);
+        Spectrum value;
+        for (int k = 0; k < BUNDLE_WAVELENGTH_COUNT; k++)
+            value[k] = media.extinction[k][medium];
+        return value;
+    }
+};
+
+// The multiple-scattering table's light at one of its texels.
+struct Gathered : ISunlitSpectrum
+{
+    uint2 texel;
+
+    Spectrum at(WavelengthBundle bundle, uint slice)
+    {
+        return multiple_scattering_lut.Load(int4(texel, slice, 0));
+    }
+};
+
+// A thread to a texel of `bench_air`: each channel's value is the sunlit colour of
+// what it holds over that of the sun's light alone.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void bake_air(uint3 thread: SV_DispatchThreadID)
+{
+    if (any(thread.xy >= BENCH_AIR_SIZE))
+        return;
+    float3 sunlight = xyz_to_rec709(sunlit_xyz(Sunlight()));
+    float3 value = sunlight;
+    if (thread.y < AIR_COEFFICIENTS_ROW)
+        value = xyz_to_rec709(sunlit_xyz(Gathered(thread.xy))) / sunlight;
+    else if (thread.x > AIR_SUN && thread.x <= AIR_OZONE)
+        value = xyz_to_rec709(sunlit_xyz(Extinction(thread.x - AIR_RAYLEIGH))) / sunlight;
+    else if (thread.x > AIR_OZONE)
+        value = 0.0;
+    bench_air_target[thread.xy] = float4(value, 0.0);
+}
+
+// The sky's radiance along `dir` from `pos`, planet-centred metres, without the clouds.
 float3 sky_radiance(float3 pos, float3 dir)
 {
-    float3 sun = frame.sun_direction.xyz;
-    CloudMedium clouds = CloudMedium(scene);
-    clouds.enabled = false;
-    SunFrame sun_frame = SunFrame(sun);
-    float2 atmosphere = ray_sphere(pos, dir, ATMOSPHERE_RADIUS);
-    float2 planet = ray_sphere(pos, dir, PLANET_RADIUS);
-    float t_end = planet.x > 0.0 ? planet.x : atmosphere.y;
-    float3 rgb = 0.0;
-    for (uint k = 0; k < SKY_BUNDLE_COUNT; k++)
-    {
-        WavelengthBundle w = sample_wavelength_bundle(cie, (float(k) + 0.5) / float(SKY_BUNDLE_COUNT));
-        SpectralMediumBundle media = SpectralMediumBundle(ozone_cross_section, ozone_profile, w.wavelength, scene.media);
-        // The sky is the light source, so it keeps its own multiple scattering under
-        // SCENE_SINGLE_SCATTERING.
-        SegmentMarch march = SegmentMarch(media, clouds, sun_frame, w.u, pos, dir, sun, float3(0.5), false, true, true);
-        march.march(max(atmosphere.x, 0.0), t_end);
-        Spectrum radiance = march.segment.in_scattering;
-        for (int j = 0; j < BUNDLE_WAVELENGTH_COUNT; j++)
-            radiance[j] *= solar_irradiance(w.wavelength[j]);
-        rgb += xyz_to_rec709(mul(w.xyz_weight, radiance));
-    }
-    return rgb / float(SKY_BUNDLE_COUNT);
+    float2 span = air_span(pos, dir);
+    AirMarch march = AirMarch(pos, dir, 0.5, false);
+    AirMarch unused;
+    march.march(span.x, span.y, span.y, unused);
+    return march.light();
 }
 
 [shader("compute")]
@@ -71,20 +122,6 @@ void bake_sky(uint3 thread: SV_DispatchThreadID)
         return;
     float3 dir = sky_direction((float2(thread.xy) + 0.5) / float2(BENCH_SKY_SIZE));
     bench_sky_target[thread.xy] = float4(sky_radiance(bench.centre.xyz, dir), 0.0);
-}
-
-// Texel centres at the frame's points the background's bilinear read maps them to, so
-// that the read interpolates the sky exactly between them.
-[shader("compute")]
-[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
-void bake_sky_view(uint3 thread: SV_DispatchThreadID)
-{
-    uint2 size;
-    bench_sky_view_target.GetDimensions(size.x, size.y);
-    if (any(thread.xy >= size))
-        return;
-    float2 point = (float2(thread.xy) + 0.5) * float2(frame.frame.yz) / float2(size);
-    bench_sky_view_target[thread.xy] = float4(sky_radiance(frame.camera_position.xyz, camera_direction(point)), 0.0);
 }
 
 // The threads that share the projection's directions out, each taking every
@@ -119,7 +156,10 @@ void bake_sun(uint thread: SV_GroupIndex)
         projection_sums[SH3_COUNT * thread + j] = sky[j];
     GroupMemoryBarrierWithGroupSync();
     if (thread == 0)
-        bench_sun_target[uint2(0, 0)] = float4(sun_irradiance(bench.centre.xyz, frame.sun_direction.xyz), 0.0);
+    {
+        Air air = Air();
+        bench_sun_target[uint2(0, 0)] = float4(air.sun * air.transmittance(ColumnDensity(column_density_lut, bench.centre.xyz, frame.sun_direction.xyz)), 0.0);
+    }
     // A harmonic's sum is then a thread's.
     if (thread >= SH3_COUNT)
         return;

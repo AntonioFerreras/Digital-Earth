@@ -107,6 +107,10 @@ public static const uint CLOUD_BENCH_DEEP_STEPS = 1u << 10;
 // A step of a cloud's growth stops once a run of its draws fail
 // (modes/cloud_spheres.slang's FAILED_IN_A_ROW_MAX).
 public static const uint CLOUD_BENCH_GROWTH_CAP = 1u << 11;
+// The air between the camera and the clouds lights and dims them (clouds/air.slang).
+public static const uint CLOUD_BENCH_AERIAL_PERSPECTIVE = 1u << 12;
+// The clouds' shadows dim the air's light (clouds/brick_map.slang's `sun_shadow`).
+public static const uint CLOUD_BENCH_AIR_SHADOWS = 1u << 13;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
@@ -218,7 +222,9 @@ public struct BrickMapUniforms {
     // has room for; w: the pool's bricks along its x and its y.
     public uint4 size;
     // x: the words the spheres' lists have room for; y: the cells that may list any;
-    // z: the sun's rays along each axis of a cascade's lattice of them; w: unused.
+    // z: the sun's rays along each axis of a cascade's lattice of them; w: the cascade
+    // whose lines of shadows a dispatch of modes/cloud_sun.slang's `trace_shadow_lines`
+    // traces.
     public uint4 lists;
     // x: the edge of the first cascade's bricks, bench units, each further cascade's
     // twice the one before's; yzw: unused.

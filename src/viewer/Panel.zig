@@ -302,6 +302,10 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     enumCombo(scene.CloudBench.View, "view", &bench.view);
     _ = c.ImGui_Checkbox("sun", &bench.sun);
     _ = c.ImGui_Checkbox("sky", &bench.sky);
+    if (bench.sky) {
+        _ = c.ImGui_Checkbox("aerial perspective", &bench.aerial_perspective);
+        _ = c.ImGui_Checkbox("cloud shadows on air", &bench.air_cloud_shadows);
+    }
     slider("sun cos zenith", &config.bench_sun.cos_zenith, ranges.bench_sun_cos_zenith);
     slider("sun azimuth", &config.bench_sun.azimuth_degrees, ranges.bench_sun_azimuth_degrees);
     var extinction_index: c_int = @intCast(closestIndex(&bench_extinctions, bench.extinction));

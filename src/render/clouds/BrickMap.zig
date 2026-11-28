@@ -36,6 +36,11 @@ sun_first: gpu.Buffer,
 sun_rays: gpu.Texture,
 /// Per ray of `sun_rays`, the optical depth of the whole of it.
 sun_ray_depths: gpu.Texture,
+/// The clouds' shadows on the air, and the heights the clouds reach
+/// (shaders/modes/cloud_sun.slang's `trace_shadow_lines`).
+sun_shadows: gpu.Texture,
+sun_shadow_band: gpu.Buffer,
+shadow_kernel: CloudBench.Kernel,
 /// The kernels that make the sun depths, in `sun_steps`' order.
 sun_kernels: [sun_steps.len]CloudBench.Kernel,
 /// The kernels that make the bricks, in `steps`' order.
@@ -53,6 +58,9 @@ const sun_samples = 16;
 /// The rays past a cascade's box on each side of its lattice: those a brick at the
 /// box's edge reads beside it, and one for the rounding down of the first.
 const sun_ray_margin = 3;
+/// SHADOW_LINE_RAYS and SHADOW_SLICES in shaders/clouds/brick_map.slang.
+const shadow_line_rays = brick_samples - 1;
+const shadow_slices = 16;
 
 /// shaders/modes/cloud_sun.slang's entries in the order they run, a group to a slot
 /// of the pool or a thread to a ray of a cascade's lattice.
@@ -125,6 +133,10 @@ pub const Global = enum {
     sun_rays_target,
     sun_ray_depths,
     sun_ray_depths_target,
+    sun_shadows,
+    sun_shadows_target,
+    sun_shadow_band,
+    sun_shadow_band_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -207,6 +219,21 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .label = "cloud sun rays' whole depths",
     });
     errdefer sun_ray_depths.deinit();
+    const shadow_side = ray_side / shadow_line_rays;
+    const sun_shadows: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .r16_float,
+        .width = shadow_side,
+        .height = shadow_side,
+        .depth_or_layers = settings.cascades * shadow_slices,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud shadows on the air",
+    });
+    errdefer sun_shadows.deinit();
+    const sun_shadow_band = try initBuffer(device, 2, .{}, "cloud heights");
+    errdefer sun_shadow_band.deinit();
+    const shadow_kernel: CloudBench.Kernel = try .init(device, "modes/cloud_sun", "trace_shadow_lines", &.{});
+    errdefer shadow_kernel.deinit();
     var sun_kernels: [sun_steps.len]CloudBench.Kernel = undefined;
     var sun_compiled: usize = 0;
     errdefer for (sun_kernels[0..sun_compiled]) |kernel| kernel.deinit();
@@ -252,6 +279,9 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .sun_first = sun_first,
         .sun_rays = sun_rays,
         .sun_ray_depths = sun_ray_depths,
+        .sun_shadows = sun_shadows,
+        .sun_shadow_band = sun_shadow_band,
+        .shadow_kernel = shadow_kernel,
         .sun_kernels = sun_kernels,
         .kernels = kernels,
     };
@@ -302,6 +332,9 @@ fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_argume
 pub fn deinit(map: BrickMap) void {
     for (map.kernels) |kernel| kernel.deinit();
     for (map.sun_kernels) |kernel| kernel.deinit();
+    map.shadow_kernel.deinit();
+    map.sun_shadow_band.deinit();
+    map.sun_shadows.deinit();
     map.sun_ray_depths.deinit();
     map.sun_rays.deinit();
     map.sun_first.deinit();
@@ -465,6 +498,19 @@ pub fn sunDepths(map: *const BrickMap, run: CloudBench.Run) gpu.Error!void {
     }
 }
 
+/// Traces the clouds' shadows on the air from the bricks `build` made, a cascade at a
+/// time from the last, each reading the one after's.
+pub fn shadowLines(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
+    const side = map.shared.lists[2] / shadow_line_rays;
+    var cascade = map.shared.size[1];
+    while (cascade > 0) {
+        cascade -= 1;
+        map.shared.lists[3] = cascade;
+        try run.dispatch(map.shadow_kernel, map.shadow_kernel.groups(.{ side, side, 1 }));
+    }
+    try run.lap("air: shadows");
+}
+
 /// What the last frame's bricks and lists took of their pools, as the shaders'
 /// `brick_cursor` holds it.
 pub const Usage = extern struct {
@@ -503,5 +549,7 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .brick_sun_first, .brick_sun_first_target => .{ .buffer = map.sun_first },
         .sun_rays_target => .{ .texture = map.sun_rays },
         .sun_ray_depths, .sun_ray_depths_target => .{ .texture = map.sun_ray_depths },
+        .sun_shadows, .sun_shadows_target => .{ .texture = map.sun_shadows },
+        .sun_shadow_band, .sun_shadow_band_target => .{ .buffer = map.sun_shadow_band },
     };
 }

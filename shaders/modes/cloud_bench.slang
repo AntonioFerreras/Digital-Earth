@@ -8,6 +8,7 @@
 
 import atmosphere.media;
 import atmosphere.phase;
+import clouds.air;
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.sphere_graph;
@@ -26,11 +27,9 @@ RWTexture2D<float4> bench_reference;
 [format("rgba32f")]
 RWTexture2D<float4> bench_approximation;
 // modes/cloud_bench_sky.slang's: at x 0 the sun's irradiance, from x 1 on the
-// harmonics of the sky's radiance; the sky by direction, for the light; and the sky
-// through the camera, for the background.
+// harmonics of the sky's radiance; and the sky by direction, for the light.
 Texture2D<float4> bench_sun;
 Texture2D<float4> bench_sky;
-Texture2D<float4> bench_sky_view;
 // src/render/BlueNoise.zig's tile.
 Texture2D<float4> blue_noise;
 
@@ -38,24 +37,25 @@ Texture2D<float4> blue_noise;
 // varies within one.
 static const float MARCH_STEP_VOXELS = 0.5;
 
-// Where along its length each of the approximation's steps is read, in [0, 1), and
-// in y where along theirs the steps of its first step's walk towards the sun are: with
-// CLOUD_BENCH_BLUE_NOISE two channels of the blue noise tile at the pixel, each shifted
+// Where along its length each of the approximation's steps is read, in [0, 1), in y
+// where along theirs the steps of its first step's walk towards the sun are, and in z
+// where along theirs the air's are: with CLOUD_BENCH_BLUE_NOISE channels of the blue
+// noise tile at the pixel, each shifted
 // per accumulated sample by a step of the R4 sequence (Roberts 2018), so that the
 // phases of a sample stay blue across the screen while a pixel's samples stratify; the
 // shift wraps in 32-bit fixed point, which no sample count degrades. Without it, the
 // hash.
-float2 step_phases(uint2 pixel, uint sample, Rng rng)
+float3 step_phases(uint2 pixel, uint sample, Rng rng)
 {
     if ((bench.options.z & CLOUD_BENCH_BLUE_NOISE) == 0)
     {
         Rng hash = rng;
-        return hash.next4().xy;
+        return hash.next4().xyz;
     }
     uint2 size;
     blue_noise.GetDimensions(size.x, size.y);
-    uint2 fixed = uint2(blue_noise.Load(int3(pixel % size, 0)).xy * 4294967295.0) + sample * PHASE_SAMPLE_SHIFT;
-    return float2(fixed >> 8u) * (1.0 / 16777216.0);
+    uint3 fixed = uint3(blue_noise.Load(int3(pixel % size, 0)).xyz * 4294967295.0) + sample * PHASE_SAMPLE_SHIFT;
+    return float3(fixed >> 8u) * (1.0 / 16777216.0);
 }
 // 2^32 times the R4 sequence's first step.
 static const uint PHASE_SAMPLE_SHIFT = 3518318545u;
@@ -83,24 +83,26 @@ struct Light
         return sky ? bench_sky.SampleLevel(linear_repeat_u, sky_uv(dir), 0.0).rgb : float3(0.0);
     }
 
-    // The sky behind `pixel`, from the view's texels, a stride of pixels apart, by the
-    // bicubic B-spline's four filtered fetches: bilinear creases over such a stride.
-    float3 sky_background(uint2 pixel)
+    // What the camera sees along `dir` of the clouds' light `cloud`, which they gather
+    // as though at `depth` along the view (bench units), or nowhere where it is
+    // negative, and of the air: with CLOUD_BENCH_AERIAL_PERSPECTIVE the air in front
+    // lights and dims the clouds, and the air behind is the sky, `passed` of whose
+    // light the clouds let through; without it the whole air behind them. With the
+    // sky off there is no air.
+    float3 through_air(float3 dir, float3 cloud, float3 passed, float depth, float jitter)
     {
         if (!sky)
-            return float3(0.0);
-        uint2 texels;
-        bench_sky_view.GetDimensions(texels.x, texels.y);
-        float2 size = float2(texels);
-        CubicTaps<2> taps = CubicTaps<2>((float2(pixel) + 0.5) / float2(frame.frame.yz) * size - 0.5, size);
-        float3 radiance = 0.0;
-        for (uint lobe = 0; lobe < 4; lobe++)
-        {
-            bool2 up = bool2((lobe & 1) != 0, (lobe & 2) != 0);
-            float2 weight = select(up, taps.g1, taps.g0);
-            radiance += weight.x * weight.y * bench_sky_view.SampleLevel(linear_clamp, select(up, taps.upper, taps.lower), 0.0).rgb;
-        }
-        return radiance;
+            return cloud;
+        float3 origin = frame.camera_position.xyz;
+        float2 span = air_span(origin, dir);
+        AirMarch air = AirMarch(origin, dir, jitter, (bench.options.z & CLOUD_BENCH_AIR_SHADOWS) != 0);
+        bool aerial = (bench.options.z & CLOUD_BENCH_AERIAL_PERSPECTIVE) != 0 && depth >= 0.0;
+        float split = aerial ? clamp(depth * bench.origin.w, span.x, span.y) : span.x;
+        AirMarch front;
+        air.march(span.x, span.y, split, front);
+        // The air behind the clouds is what the whole march gathers past `front`, as the
+        // camera sees it: already dimmed by the air in front.
+        return front.light() + front.transmittance * cloud + passed * (air.light() - front.light());
     }
 };
 
@@ -144,14 +146,18 @@ void reference_main(uint3 thread: SV_DispatchThreadID)
     // The cascade the path's last collision lay in, which the next walk starts by.
     uint cascade = 0;
     float3 radiance = 0.0;
+    // Where along the view the path's first collision lies, or nowhere.
+    float first = -1.0;
     for (uint bounce = 0; bounce < bench.options.y; bounce++)
     {
         float t = brick_collision(pos, dir, cascade, extinction, ray.s.rng);
         if (t < 0.0)
         {
-            radiance += bounce == 0 ? light.sky_background(ray.s.pixel) : light.sky_radiance(dir);
+            radiance += bounce == 0 ? float3(0.0) : light.sky_radiance(dir);
             break;
         }
+        if (bounce == 0)
+            first = t;
         pos += t * dir;
         cascade = cascade_of(pos, cascade);
         bool reduce_peak = bounce > 0;
@@ -159,6 +165,7 @@ void reference_main(uint3 thread: SV_DispatchThreadID)
             radiance += light.sun * cloud_phase(dot(dir, sun), reduce_peak) * brick_transmittance(pos, sun, cascade, extinction, ray.s.rng);
         dir = sample_cloud_phase(ray.s.rng.next4().xyz, dir, reduce_peak);
     }
+    radiance = light.through_air(ray.dir, radiance, float3(first < 0.0 ? 1.0 : 0.0), first, ray.s.rng.next4().x);
     float3 sum = bench.samples.x == 0 ? float3(0.0) : bench_reference[ray.s.pixel].rgb;
     bench_reference[ray.s.pixel] = float4(sum + (all(isfinite(radiance)) ? radiance : float3(0.0)), 1.0);
 }
@@ -344,9 +351,12 @@ struct ViewMarch : IViewMarch
 // free paths, and a step that long would read its light too deep in the cloud. With
 // CLOUD_BENCH_DEEP_STEPS the half voxel lengthens with the depth marched as the
 // allowed depth does: what a longer step misses of the filter counts the less there
-// too.
-void march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, inout Rng rng)
+// too. Returns where along the view the cloud lies, its steps' distances weighted by
+// how much of the view each covers, or -1 where there is none.
+float march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float phase, inout Rng rng)
 {
+    // What the cloud covers so far, and its distances so weighted.
+    float2 covered = 0.0;
     float extinction = bench_extinction();
     float shortest = MARCH_STEP_VOXELS * brick_edge(0) / float(BRICK_VOXELS) / bench.march.x;
     bool deep_steps = (bench.options.z & CLOUD_BENCH_DEEP_STEPS) != 0;
@@ -370,10 +380,15 @@ void march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float p
                 density = walk.density(position);
             }
             if (density > 0.0)
+            {
                 march.step(walk, position, extinction * density, dt, rng);
+                float cover = (1.0 - covered.x) * (1.0 - exp(-extinction * density * dt));
+                covered += cover * float2(1.0, t + phase * dt);
+            }
             t += dt;
         }
     }
+    return covered.x > 0.0 ? covered.y / covered.x : -1.0;
 }
 
 // The approximation: the sun's single scattering, or with more bounces the octaves'
@@ -385,10 +400,10 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
-    float phase = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng).x;
+    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     ViewMarch march = ViewMarch(ray.pos, ray.dir, bench.options.y > 1);
-    march_bricks(march, ray.pos, ray.dir, phase, ray.s.rng);
-    float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
+    float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
+    float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
 }
@@ -501,10 +516,10 @@ void sphere_light_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
-    float2 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     LightMarch march = LightMarch(ray.dir, phases.y);
-    march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
-    float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
+    float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
+    float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - exp(-march.view_depth));
 }
@@ -525,7 +540,7 @@ void preview_main(uint3 thread: SV_DispatchThreadID)
     Light light = Light();
     float depth = brick_optical_depth(ray.pos, ray.dir, 0, bench_extinction(), FLOAT_MAX, PREVIEW_DEPTH_MAX, 0.5);
     float3 white = light.sun / PI + light.sky_radiance(float3(0.0, 1.0, 0.0));
-    float3 shown = lerp(light.sky_background(ray.s.pixel), white, 1.0 - exp(-depth));
+    float3 shown = lerp(light.through_air(ray.dir, 0.0, 1.0, -1.0, 0.5), white, 1.0 - exp(-depth));
     accum[ray.s.pixel] = float4(shown * float(frame.frame.x + 1), 1.0);
 }
 

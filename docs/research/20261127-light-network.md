@@ -416,6 +416,39 @@ as many units in the last place of the point's own coordinates. Afterwards the s
 rays and a walk from the shadowed point agree to within 0.1 of the beam on all but
 0.5% of the clouds' pixels in both views, and the sky preset is unchanged.
 
+## The air around the clouds
+
+The bench's sky is no longer spectral. `bake_air` (modes/cloud_bench_sky.slang) turns
+the spectral atmosphere into linear Rec.709 once per sun or atmosphere: the sun's
+irradiance above the air, the Rayleigh, Mie and ozone extinction at unit density, and
+the multiple-scattering table, each channel's value the sunlit colour of the spectral
+one over that of the sunlight alone, which is exact for thin air. Against the
+spectral quarter-resolution background the RGB sky is within 1-2% in green and blue
+and 5% darker in red (mean difference 1-2 of 255).
+
+Every pixel now marches the air itself (clouds/air.slang's `AirMarch`, the earth
+renderer's step placement, atmosphere/step_placement.slang, shared with it): once
+along the whole view, split where the clouds lie, their steps' distances weighted by
+how much of the view each covers. The air in front lights and dims the clouds, and the
+air behind is the sky, of which the clouds let through what the rescaled medium does.
+The reference composes its paths the same way at the first collision.
+
+The clouds' shadows on the air come from a sun-aligned table per cascade
+(`trace_shadow_lines`, modes/cloud_sun.slang): lines a brick apart along the sun's
+direction, each holding the sun's beam through the rescaled medium at 16 places over
+its stretch through the cascade's box within the clouds' heights. A cascade's lines are
+walked only through its own box, from the next cascade's beam where they leave it, so
+the cost does not grow with the sky. The air's step reads the finest cascade's table
+for the beam, and the last cascade's, blurred over its 2 km lines, for the light of
+many scatterings: a cheap stand-in for the clouds' cover dimming the sky's multiple
+scattering. Sampling the lines at half a brick matches walking every voxel (mean
+difference 0.15 of 255); a brick's mean density instead darkens the shadows (5 of 255).
+
+Cost at the sky preset, fastest of four or five runs: the march 2.35 ms before (plus
+0.77 ms of background bake whenever the camera moved), 2.91 ms with the sky per pixel,
+3.0 ms with aerial perspective, 3.3 ms with the shadows, and the table 1.1 ms (1.3 ms
+at a sunset). The earth renderer is unchanged and stays spectral.
+
 ## Not done
 
 - The viewer was not opened: the panel's choice and a moving camera are unseen.

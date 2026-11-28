@@ -40,8 +40,8 @@ approximation: Kernel,
 /// The approximation lit by the sphere light.
 sphere_light: Kernel,
 preview: Kernel,
+air_bake: Kernel,
 sky_bake: Kernel,
-sky_view_bake: Kernel,
 sun_bake: Kernel,
 /// The clouds as each frame makes them, and the bricks of voxels it fills from them.
 spheres: Spheres,
@@ -57,15 +57,14 @@ billows: Billows,
 network: ?LightNetwork,
 /// The sun's direction of the last frame recorded, for the samples' header.
 sun_direction: [4]f32,
+/// The air in linear Rec.709 (shaders/clouds/air.slang).
+air: gpu.Texture,
 sky: gpu.Texture,
 sun: gpu.Texture,
 blue_noise: gpu.Texture,
 /// The sky's march reads the atmosphere's table, rebaked when the preset changes.
 atmosphere: MultipleScatteringLut,
 atmosphere_stale: bool,
-/// The march also declares the ray marcher's cloud shadow map, which the bench's
-/// cloudless sky never reads.
-cloud_shadow_placeholder: gpu.Texture,
 /// Null until the first frame sizes them.
 accumulations: ?Accumulations,
 /// What the light was baked for.
@@ -87,15 +86,14 @@ const Global = enum {
     bench,
     bench_reference,
     bench_approximation,
+    bench_air,
+    bench_air_target,
     bench_sky,
     bench_sky_target,
-    bench_sky_view,
-    bench_sky_view_target,
     bench_sun,
     bench_sun_target,
     blue_noise,
     multiple_scattering_lut,
-    cloud_shadow_map,
 };
 const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 const binding_count_max = std.enums.values(Global).len + std.enums.values(Spheres.Global).len + std.enums.values(BrickMap.Global).len + std.enums.values(SphereGraph.Global).len + std.enums.values(Billows.Global).len + std.enums.values(LightNetwork.Global).len;
@@ -186,14 +184,11 @@ const Accumulations = struct {
     size: [2]u32,
     reference: gpu.Texture,
     approximation: gpu.Texture,
-    /// The background, a texel per SKY_VIEW_STRIDE pixels.
-    sky_view: gpu.Texture,
     /// Samples in each.
     reference_samples: u32 = 0,
     approximation_samples: u32 = 0,
 
     fn deinit(accumulations: Accumulations) void {
-        accumulations.sky_view.deinit();
         accumulations.reference.deinit();
         accumulations.approximation.deinit();
     }
@@ -267,8 +262,9 @@ const Key = struct {
 
 /// BENCH_SKY_SIZE in shaders/clouds/bench_frame.slang.
 const sky_size = [2]u32{ 256, 128 };
-/// SKY_VIEW_STRIDE in shaders/modes/cloud_bench_sky.slang.
-const sky_view_stride = 4;
+/// BENCH_AIR_SIZE in shaders/clouds/air.slang: the multiple-scattering table's
+/// texels across, and its rows and one more.
+const air_size: [2]u32 = .{ MultipleScatteringLut.size[0], MultipleScatteringLut.size[1] + 1 };
 /// SH3_COUNT in shaders/common/spherical_harmonics.slang.
 const sh_count = 16;
 /// The sun's irradiance, then the sky's harmonics.
@@ -288,10 +284,10 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer sphere_light.deinit();
     const preview: Kernel = try .init(device, "modes/cloud_bench", "preview_main", &.{});
     errdefer preview.deinit();
+    const air_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_air", &.{});
+    errdefer air_bake.deinit();
     const sky_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sky", &.{});
     errdefer sky_bake.deinit();
-    const sky_view_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sky_view", &.{});
-    errdefer sky_view_bake.deinit();
     const sun_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sun", &.{});
     errdefer sun_bake.deinit();
     const spheres: Spheres = try .init(device);
@@ -305,6 +301,16 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
 
+    const air: gpu.Texture = try .init(device, .{
+        .kind = .@"2d",
+        .format = .rgba32_float,
+        .width = air_size[0],
+        .height = air_size[1],
+        .depth_or_layers = 1,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud bench air",
+    });
+    errdefer air.deinit();
     const sky: gpu.Texture = try .init(device, .{
         .kind = .@"2d",
         .format = .rgba16_float,
@@ -336,16 +342,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     });
     errdefer blue_noise.deinit();
     try blue_noise.upload(device, .{ .x = 0, .y = 0, .z = 0, .width = BlueNoise.size, .height = BlueNoise.size, .depth = 1 }, &BlueNoise.generate(1), BlueNoise.size * BlueNoise.channels);
-    const cloud_shadow_placeholder: gpu.Texture = try .init(device, .{
-        .kind = .@"2d_array",
-        .format = .r16_float,
-        .width = 1,
-        .height = 1,
-        .depth_or_layers = 1,
-        .usage = .{ .shader_resource = true },
-        .label = "cloud bench shadow placeholder",
-    });
-    errdefer cloud_shadow_placeholder.deinit();
     const laps: GpuLaps = try .init(device);
 
     return .{
@@ -355,8 +351,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .approximation = approximation,
         .sphere_light = sphere_light,
         .preview = preview,
+        .air_bake = air_bake,
         .sky_bake = sky_bake,
-        .sky_view_bake = sky_view_bake,
         .sun_bake = sun_bake,
         .spheres = spheres,
         .bricks = bricks,
@@ -365,12 +361,12 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .billows = billows,
         .network = null,
         .sun_direction = @splat(0),
+        .air = air,
         .sky = sky,
         .sun = sun,
         .blue_noise = blue_noise,
         .atmosphere = atmosphere,
         .atmosphere_stale = true,
-        .cloud_shadow_placeholder = cloud_shadow_placeholder,
         .accumulations = null,
         .voxel_pixels = 0,
         .light_key = null,
@@ -385,11 +381,11 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     _ = gpa;
     if (mode.accumulations) |accumulations| accumulations.deinit();
     mode.laps.deinit();
-    mode.cloud_shadow_placeholder.deinit();
     mode.blue_noise.deinit();
     mode.atmosphere.deinit();
     mode.sun.deinit();
     mode.sky.deinit();
+    mode.air.deinit();
     if (mode.network) |network| network.deinit();
     mode.billows.deinit();
     mode.graph_placeholder.deinit();
@@ -397,8 +393,8 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.bricks.deinit();
     mode.spheres.deinit();
     mode.sun_bake.deinit();
-    mode.sky_view_bake.deinit();
     mode.sky_bake.deinit();
+    mode.air_bake.deinit();
     mode.preview.deinit();
     mode.sphere_light.deinit();
     mode.approximation.deinit();
@@ -438,6 +434,7 @@ pub fn record(
     }
     const light_key: LightKey = .{ .sun_direction = frame.uniforms.sun_direction, .media = frame.scene.media, .centre = bench.centre };
     if (mode.light_key == null or !std.meta.eql(mode.light_key.?, light_key)) {
+        try mode.dispatch(mode.air_bake, command_list, shared, &bench_frame, mode.air_bake.groups(.{ air_size[0], air_size[1], 1 }));
         const sky_groups = mode.sky_bake.groups(.{ sky_size[0], sky_size[1], 1 });
         try mode.dispatch(mode.sky_bake, command_list, shared, &bench_frame, sky_groups);
         try mode.dispatch(mode.sun_bake, command_list, shared, &bench_frame, .{ 1, 1, 1 });
@@ -446,11 +443,8 @@ pub fn record(
     }
     const key: Key = .init(&bench_frame, clouds);
     if (mode.reference_key == null or !std.meta.eql(mode.reference_key.?, key)) {
-        const view_groups = mode.sky_view_bake.groups(.{ accumulations.sky_view.desc.width, accumulations.sky_view.desc.height, 1 });
-        try mode.dispatch(mode.sky_view_bake, command_list, shared, &bench_frame, view_groups);
         accumulations.reference_samples = 0;
         mode.reference_key = key;
-        try laps.end(command_list, "sky view");
     }
 
     const approximation_key: @typeInfo(@TypeOf(mode.approximation_key)).optional.child = .{
@@ -495,6 +489,7 @@ pub fn record(
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
     try mode.spheres.make(run);
     try mode.bricks.build(run, mode.spheres.poolThreads());
+    if (flags.sky and flags.air_shadows) try mode.bricks.shadowLines(run);
     // Once a run's samples are drawn its frames trace their paths and nothing else:
     // no light is made for an image no one looks at.
     const tracing = if (mode.network) |network| network.shared.counts[0] > 0 and network.drawn else false;
@@ -679,12 +674,11 @@ fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, b
                 .bench => .{ .data = std.mem.asBytes(&frame.cloud_bench) },
                 .bench_reference => .{ .texture = accumulations.reference },
                 .bench_approximation => .{ .texture = accumulations.approximation },
+                .bench_air, .bench_air_target => .{ .texture = mode.air },
                 .bench_sky, .bench_sky_target => .{ .texture = mode.sky },
-                .bench_sky_view, .bench_sky_view_target => .{ .texture = accumulations.sky_view },
                 .bench_sun, .bench_sun_target => .{ .texture = mode.sun },
                 .blue_noise => .{ .texture = mode.blue_noise },
                 .multiple_scattering_lut => .{ .texture = mode.atmosphere.texture },
-                .cloud_shadow_map => .{ .texture = mode.cloud_shadow_placeholder },
             };
             bindings.appendAssumeCapacity(.{ .param = param, .resource = resource });
         }
@@ -719,16 +713,7 @@ fn initAccumulations(device: gpu.Device, size: [2]u32) gpu.Error!Accumulations {
     errdefer reference.deinit();
     const approximation = try initAccumulation(device, size, "cloud bench approximation");
     errdefer approximation.deinit();
-    const sky_view: gpu.Texture = try .init(device, .{
-        .kind = .@"2d",
-        .format = .rgba16_float,
-        .width = std.math.divCeil(u32, size[0], sky_view_stride) catch unreachable,
-        .height = std.math.divCeil(u32, size[1], sky_view_stride) catch unreachable,
-        .depth_or_layers = 1,
-        .usage = .{ .shader_resource = true, .unordered_access = true },
-        .label = "cloud bench sky view",
-    });
-    return .{ .size = size, .reference = reference, .approximation = approximation, .sky_view = sky_view };
+    return .{ .size = size, .reference = reference, .approximation = approximation };
 }
 
 fn initAccumulation(device: gpu.Device, size: [2]u32, label: [*:0]const u8) gpu.Error!gpu.Texture {

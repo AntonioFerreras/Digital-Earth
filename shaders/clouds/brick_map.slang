@@ -48,6 +48,15 @@ public StructuredBuffer<uint> brick_sun_first;
 // from the sun's end of the cascades to their far end, where a brick reads the ray.
 // Less the depth from a point on to the sun it is the depth on past the point.
 public Texture2DArray<float> sun_ray_depths;
+// The clouds' shadows on the air (modes/cloud_sun.slang's `trace_shadow_lines`): per
+// cascade, lines along the sun's direction SHADOW_LINE_RAYS rays of its lattice apart,
+// each holding the sun's beam through the rescaled medium on to the sun at
+// SHADOW_SLICES places, from the sunward end of its stretch through the cascade's box
+// within the clouds' heights to the far end; along z the cascades' slices one after
+// another.
+public Texture3D<float> sun_shadows;
+// The lowest and highest the clouds reach, as `cloud_band` finds them.
+public StructuredBuffer<float> sun_shadow_band;
 
 public static const uint BRICK_VOXELS = 8;
 public static const uint BRICK_SAMPLES = BRICK_VOXELS + 1;
@@ -56,6 +65,10 @@ public static const uint LIGHT_SAMPLES = 3;
 // A brick spans 8 sqrt(3) voxels across the sun at most, less than 14, so its
 // points lie between 15 rays, which are 16 once the first is rounded down.
 public static const uint SUN_SAMPLES = 16;
+// A line of shadows a brick's edge from the next, and sixteen places along each: the
+// shadows' resolution, the air's light being far smoother than the clouds'.
+public static const uint SHADOW_LINE_RAYS = BRICK_VOXELS;
+public static const uint SHADOW_SLICES = 16;
 // A cloud's surface may cross the brick.
 public static const uint BRICK_SURFACE = 1u << 0;
 // The brick is all cloud: it lies inside a sphere whatever the billows do, or its
@@ -548,4 +561,73 @@ public float brick_transmittance(float3 pos, float3 dir, uint near, float extinc
         }
     }
     return result;
+}
+
+// The clouds' heights in the bench frame, lowest and highest: every cascade's rows of
+// bricks that hold cloud; x > y where none do.
+public float2 cloud_band()
+{
+    float2 band = float2(FLOAT_MAX, -FLOAT_MAX);
+    for (uint cascade = 0; cascade < bricks.size.y; cascade++)
+    {
+        uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
+        if (rows.x >= rows.y)
+            continue;
+        float low = bricks.corners[cascade].y;
+        float edge = brick_edge(cascade);
+        band = float2(min(band.x, low + edge * float(rows.x)), max(band.y, low + edge * float(rows.y)));
+    }
+    return band;
+}
+
+// Where the line along the sun's direction through `pos` crosses the box of
+// `cascade`, and within that the clouds' `band` of heights, as distances towards the
+// sun from the plane of the cascade's lattice; x >= y where it does not.
+public void shadow_line(uint cascade, float3 pos, float2 band, out float2 box, out float2 stretch)
+{
+    float3 sun = frame.sun_direction.xyz;
+    float3 inverse = safe_inverse(sun);
+    float3 low = bricks.corners[cascade].xyz;
+    float3 high = low + brick_edge(cascade) * float(bricks.size.x);
+    float3 a = (low - pos) * inverse;
+    float3 b = (high - pos) * inverse;
+    bool3 between = pos >= low && pos < high;
+    float3 near = select(crosses(sun), min(a, b), select(between, float3(-FLOAT_MAX), float3(FLOAT_MAX)));
+    float3 far = select(crosses(sun), max(a, b), select(between, float3(FLOAT_MAX), float3(-FLOAT_MAX)));
+    float2 across = (band - pos.y) * inverse.y;
+    float2 heights = float2(min(across.x, across.y), max(across.x, across.y));
+    if (!crosses(sun).y || band.x >= band.y)
+        heights = pos.y >= band.x && pos.y < band.y ? float2(-FLOAT_MAX, FLOAT_MAX) : float2(FLOAT_MAX, -FLOAT_MAX);
+    float along = dot(pos - low, sun);
+    float2 crossing = float2(max(max(near.x, near.y), near.z), min(min(far.x, far.y), far.z));
+    box = along + crossing;
+    stretch = along + float2(max(crossing.x, heights.x), min(crossing.y, heights.y));
+}
+
+// The sun's beam through the rescaled medium from `pos` on to the sun, between the
+// lines of `cascade`'s shadows about it and their two places nearest.
+public float cascade_shadow(uint cascade, float3 pos, float2 band)
+{
+    float2 box;
+    float2 stretch;
+    shadow_line(cascade, pos, band, box, stretch);
+    float along = dot(pos - bricks.corners[cascade].xyz, frame.sun_direction.xyz);
+    float slice = stretch.x < stretch.y ? saturate((stretch.y - along) / (stretch.y - stretch.x)) * float(SHADOW_SLICES - 1) : 0.0;
+    float side = float(bricks.lists.z / SHADOW_LINE_RAYS);
+    float3 size = float3(side, side, float(SHADOW_SLICES * bricks.size.y));
+    float3 at = float3(sun_ray(cascade, pos) / float(SHADOW_LINE_RAYS), float(cascade * SHADOW_SLICES) + slice) + 0.5;
+    return sun_shadows.SampleLevel(linear_clamp, at / size, 0.0);
+}
+
+// `cascade_shadow` of the finest cascade that holds `pos`, and of the last: the beam,
+// and the same blurred over the last cascade's lines; all of the beam past them.
+public float2 sun_shadow(float3 pos)
+{
+    uint last = bricks.size.y - 1;
+    if (!cascade_holds(last, pos))
+        return float2(1.0);
+    float2 band = float2(sun_shadow_band[0], sun_shadow_band[1]);
+    uint cascade = cascade_of(pos, 0);
+    float coarse = cascade_shadow(last, pos, band);
+    return float2(cascade == last ? coarse : cascade_shadow(cascade, pos, band), coarse);
 }

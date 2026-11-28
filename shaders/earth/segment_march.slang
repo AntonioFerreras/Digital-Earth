@@ -10,6 +10,7 @@ module segment_march;
 import atmosphere.media;
 import atmosphere.phase;
 import atmosphere.scattering_luts;
+import atmosphere.step_placement;
 import clouds.multiple_scattering;
 import common.constants;
 import common.geometry;
@@ -27,12 +28,6 @@ public Texture3D<float4> multiple_scattering_lut;
 // earth/cloud_shadow.slang, baked by modes/cloud_shadow_bake.slang for the sun of `frame`.
 public Texture2DArray<float> cloud_shadow_map;
 
-// Steps per segment grow linearly with its length up to SEGMENT_FULL_LENGTH, as in
-// IntegrateScatteredLuminance of Hillaire 2020 (sebh/UnrealEngineSkyAtmosphere);
-// optical-depth placement lets a long segment take far fewer than uniform steps would.
-static const uint SEGMENT_STEP_COUNT_MIN = 12;
-static const uint SEGMENT_STEP_COUNT_MAX = 32;
-static const float SEGMENT_FULL_LENGTH = 1000e3;
 // Cloud passes take a step per CLOUD_STEP_DEPTH of each stretch's majorant optical
 // depth plus one per CLOUD_AIR_STEP_LENGTH, so that the air in the shell keeps steps
 // where no cloud is.
@@ -55,12 +50,6 @@ static const float CLOUD_SHADOW_DEPTH_MAX = 100.0;
 // The clouds' multiply scattered light is clouds/multiple_scattering.slang's; sky
 // light reaches the part of a column near its top, dimmed by the cloud above.
 
-// Equal cells of the optical-depth estimate that places the steps.
-static const uint DEPTH_CELL_COUNT = 16;
-// Share of the steps spread uniformly over the segment, so that thin air still gets
-// steps where it carries the light (twilight above a shadowed ground).
-static const float UNIFORM_STEP_SHARE = 0.25;
-
 // In-scattered radiance per unit sun irradiance and transmittance of one segment.
 public struct Segment
 {
@@ -68,49 +57,14 @@ public struct Segment
     public Spectrum transmittance;
 };
 
-// Step boundaries uniform in the cumulative share of each cell's optical depth (at its
-// centre), mixed with UNIFORM_STEP_SHARE. Steps crowd into dense air wherever it lies:
-// Hillaire's t^2 spacing serves the near end only, not a limb ray's tangent point or
-// the ground end of a ray from orbit.
-struct StepPlacement
+// The placement's view of a wavelength bundle: its extinction summed over the members.
+struct BundleExtinction : IAirExtinction
 {
-    float cell_share[DEPTH_CELL_COUNT];
-    float t_start;
-    float cell_length;
-    // The cell of the last `t` and the share of the cells before it.
-    uint cell;
-    float share_before;
+    SpectralMediumBundle media;
 
-    __init(SpectralMediumBundle media, float3 origin, float3 dir, float t_start, float t_end)
+    float extinction(float3 position)
     {
-        this.t_start = t_start;
-        cell_length = (t_end - t_start) / float(DEPTH_CELL_COUNT);
-        cell = 0;
-        share_before = 0.0;
-        float depth = 0.0;
-        for (uint i = 0; i < DEPTH_CELL_COUNT; i++)
-        {
-            float3 position = origin + (t_start + (float(i) + 0.5) * cell_length) * dir;
-            Spectrum extinction = mul(media.extinction, media.first.density(position));
-            cell_share[i] = dot(extinction, Spectrum(1.0)) * cell_length;
-            depth += cell_share[i];
-        }
-        float uniform_share = 1.0 / float(DEPTH_CELL_COUNT);
-        for (uint i = 0; i < DEPTH_CELL_COUNT; i++)
-            cell_share[i] = depth > 0.0 ? lerp(cell_share[i] / depth, uniform_share, UNIFORM_STEP_SHARE) : uniform_share;
-    }
-
-    // The distance along the ray at cumulative share `u`, which must not decrease
-    // from one call to the next.
-    [mutating]
-    float t(float u)
-    {
-        while (cell + 1 < DEPTH_CELL_COUNT && share_before + cell_share[cell] <= u)
-        {
-            share_before += cell_share[cell];
-            cell++;
-        }
-        return t_start + (float(cell) + saturate((u - share_before) / cell_share[cell])) * cell_length;
+        return dot(mul(media.extinction, media.first.density(position)), Spectrum(1.0));
     }
 };
 
@@ -289,9 +243,9 @@ public struct SegmentMarch
     public void march(float t_start, float t_end)
     {
         float4 passes = clouds.active() ? cloud_segments(origin, dir, t_end) : float4(0.0);
-        float length_fraction = saturate((t_end - t_start) / SEGMENT_FULL_LENGTH);
-        uint step_count = uint(round(lerp(float(SEGMENT_STEP_COUNT_MIN), float(SEGMENT_STEP_COUNT_MAX), length_fraction)));
-        StepPlacement placement = StepPlacement(media, origin, dir, t_start, t_end);
+        uint step_count = segment_step_count(t_end - t_start);
+        BundleExtinction bundle = { media };
+        StepPlacement placement = place_steps(bundle, origin, dir, t_start, t_end);
         // The end of what is marched so far, and the next pass.
         float t = t_start;
         uint next = 0;
