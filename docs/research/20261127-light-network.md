@@ -371,6 +371,51 @@ done; 39 spheres grew after more than 500 failed draws in a row, 25 after more t
   counted the spheres a full cloud no longer had room for, and the leader, on to the
   next step, could set whether to draw again before every thread had read it.
 
+## Soft sun shadows, tried and removed
+
+A setting, since removed, blurred the sun depths the view's march reads as a disc of
+`shadow_disc_degrees` in angular radius blurs a shadow, by default the sun's own
+(0.27°), which the panel's slider widens: over a radius of the distance to where the shadow
+forms times the disc's radius. `plane_sun_depths` stores per ray, beside its depth,
+the mean distance from the brick's sun plane of the first ln 2 / share of that depth,
+where the beam the shadow dims is half gone, so thick cloud farther on does not
+stretch it. It then averages the brick's 16 x 16 rays down to one, as the light they
+let through (a tile of `brick_sun_levels`), filling a texel that holds no ray read
+from the level after it, and keeps per brick the shadow distance weighted by how dark
+each ray is (`brick_shadow_distance`). A march step reads the level whose texels are
+as wide as the blur, blending two. The original depths are untouched, so the light
+network and the other readers see what they saw.
+
+The effect is all but invisible. The rays lie a voxel apart, so the depths are already
+blurred over a voxel, 4 m in the first cascade and twice that in each after; the
+disc's blur passes that only where the shadow forms more than 860 m away in the first
+cascade, and twice as far in each after. At a sunset with clouds shadowing clouds
+(cos zenith 0.05), 0.04% of pixels change by more than 3 of 255. A cone 30 times the
+disc softens the shadows clouds cast on each other visibly, with no seams, which
+shows the levels read right.
+
+Cost at that sunset, the fastest of six runs each: off, the same as before (sun
+planes 0.89 vs 0.86 ms, march 2.53 vs 2.53 ms); on, sun planes 1.13 ms and march
+2.79 ms. Laps on this GPU vary up to twice from run to run, so only the fastest runs
+are compared.
+
+## Shadows lost at a grazing sun
+
+With the sun two degrees up, a cloud's shadow on another came and went as the camera
+turned. The light network's sun depths come from the sun's rays, which are walked in
+from the far face of the last cascade, kilometres above the clouds at such a sun. The
+walk skips the air above the cascade's rows of cloud and lands on the top face of the
+highest row; it then moves its point past that face along the ray, by a few units in
+the last place of the walk's coordinates. Along a ray two degrees from level that
+moves the point down by less than its height is rounded by (at about 5e4 units), so
+the point stayed on the face, counted as above the rows again, and the walk skipped
+the whole cascade. Where the cascades lie over the view, turning the camera moved the
+shadowing cloud, 15 km towards the sun, from the cascade before into the last one.
+The walk now also moves its point past the face along each axis it heads along, by
+as many units in the last place of the point's own coordinates. Afterwards the sun
+rays and a walk from the shadowed point agree to within 0.1 of the beam on all but
+0.5% of the clouds' pixels in both views, and the sky preset is unchanged.
+
 ## Not done
 
 - The viewer was not opened: the panel's choice and a moving camera are unseen.

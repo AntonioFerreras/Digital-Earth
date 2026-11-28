@@ -313,7 +313,11 @@ public struct BrickWalk
         stepping = false;
         float3 far = abs(pos);
         float probe = t + max(WALK_NUDGE * bricks.edge.x, WALK_NUDGE_ULPS * FLOAT_EPSILON * (max(far.x, max(far.y, far.z)) + abs(t)));
+        // A face the ray grazes lies little nearer along the ray than across it, less
+        // than its point is rounded by: the point is moved past it along each axis the
+        // ray heads along as well, as many units in the last place of its own.
         float3 at = pos + probe * dir;
+        at += float3(step) * WALK_NUDGE_ULPS * FLOAT_EPSILON * abs(at);
         cascade = cascade_of(at, cascade);
         left = cascade < bricks.size.y ? left - 1 : 0;
         if (left == 0)
