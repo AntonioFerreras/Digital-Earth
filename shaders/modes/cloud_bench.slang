@@ -83,19 +83,6 @@ struct Light
         return sky ? bench_sky.SampleLevel(linear_repeat_u, sky_uv(dir), 0.0).rgb : float3(0.0);
     }
 
-    // The sky's radiance along `dir` as its harmonics to order 3 hold it.
-    float3 sky_smoothed(float3 dir)
-    {
-        float3 radiance = 0.0;
-        if (sky)
-        {
-            float basis[SH3_COUNT] = sh_basis<3>(dir);
-            for (uint j = 0; j < SH3_COUNT; j++)
-                radiance += basis[j] * bench_sun.Load(int3(1 + j, 0, 0)).rgb;
-        }
-        return max(radiance, 0.0);
-    }
-
     // The sky behind `pixel`, from the view's texels, a stride of pixels apart, by the
     // bicubic B-spline's four filtered fetches: bilinear creases over such a stride.
     float3 sky_background(uint2 pixel)
@@ -504,10 +491,9 @@ struct LightMarch : IViewMarch
     }
 };
 
-// The approximation by the sphere light. What lies behind the cloud fades through the
-// whole extinction; what the rescaled medium lets through beyond that is the sky the
-// cloud scatters forward, which arrives from about the view's direction, as the sky's
-// harmonics smooth it.
+// The approximation by the sphere light. The rescaled medium counts the light the
+// cloud scatters into its forward peak as passing straight on, so what it lets through
+// is the sky behind the pixel; the coverage is the whole extinction's.
 [shader("compute")]
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void sphere_light_main(uint3 thread: SV_DispatchThreadID)
@@ -518,10 +504,9 @@ void sphere_light_main(uint3 thread: SV_DispatchThreadID)
     float2 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     LightMarch march = LightMarch(ray.dir, phases.y);
     march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
-    float behind = exp(-march.view_depth);
-    float3 radiance = march.radiance + behind * march.light.sky_background(ray.s.pixel) + (march.transmittance - behind) * march.light.sky_smoothed(ray.dir);
+    float3 radiance = march.radiance + march.transmittance * march.light.sky_background(ray.s.pixel);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
-    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - behind);
+    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - exp(-march.view_depth));
 }
 
 // The optical depth along the view past which the preview shows the cloud opaque.
