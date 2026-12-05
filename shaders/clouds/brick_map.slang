@@ -1,4 +1,4 @@
-// The clouds' density as each frame makes it (src/render/clouds/BrickMap.zig): cubes
+// The clouds' density as the frames make it (src/render/clouds/BrickMap.zig): cubes
 // of bricks about the camera, the cascades, each with bricks twice the edge of the one
 // before's and as many an axis, so that each lies inside the next, its box made of
 // whole groups of the next one's bricks; a point reads the finest cascade that holds
@@ -29,10 +29,18 @@ public StructuredBuffer<uint> brick_rows;
 // BRICK_SAMPLES an axis, so that a filtered read anywhere in a brick stays in its slot
 // and two bricks agree on the face they share.
 public Texture3D<float> brick_voxels;
+// Per slot, the most a read of the density anywhere in its brick gives
+// (modes/cloud_bricks.slang's `bound_bricks`): made in the frames whose kernels track
+// collisions, which alone read it.
+public StructuredBuffer<float> brick_bounds;
 // The sphere light at the bricks' slots (modes/cloud_light.slang), LIGHT_SAMPLES an
 // axis from a brick's lowest corner to its highest: x the sun's fluence per unit of
 // its irradiance, yzw the sky's.
 public Texture3D<float4> brick_light;
+// At the same nodes where the light network lights them (clouds/light_network.slang):
+// x the transport optical depth towards the sun, y how fast the scattered sun x of
+// `brick_light` falls with it there, as the fraction of itself per unit.
+public Texture3D<float2> brick_falloff;
 // The sun's rays (modes/cloud_sun.slang): per cascade a lattice of lines along the
 // sun's direction, a voxel of the cascade apart on a plane across it, fixed in the
 // bench frame. A slot holds its brick's sun depths, SUN_SAMPLES rays an axis that
@@ -57,6 +65,23 @@ public Texture2DArray<float> sun_ray_depths;
 public Texture3D<float> sun_shadows;
 // The lowest and highest the clouds reach, as `cloud_band` finds them.
 public StructuredBuffer<float> sun_shadow_band;
+// Per slot, its brick's mean density, as `fill_bricks` last filled it; and the mean of
+// the sun's beam through the rescaled medium over the brick, as modes/cloud_sun.slang's
+// `sunlit_bricks` made it this frame.
+public StructuredBuffer<float> brick_means;
+public StructuredBuffer<float> brick_sunlit;
+// Per slot, the optical depth at the medium's full extinction from each of its brick's
+// SUN_LATTICE_POINTS to the brick's sun plane, as modes/cloud_sun.slang's `sun_lattice`
+// walked it this frame: SUN_LATTICE_WORDS of half floats, x fastest.
+public StructuredBuffer<uint> brick_sun_lattice;
+// The clouds' density and the sun's beam through the rescaled medium, each blurred at
+// every scale (modes/cloud_bricks.slang's `base_pyramid`, `cover_pyramid` and
+// `halve_pyramid`): per cascade a grid of its bricks' means, a brick without a slot's
+// beam the shadows on the air's at its middle, the cells the cascade before covers
+// taken from that one's, then each grid halved level by level down to one cell. Level
+// `l` of cascade `c` lies from x = 2 * side - (2 * side >> l) and z = c * side, `side`
+// the bricks along a cascade's axis.
+public Texture3D<float2> brick_pyramid;
 
 public static const uint BRICK_VOXELS = 8;
 public static const uint BRICK_SAMPLES = BRICK_VOXELS + 1;
@@ -65,6 +90,11 @@ public static const uint LIGHT_SAMPLES = 3;
 // A brick spans 8 sqrt(3) voxels across the sun at most, less than 14, so its
 // points lie between 15 rays, which are 16 once the first is rounded down.
 public static const uint SUN_SAMPLES = 16;
+// The points along each edge of a brick, its corners among them, at which `sun_lattice`
+// walks to its sun plane, and the words that hold a brick's, two half floats to each.
+public static const uint SUN_LATTICE = 5;
+public static const uint SUN_LATTICE_POINTS = SUN_LATTICE * SUN_LATTICE * SUN_LATTICE;
+public static const uint SUN_LATTICE_WORDS = (SUN_LATTICE_POINTS + 1) / 2;
 // A line of shadows a brick's edge from the next, and sixteen places along each: the
 // shadows' resolution, the air's light being far smoother than the clouds'.
 public static const uint SHADOW_LINE_RAYS = BRICK_VOXELS;
@@ -164,7 +194,7 @@ public bool brick_seen(float3 low, float edge)
     return all(aside <= ahead * half + radius * sqrt(1.0 + half * half));
 }
 
-bool cascade_holds(uint cascade, float3 pos)
+public bool cascade_holds(uint cascade, float3 pos)
 {
     float3 local = pos - bricks.corners[cascade].xyz;
     return all(local >= 0.0 && local < brick_edge(cascade) * float(bricks.size.x));
@@ -328,9 +358,12 @@ public struct BrickWalk
         float probe = t + max(WALK_NUDGE * bricks.edge.x, WALK_NUDGE_ULPS * FLOAT_EPSILON * (max(far.x, max(far.y, far.z)) + abs(t)));
         // A face the ray grazes lies little nearer along the ray than across it, less
         // than its point is rounded by: the point is moved past it along each axis the
-        // ray heads along as well, as many units in the last place of its own.
+        // ray heads along as well, by units in the last place of the largest a corner
+        // of any cascade may lie at, which the brick's place is found against.
         float3 at = pos + probe * dir;
-        at += float3(step) * WALK_NUDGE_ULPS * FLOAT_EPSILON * abs(at);
+        float3 outer = bricks.corners[bricks.size.y - 1].xyz;
+        float3 largest = max(max(abs(outer), abs(outer + brick_edge(bricks.size.y - 1) * float(bricks.size.x))), abs(at));
+        at += float3(step) * WALK_NUDGE_ULPS * FLOAT_EPSILON * largest;
         cascade = cascade_of(at, cascade);
         left = cascade < bricks.size.y ? left - 1 : 0;
         if (left == 0)
@@ -390,6 +423,15 @@ public struct BrickWalk
         return !solid() && (word >> BRICK_SLOT_SHIFT) == 0;
     }
 
+    // The most `density` gives anywhere in the stretch's brick: none in air.
+    public float bound()
+    {
+        if (solid())
+            return 1.0;
+        uint slot = word >> BRICK_SLOT_SHIFT;
+        return slot == 0 ? 0.0 : brick_bounds[slot - 1];
+    }
+
     // The mean density of the stretch's brick.
     public float mean()
     {
@@ -413,6 +455,36 @@ public struct BrickWalk
         float3 texels = float(LIGHT_SAMPLES) * float3(side, side, bricks.size.z / (side * side));
         float3 within = saturate((at - low) / brick_edge(cascade)) * float(LIGHT_SAMPLES - 1);
         return brick_light.SampleLevel(linear_clamp, (float3(light_texel(slot - 1)) + 0.5 + within) / texels, 0.0);
+    }
+
+    // The scattered sun at `at`, a point of a stretch that is not air whose transport
+    // optical depth towards the sun is `towards`, as the nodes about it hold it, each
+    // node's carried from its own depth to the point's at its own `brick_falloff` rate;
+    // none where the stretch's brick has no slot. The rate is the network's at the node
+    // alone, true only near the node's depth, so the carried light is held to the most
+    // any of the nodes holds: it moves light between them, never makes more.
+    public float carried_sun(float3 at, float towards, float towards_max)
+    {
+        uint slot = word >> BRICK_SLOT_SHIFT;
+        if (slot == 0)
+            return 0.0;
+        float3 within = saturate((at - low) / brick_edge(cascade)) * float(LIGHT_SAMPLES - 1);
+        float3 below = min(floor(within), float(LIGHT_SAMPLES - 2));
+        float3 part = within - below;
+        uint3 first = light_texel(slot - 1) + uint3(below);
+        float sum = 0.0;
+        float most = 0.0;
+        for (uint corner = 0; corner < 8; corner++)
+        {
+            uint3 up = uint3(corner & 1, corner >> 1 & 1, corner >> 2 & 1);
+            float3 share = select(up == 1, part, 1.0 - part);
+            int4 texel = int4(first + up, 0);
+            float2 falloff = brick_falloff.Load(texel);
+            float held = brick_light.Load(texel).x;
+            sum += share.x * share.y * share.z * held * exp(-falloff.y * (towards - min(falloff.x, towards_max)));
+            most = max(most, held);
+        }
+        return min(sum, most);
     }
 
     // The density at `at`, a point of a stretch that is not air.
@@ -461,19 +533,49 @@ public struct BrickWalk
         return depth;
     }
 
-    // The optical depth from `at`, a point of a stretch that is not air, to the sun,
-    // at `extinction` per unit density, or a value past `depth_max` once it exceeds
-    // it: walked as far as the brick's sun plane, each step read `offset` of its
-    // length along, and past it by the brick's sun depths; the walk's alone where the
-    // brick has no slot.
-    public float sun_depth(float3 at, float extinction, float depth_max, float offset)
+    // The optical depth from `at`, a point of a stretch that is not air, to its
+    // brick's sun plane, at `extinction` per unit density, or a value past `depth_max`
+    // once it exceeds it: walked, each step read `offset` of its length along.
+    public float plane_depth(float3 at, float extinction, float depth_max, float offset)
     {
         float3 sun = frame.sun_direction.xyz;
         BrickWalk towards = BrickWalk(this, at, sun);
-        float depth = towards.depth_ahead(sun_plane(at, sun, low, brick_edge(cascade)), extinction, depth_max, offset);
+        return towards.depth_ahead(sun_plane(at, sun, low, brick_edge(cascade)), extinction, depth_max, offset);
+    }
+
+    // The optical depth from `at`, a point of a stretch that is not air, to the sun,
+    // at `extinction` per unit density, or a value past `depth_max` once it exceeds
+    // it: `plane_depth`, and past the brick's sun plane its sun depths; the walk's
+    // alone where the brick has no slot.
+    public float sun_depth(float3 at, float extinction, float depth_max, float offset)
+    {
+        float depth = plane_depth(at, extinction, depth_max, offset);
         uint slot = word >> BRICK_SLOT_SHIFT;
         if (slot == 0 || depth > depth_max)
             return depth;
+        return depth + sun_plane_depth(slot - 1, cascade, at);
+    }
+
+    // `sun_depth` at the medium's full extinction, the part to the brick's sun plane
+    // taken between the brick's `brick_sun_lattice` points about `at` rather than
+    // walked; walked where the brick has no slot.
+    public float lattice_sun_depth(float3 at, float depth_max)
+    {
+        uint slot = word >> BRICK_SLOT_SHIFT;
+        if (slot == 0)
+            return sun_depth(at, bench.medium.x * bench.origin.w, depth_max, 0.5);
+        float3 within = clamp((at - low) / brick_edge(cascade) * float(SUN_LATTICE - 1), 0.0, float(SUN_LATTICE - 1));
+        uint3 below = min(uint3(within), SUN_LATTICE - 2);
+        float3 weight = within - float3(below);
+        float depth = 0.0;
+        for (uint corner = 0; corner < 8; corner++)
+        {
+            uint3 side = uint3(corner & 1, (corner >> 1) & 1, corner >> 2);
+            uint3 point = below + side;
+            uint index = point.x + SUN_LATTICE * (point.y + SUN_LATTICE * point.z);
+            float3 share = select(side != 0, weight, 1.0 - weight);
+            depth += share.x * share.y * share.z * f16tof32(brick_sun_lattice[(slot - 1) * SUN_LATTICE_WORDS + index / 2] >> (16 * (index & 1)));
+        }
         return depth + sun_plane_depth(slot - 1, cascade, at);
     }
 };
@@ -511,21 +613,22 @@ public float brick_optical_depth(float3 pos, float3 dir, uint near, float extinc
 
 // The distance from `pos`, near cascade `near`, along `dir` to the ray's first
 // collision with the bricks' cloud, at `extinction` per unit density, or a negative
-// value for none: delta tracking, a brick's majorant the whole extinction.
+// value for none: delta tracking, a brick's majorant the extinction at its `bound`.
 public float brick_collision(float3 pos, float3 dir, uint near, float extinction, inout Rng rng)
 {
     for (BrickWalk walk = BrickWalk(pos, dir, 0.0, near); walk.active(); walk.advance())
     {
-        if (walk.air())
+        float bound = walk.bound();
+        if (bound <= 0.0)
             continue;
         float t = walk.start;
         while (true)
         {
             float4 u = rng.next4();
-            t -= log(1.0 - u.x) / extinction;
+            t -= log(1.0 - u.x) / (bound * extinction);
             if (t >= walk.stop)
                 break;
-            if (u.y < walk.density(pos + t * dir))
+            if (u.y * bound < walk.density(pos + t * dir))
                 return t;
         }
     }
@@ -536,22 +639,23 @@ public float brick_collision(float3 pos, float3 dir, uint near, float extinction
 static const float ROULETTE_TRANSMITTANCE = 0.1;
 
 // An unbiased estimate of the transmittance from `pos`, near cascade `near`, along
-// `dir` through all the bricks' cloud, by ratio tracking.
+// `dir` through all the bricks' cloud, by ratio tracking against each brick's `bound`.
 public float brick_transmittance(float3 pos, float3 dir, uint near, float extinction, inout Rng rng)
 {
     float result = 1.0;
     for (BrickWalk walk = BrickWalk(pos, dir, 0.0, near); walk.active(); walk.advance())
     {
-        if (walk.air())
+        float bound = walk.bound();
+        if (bound <= 0.0)
             continue;
         float t = walk.start;
         while (true)
         {
             float4 u = rng.next4();
-            t -= log(1.0 - u.x) / extinction;
+            t -= log(1.0 - u.x) / (bound * extinction);
             if (t >= walk.stop)
                 break;
-            result *= 1.0 - walk.density(pos + t * dir);
+            result *= 1.0 - walk.density(pos + t * dir) / bound;
             if (result < ROULETTE_TRANSMITTANCE)
             {
                 if (u.y * ROULETTE_TRANSMITTANCE >= result)
@@ -631,3 +735,35 @@ public float2 sun_shadow(float3 pos)
     float coarse = cascade_shadow(last, pos, band);
     return float2(cascade == last ? coarse : cascade_shadow(cascade, pos, band), coarse);
 }
+
+// The pyramid's levels: a cell to a brick, then halved down to one cell.
+public uint pyramid_levels()
+{
+    return firstbithigh(bricks.size.x) + 1;
+}
+
+// Level `level` of `cascade`'s pyramid at `pos`, between its cells.
+float2 pyramid_level(uint cascade, uint level, float3 pos)
+{
+    uint side = bricks.size.x;
+    uint cells = side >> level;
+    float3 cell = (pos - bricks.corners[cascade].xyz) / (brick_edge(cascade) * float(1u << level));
+    float3 at = clamp(cell, 0.5, float(cells) - 0.5) + float3(float(2 * side - (2 * side >> level)), 0.0, float(cascade * side));
+    return brick_pyramid.SampleLevel(linear_clamp, at / float3(2 * side, side, side * bricks.size.y), 0.0);
+}
+
+// The clouds' mean density and the sun's mean beam over a box `size` wide about `pos`:
+// the finest cascade that holds `pos`, at the level whose cells are that wide, between
+// the two levels about it. A box smaller than that cascade's bricks reads its bricks'
+// means; past the cascades the beam is whole.
+public float2 pyramid_reads(float3 pos, float size)
+{
+    uint cascade = cascade_of(pos, 0);
+    if (cascade >= bricks.size.y)
+        return float2(0.0, 1.0);
+    uint top = pyramid_levels() - 1;
+    float level = clamp(log2(size / brick_edge(cascade)), 0.0, float(top));
+    uint below = uint(level);
+    return lerp(pyramid_level(cascade, below, pos), pyramid_level(cascade, min(below + 1, top), pos), level - float(below));
+}
+

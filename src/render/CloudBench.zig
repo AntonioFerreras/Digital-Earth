@@ -2,7 +2,7 @@
 //! `Renderer.Shared.cloud_volumes` names, placed as the frame's `cloud_volumes` says,
 //! or a sky of them about the camera. Every frame grows the clouds' spheres from their
 //! records (clouds/Spheres.zig) and fills bricks of voxels about the camera from them
-//! (clouds/BrickMap.zig); nothing of a frame's clouds outlives it. The bricks are
+//! (clouds/BrickMap.zig), every brick or those its earlier frames cannot give. The bricks are
 //! path-traced as the reference and marched as the approximation, each into an
 //! accumulation of its own, then resolved into the frame as
 //! `Renderer.Frame.cloud_bench`'s view asks. Each accumulation restarts only when its
@@ -23,7 +23,7 @@ const Spheres = @import("clouds/Spheres.zig");
 const BrickMap = @import("clouds/BrickMap.zig");
 const SphereGraph = @import("clouds/SphereGraph.zig");
 const Billows = @import("clouds/Billows.zig");
-const LightNetwork = @import("clouds/LightNetwork.zig");
+pub const LightNetwork = @import("clouds/LightNetwork.zig");
 const BlueNoise = @import("BlueNoise.zig");
 const GpuLaps = @import("GpuLaps.zig");
 const Renderer = @import("Renderer.zig");
@@ -37,9 +37,13 @@ kernel: ModeKernel,
 resolve_globals: Globals,
 reference: Kernel,
 approximation: Kernel,
+/// The approximation lit by the view network.
+view_network: Kernel,
 /// The approximation lit by the sphere light.
 sphere_light: Kernel,
 preview: Kernel,
+cascades: Kernel,
+parts: Kernel,
 air_bake: Kernel,
 sky_bake: Kernel,
 sun_bake: Kernel,
@@ -98,12 +102,20 @@ const Global = enum {
 const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 const binding_count_max = std.enums.values(Global).len + std.enums.values(Spheres.Global).len + std.enums.values(BrickMap.Global).len + std.enums.values(SphereGraph.Global).len + std.enums.values(Billows.Global).len + std.enums.values(LightNetwork.Global).len;
 
-/// The bricks of voxels: the first cascade's bricks 32 m, so its voxels 4 m, 128
-/// bricks an axis; its box is 4 km across and the seventh's 262 km. The pool
-/// holds 262,144 bricks, and the spheres' lists 4,194,304 words.
-/// The sphere light's neighbours: room for 8 a sphere of the pool's.
-const graph_settings: SphereGraph.Settings = .{ .neighbours = 8 * Spheres.clouds_max * Spheres.cloud_spheres_max, .cut_cells = 1 << 16 };
-const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 3.2, .pool_side = 64, .pool_depth = 64, .list_words = 1 << 22 };
+/// The sphere light's cells for a pool of `clouds_room` clouds: room for 8
+/// neighbours a sphere of the pool's.
+fn graphSettings(clouds_room: u32) SphereGraph.Settings {
+    const places = clouds_room * Spheres.cloud_spheres_max;
+    return .{ .places = places, .neighbours = 8 * places, .cut_cells = 1 << 16 };
+}
+/// The bricks of voxels: the first cascade's bricks 64 m, so its voxels 8 m, 128
+/// bricks an axis; its box is 8 km across and the seventh's 524 km. The pool
+/// holds 1,048,576 bricks, room for the bricks about a camera close under a cumulus
+/// base whose wisps deepen its edge (docs/research/20261127-light-network.md);
+/// the spheres' lists 8,388,608 words, room for a cumulus sky's where each cascade
+/// lists the spheres under the cascade before as well, as it does where a frame
+/// fills one cascade.
+const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 6.4, .pool_side = 64, .pool_depth = 256, .list_words = 1 << 23 };
 
 const network_bricks: LightNetwork.Bricks = .{ .bricks = brick_settings.bricks, .cascades = brick_settings.cascades, .pool_side = brick_settings.pool_side, .pool_depth = brick_settings.pool_depth };
 
@@ -282,22 +294,29 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer approximation.deinit();
     const sphere_light: Kernel = try .init(device, "modes/cloud_bench", "sphere_light_main", &.{});
     errdefer sphere_light.deinit();
+    const view_network: Kernel = try .init(device, "modes/cloud_bench", "view_network_main", &.{});
+    errdefer view_network.deinit();
     const preview: Kernel = try .init(device, "modes/cloud_bench", "preview_main", &.{});
     errdefer preview.deinit();
+    const cascades: Kernel = try .init(device, "modes/cloud_bench", "cascades_main", &.{});
+    errdefer cascades.deinit();
+    const parts: Kernel = try .init(device, "modes/cloud_bench", "parts_main", &.{});
+    errdefer parts.deinit();
     const air_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_air", &.{});
     errdefer air_bake.deinit();
     const sky_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sky", &.{});
     errdefer sky_bake.deinit();
     const sun_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sun", &.{});
     errdefer sun_bake.deinit();
-    const spheres: Spheres = try .init(device);
+    const spheres: Spheres = try .init(device, shared.clouds_room);
     errdefer spheres.deinit();
     const bricks: BrickMap = try .init(device, brick_settings);
     errdefer bricks.deinit();
     const graph_placeholder: SphereGraph.Placeholder = try .init(device);
     errdefer graph_placeholder.deinit();
-    const billows: Billows = try .init(gpa, device);
-    errdefer billows.deinit();
+    const bench_defaults: scene.CloudBench = .{};
+    const billows: Billows = try .init(gpa, device, .of(bench_defaults));
+    errdefer billows.deinit(gpa);
     const atmosphere: MultipleScatteringLut = try .init(device);
     errdefer atmosphere.deinit();
 
@@ -350,7 +369,10 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .reference = reference,
         .approximation = approximation,
         .sphere_light = sphere_light,
+        .view_network = view_network,
         .preview = preview,
+        .cascades = cascades,
+        .parts = parts,
         .air_bake = air_bake,
         .sky_bake = sky_bake,
         .sun_bake = sun_bake,
@@ -378,7 +400,6 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
 }
 
 pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
-    _ = gpa;
     if (mode.accumulations) |accumulations| accumulations.deinit();
     mode.laps.deinit();
     mode.blue_noise.deinit();
@@ -387,7 +408,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky.deinit();
     mode.air.deinit();
     if (mode.network) |network| network.deinit();
-    mode.billows.deinit();
+    mode.billows.deinit(gpa);
     mode.graph_placeholder.deinit();
     if (mode.graph) |graph| graph.deinit();
     mode.bricks.deinit();
@@ -395,7 +416,10 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sun_bake.deinit();
     mode.sky_bake.deinit();
     mode.air_bake.deinit();
+    mode.parts.deinit();
+    mode.cascades.deinit();
     mode.preview.deinit();
+    mode.view_network.deinit();
     mode.sphere_light.deinit();
     mode.approximation.deinit();
     mode.reference.deinit();
@@ -468,13 +492,32 @@ pub fn record(
             .tile = sky[1],
             .height = first.place[1],
             .scale = first.place[3],
+            .reach = frame.cloud_bench.sky_far[3],
             .drift = .{ sky[2], sky[3] },
             .billows = first.seed[2],
             .far = frame.cloud_bench.sky_far[0..3].*,
             .cover = frame.cloud_bench.sky_cover,
             .sizes = frame.cloud_bench.sky_sizes,
+            .smoothing = frame.cloud_bench.sky_shape[0],
+            .dilution = frame.cloud_bench.sky_shape[3],
         });
     } else try mode.spheres.place(shared.device, clouds.slice());
+    // A cumulus's towers alone lean their billows out.
+    const cumulus = sky[0] > 0 and clouds.count > 0 and frame.cloud_bench.sky_cover[3] == @as(f32, @floatFromInt(@backingInt(scene.CloudBench.SkyShapes.cumulus)));
+    mode.billows.shared.stretch[3] = if (cumulus) frame.cloud_bench.sky_shape[1] else 0;
+    mode.billows.shared.noise[2..4].* = frame.cloud_bench.billow_shape[0..2].*;
+    try mode.billows.reshape(shared.device, .{
+        .depth = frame.cloud_bench.billow_depth[0],
+        .cells = frame.cloud_bench.sky_billows[0],
+        .falloff = frame.cloud_bench.sky_billows[1],
+        .detail = frame.cloud_bench.sky_billows[2],
+        .variety = frame.cloud_bench.sky_billows[3],
+        .fractal = frame.cloud_bench.billow_shape[2] != 0,
+        .distortion = frame.cloud_bench.billow_shape[3],
+        .roughness = frame.cloud_bench.billow_depth[1],
+        .depth_size = frame.cloud_bench.billow_depth[2],
+        .depth_falloff = frame.cloud_bench.billow_depth[3],
+    });
     const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     const half_height = frame.uniforms.camera_forward[3];
     const seen: ?BrickMap.View = if (flags.view_cascades) .{
@@ -484,17 +527,36 @@ pub fn record(
         .half_width = half_height * frame.uniforms.camera_right[3],
         .half_height = half_height,
     } else null;
-    mode.bricks.follow(toBench(bench, frame.uniforms.camera_position), frame.uniforms.sun_direction[0..3].*, seen);
+    mode.bricks.follow(toBench(bench, frame.uniforms.camera_position), frame.uniforms.sun_direction[0..3].*, seen, if (flags.bricks_kept) @as(u32, 1) << flags.bricks_slabs_log2 else null);
     mode.voxel_pixels = mode.bricks.voxelPixels(seen, half_height, frame.uniforms.frame[2]);
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
     try mode.spheres.make(run);
-    try mode.bricks.build(run, mode.spheres.poolThreads());
-    if (flags.sky and flags.air_shadows) try mode.bricks.shadowLines(run);
+    try mode.bricks.build(run, mode.spheres.poolThreads(), cumulus);
+    const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
+    const referenced = view == .reference or view == .split or view == .@"error";
+    const reads: scene.CloudBench.LightNetworkReads = @fromBackingInt(@intCast(frame.cloud_bench.far_light[1]));
+    const sampled = if (mode.network) |network| network.shared.counts[0] > 0 else false;
+    // The frames that track no collisions spare themselves the bricks' bounds.
+    if (referenced or sampled or (flags.sphere_light and flags.light_network and reads == .paths)) try mode.bricks.bound(run);
+    // The view network's stencil reads the pyramid and the shadows on the air, as the
+    // samples' do, and its points walk to their bricks' sun planes.
+    const stencil = (sampled or flags.view_network) and mode.spheres.poolThreads() > 0;
+    if ((flags.sky and flags.air_shadows) or stencil) try mode.bricks.shadowLines(run);
+    if (stencil) {
+        try mode.bricks.sunDepths(run);
+        try mode.bricks.makePyramid(run);
+        if (flags.narrow_sun_lattice or flags.sun_lattice) try mode.bricks.sunLattice(run);
+    }
+    // The view network's weights live with the light network's.
+    if (flags.view_network and mode.network == null) mode.network = LightNetwork.init(shared.device, 1, network_bricks) catch |err| switch (err) {
+        error.LayoutMismatch => @panic("the light network does not match its shaders"),
+        else => |other| return other,
+    };
     // Once a run's samples are drawn its frames trace their paths and nothing else:
     // no light is made for an image no one looks at.
     const tracing = if (mode.network) |network| network.shared.counts[0] > 0 and network.drawn else false;
     if (flags.sphere_light and !tracing) {
-        if (mode.graph == null) mode.graph = SphereGraph.init(shared.device, graph_settings) catch |err| switch (err) {
+        if (mode.graph == null) mode.graph = SphereGraph.init(shared.device, graphSettings(mode.spheres.clouds_room)) catch |err| switch (err) {
             error.LayoutMismatch => @panic("the sphere light's cells do not match their shaders"),
             else => |other| return other,
         };
@@ -509,8 +571,7 @@ pub fn record(
             };
             if (mode.spheres.poolThreads() > 0) {
                 const network = &mode.network.?;
-                try mode.bricks.sunDepths(run);
-                const reads: scene.CloudBench.LightNetworkReads = @fromBackingInt(@intCast(frame.cloud_bench.far_light[1]));
+                if (!stencil) try mode.bricks.sunDepths(run);
                 switch (reads) {
                     .ways => {
                         try network.listCorners(run, mode.bricks.arguments);
@@ -541,15 +602,19 @@ pub fn record(
         try network.run(run);
     };
 
-    const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
     const pixel_groups = mode.kernel.kernel.groupCount(.{ size[0], size[1], 1 });
-    if (view == .preview) {
-        try mode.dispatch(mode.preview, command_list, shared, &bench_frame, pixel_groups);
-        try laps.end(command_list, "preview");
+    if (view == .preview or view == .cascades or view == .classes or view == .parts) {
+        const kernel = switch (view) {
+            .preview => mode.preview,
+            .cascades => mode.cascades,
+            else => mode.parts,
+        };
+        try mode.dispatch(kernel, command_list, shared, &bench_frame, pixel_groups);
+        try laps.end(command_list, @tagName(view));
         return;
     }
 
-    if (view != .approximation and view != .coverage) {
+    if (referenced) {
         bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
         try mode.dispatch(mode.reference, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, "reference");
@@ -558,7 +623,7 @@ pub fn record(
     if (view != .reference) {
         bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
         // The sphere light stands in for the octaves, which one bounce has none of.
-        const lit = if (flags.sphere_light and frame.cloud_bench.options[1] > 1) mode.sphere_light else mode.approximation;
+        const lit = if (flags.view_network) mode.view_network else if (flags.sphere_light and frame.cloud_bench.options[1] > 1) mode.sphere_light else mode.approximation;
         try mode.dispatch(lit, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, "march");
         accumulations.approximation_samples += 1;
@@ -580,7 +645,7 @@ fn toBench(bench: *const uniforms.CloudBenchUniforms, world: [4]f32) [3]f32 {
 /// neighbours' pool's size; null where no frame has made them.
 pub fn graphUsage(mode: *const CloudBench) gpu.Error!?struct { SphereGraph.Usage, u32 } {
     const graph = &(mode.graph orelse return null);
-    return .{ try graph.usage(mode.device), graph_settings.neighbours };
+    return .{ try graph.usage(mode.device), graph.shared.capacities[0] };
 }
 
 /// Writes the last frame's cells of the sphere light to `path`, where a frame has made
@@ -600,6 +665,12 @@ pub fn askSamples(mode: *CloudBench, request: LightNetwork.Request) gpu.Kernel.L
     };
     if (mode.network == null) mode.network = try LightNetwork.init(mode.device, samples_max, network_bricks);
     mode.network.?.ask(request);
+}
+
+/// Replaces the view network with `bytes`, python/clouds/light_network/train_view.py's.
+pub fn setViewWeights(mode: *CloudBench, bytes: []const u8) !void {
+    if (mode.network == null) mode.network = try LightNetwork.init(mode.device, 1, network_bricks);
+    try mode.network.?.setViewWeights(mode.device, bytes);
 }
 
 /// Replaces the light network with `bytes`, python/clouds/light_network/export.py's.
@@ -636,7 +707,7 @@ pub fn saveSamples(mode: *const CloudBench, gpa: std.mem.Allocator, io: std.Io, 
 
 /// What the last frame's bricks and lists took of their pools, and the pools' sizes.
 pub fn brickUsage(mode: *const CloudBench) gpu.Error![2]BrickMap.Usage {
-    return .{ try mode.bricks.usage(mode.device), .{ .slots = mode.bricks.shared.size[2], .list_words = brick_settings.list_words, .brick_spheres = BrickMap.brick_spheres_max, .list_cells = mode.bricks.shared.lists[1] } };
+    return .{ try mode.bricks.usage(mode.device), .{ .slots = mode.bricks.shared.size[2], .list_words = brick_settings.list_words, .brick_spheres = BrickMap.brick_spheres_max, .list_cells = mode.bricks.shared.lists[1], .free = 0, .popped = 0, .fresh = 0 } };
 }
 
 /// The accumulations restart on their own keys.

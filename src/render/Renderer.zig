@@ -128,6 +128,8 @@ pub const Shared = struct {
     lut4d: ?InputFile,
     /// For the `cloud_bench` mode, which grows them anew each frame.
     cloud_volumes: CloudVolumes,
+    /// For the `cloud_bench` mode: the clouds its sphere pool has blocks for.
+    clouds_room: u32,
     /// Placeholders (`quality == null`) until a mode samples the maps under a preset
     /// that needs them; an upload then stays bound across mode and preset changes.
     earth_maps: GpuEarthMaps,
@@ -263,6 +265,7 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
         .network = network,
         .lut4d = lut4d,
         .cloud_volumes = options.cloud_volumes,
+        .clouds_room = options.cloud_bench.cloudsRoom(),
         .earth_maps = undefined,
         .tiles = undefined,
     };

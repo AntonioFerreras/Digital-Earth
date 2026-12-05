@@ -217,30 +217,44 @@ public float sunlit(uint word, uint cascade, uint3 brick, float3 pos)
 }
 
 // What a way towards `dir` would hold at `pos`, near `cascade`, were its ray through
-// the point itself: a walk from there, every quarter of a transport mean free path of
-// it lit as the sun's depths at its own middle have it. Slow, and what the ways stand
-// in for.
-public float2 way_walked(float3 pos, float3 dir, uint cascade)
+// the point itself and to end `reach` along: a walk from there, every quarter of a
+// transport mean free path of it lit by the sun's depth at its own middle, taken as
+// `sun_reads` (scene.zig's `LightNetworkWalkSun`) has it. Slow over a long reach, and
+// what the ways stand in for.
+public float2 way_walked(float3 pos, float3 dir, uint cascade, float reach, uint sun_reads)
 {
     float transport = graph_transport();
     float full = bench.medium.x * bench.origin.w;
     float share = 1.0 - cloud_phase_mean_cosine(true);
     float3 sun = frame.sun_direction.xyz;
     float2 held = 0.0;
-    for (BrickWalk walk = BrickWalk(pos, dir, 0.0, cascade); walk.active() && held.x <= DIRECTION_DEPTH_MAX; walk.advance())
+    for (BrickWalk walk = BrickWalk(pos, dir, 0.0, cascade); walk.active() && walk.start < reach && held.x <= DIRECTION_DEPTH_MAX; walk.advance())
     {
         uint slot = walk.word >> BRICK_SLOT_SHIFT;
         if (walk.air() || slot == 0)
             continue;
-        float depth = walk.optical_depth(FLOAT_MAX, transport, held.x, 0.5);
+        float depth = walk.optical_depth(reach, transport, held.x, 0.5);
         float edge = brick_edge(walk.cascade);
         float3 low = bricks.corners[walk.cascade].xyz + float3(walk.place()) * edge;
         uint parts = clamp(uint(ceil(depth / WALKED_PART_DEPTH)), 1, WALKED_PARTS_MAX);
         float part = depth / float(parts);
+        float stop = min(walk.stop, reach);
+        // Walked at the stretch's quarters, and along the line through them elsewhere.
+        float2 quarters = 0.0;
+        if (sun_reads == WALK_SUN_TWICE_A_BRICK)
+            quarters = float2(walked_sun_depth(pos + lerp(walk.start, stop, 0.25) * dir, walk.cascade, slot, low, edge),
+                              walked_sun_depth(pos + lerp(walk.start, stop, 0.75) * dir, walk.cascade, slot, low, edge));
         for (uint k = 0; k < parts; k++)
         {
-            float3 at = pos + (walk.start + (float(k) + 0.5) / float(parts) * (walk.stop - walk.start)) * dir;
-            float towards = brick_optical_depth(at, sun, walk.cascade, full, max(sun_plane(at, sun, low, edge), 0.0), FLOAT_MAX, 0.5) + sun_plane_depth(slot - 1, walk.cascade, at);
+            float along = (float(k) + 0.5) / float(parts);
+            float3 at = pos + lerp(walk.start, stop, along) * dir;
+            float towards;
+            if (sun_reads == WALK_SUN_EACH_PART)
+                towards = walked_sun_depth(at, walk.cascade, slot, low, edge);
+            else if (sun_reads == WALK_SUN_TWICE_A_BRICK)
+                towards = max(lerp(quarters.x, quarters.y, 2.0 * along - 0.5), 0.0);
+            else
+                towards = full * brick_mean(walk.word) * max(sun_plane(at, sun, low, edge), 0.0) + sun_plane_depth(slot - 1, walk.cascade, at);
             held.y += exp(-held.x) * (1.0 - exp(-part)) * exp(-share * towards);
             held.x += part;
         }
@@ -250,39 +264,78 @@ public float2 way_walked(float3 pos, float3 dir, uint cascade)
 static const float WALKED_PART_DEPTH = 0.25;
 static const uint WALKED_PARTS_MAX = 16;
 
+// scene.zig's `LightNetworkWalkSun`.
+static const uint WALK_SUN_EACH_PART = 0;
+static const uint WALK_SUN_TWICE_A_BRICK = 1;
+
+// The optical depth from `at`, in the brick of slot `slot` (one more than its index) at
+// `low` of `cascade`, to the sun: walked to the brick's sun plane, by its rays past it.
+float walked_sun_depth(float3 at, uint cascade, uint slot, float3 low, float edge)
+{
+    float3 sun = frame.sun_direction.xyz;
+    return brick_optical_depth(at, sun, cascade, bench.medium.x * bench.origin.w, max(sun_plane(at, sun, low, edge), 0.0), FLOAT_MAX, 0.5) + sun_plane_depth(slot - 1, cascade, at);
+}
+
 // The network's inputs at `pos`, a point of the lit brick at `brick` of `cascade`: its
-// own reads, and what every way holds there, between the brick's corners, or with
-// `walked` what a walk along each finds.
-public float[NETWORK_INPUTS] network_reads(uint slot, uint cascade, uint3 brick, float3 pos, bool walked)
+// own reads, and what every way holds there, between the brick's corners; with
+// `walked` what a walk along each finds; with `marched` bricks on, what a walk along
+// each finds to the far side of the bricks about the point's own that far out, and
+// on from there what the ways hold between the corners of the brick it left.
+public float[NETWORK_INPUTS] network_reads(uint slot, uint cascade, uint3 brick, float3 pos, bool walked, uint marched)
 {
     float edge = brick_edge(cascade);
     float3 low = bricks.corners[cascade].xyz + float3(brick) * edge;
-    float3 sun = frame.sun_direction.xyz;
-    float full = bench.medium.x * bench.origin.w;
-    float towards = brick_optical_depth(pos, sun, cascade, full, sun_plane(pos, sun, low, edge), FLOAT_MAX, 0.5) + sun_plane_depth(slot, cascade, pos);
+    float towards = walked_sun_depth(pos, cascade, slot + 1, low, edge);
     float inputs[NETWORK_INPUTS];
     own_reads(inputs, float2(towards, max(sun_ray_depth(cascade, pos) - towards, 0.0)), density_at(pos, cascade), cascade);
-    float2 held[WAY_COUNT];
-    for (uint index = 0; index < WAY_COUNT; index++)
-        held[index] = walked ? way_walked(pos, Way(index).towards, cascade) : float2(0.0);
-    float3 within = saturate((pos - low) / edge);
-    for (uint choice = 0; choice < BRICK_CORNERS && !walked; choice++)
-    {
-        uint3 corner = brick_corner(choice);
-        float3 share = select(corner == 1, within, 1.0 - within);
-        float weight = share.x * share.y * share.z;
-        uint4 owner = corner_owner(cascade, brick + corner);
-        if (weight == 0.0 || owner.x == NO_SLOT)
-            continue;
-        for (uint index = 0; index < WAY_COUNT; index++)
-            held[index] += weight * way_corners.Load(int4(way_texel(owner.x, owner.yzw, index), 0));
-    }
+    uint4 owners[BRICK_CORNERS];
+    for (uint choice = 0; choice < BRICK_CORNERS; choice++)
+        owners[choice] = walked ? uint4(NO_SLOT, 0, 0, 0) : corner_owner(cascade, brick + brick_corner(choice));
     for (uint index = 0; index < WAY_COUNT; index++)
     {
-        inputs[NETWORK_OWN + index] = log(1.0 + min(held[index].x, DIRECTION_DEPTH_MAX));
-        inputs[NETWORK_OWN + NETWORK_DIRECTIONS + index] = sqrt(max(held[index].y, 0.0));
+        float3 dir = Way(index).towards;
+        float2 held;
+        if (walked)
+            held = way_walked(pos, dir, cascade, FLOAT_MAX, WALK_SUN_EACH_PART);
+        else if (marched != 0)
+        {
+            float around = float(marched - 1) * edge;
+            float side = box_exit(pos, dir, 1.0 / dir, low - around, low + edge + around);
+            float2 near = way_walked(pos, dir, cascade, side, bench.detail.z);
+            // The brick the walk leaves, found from a little short of where it does.
+            float3 leaving = pos + side * dir;
+            int3 left = int3(floor((leaving - 0.5 * edge * dir - bricks.corners[cascade].xyz) / edge));
+            float2 far = 0.0;
+            if (all(left >= 0) && all(left < int(bricks.size.x)))
+            {
+                uint4 left_owners[BRICK_CORNERS];
+                for (uint choice = 0; choice < BRICK_CORNERS; choice++)
+                    left_owners[choice] = corner_owner(cascade, uint3(left) + brick_corner(choice));
+                far = ways_between(left_owners, saturate((leaving - bricks.corners[cascade].xyz - float3(left) * edge) / edge), index);
+            }
+            held = float2(near.x + far.x, near.y + exp(-near.x) * far.y);
+        }
+        else
+            held = ways_between(owners, saturate((pos - low) / edge), index);
+        inputs[NETWORK_OWN + index] = log(1.0 + min(held.x, DIRECTION_DEPTH_MAX));
+        inputs[NETWORK_OWN + NETWORK_DIRECTIONS + index] = sqrt(max(held.y, 0.0));
     }
     return inputs;
+}
+
+// What way `index` holds `within` a brick whose corners' holders are `owners`, as
+// `corner_owner` finds them: the corners' mean, each weighed as near as it lies.
+float2 ways_between(uint4 owners[BRICK_CORNERS], float3 within, uint index)
+{
+    float2 held = 0.0;
+    for (uint choice = 0; choice < BRICK_CORNERS; choice++)
+    {
+        float3 share = select(brick_corner(choice) == 1, within, 1.0 - within);
+        float weight = share.x * share.y * share.z;
+        if (weight != 0.0 && owners[choice].x != NO_SLOT)
+            held += weight * way_corners.Load(int4(way_texel(owners[choice].x, owners[choice].yzw, index), 0));
+    }
+    return held;
 }
 
 // The density at `pos`, near cascade `near`.
@@ -308,11 +361,14 @@ public void own_reads(out float inputs[NETWORK_INPUTS], float2 depths, float den
     inputs[6] = frame.sun_direction.z;
 }
 
-// The network's outputs for `inputs`.
-public float[NETWORK_OUTPUTS] network_outputs(float inputs[NETWORK_INPUTS])
+// The network's outputs for `inputs`, and in `sun_rate` how the first changes with the
+// first input, carried through the layers beside their values.
+public float[NETWORK_OUTPUTS] network_outputs(float inputs[NETWORK_INPUTS], out float sun_rate)
 {
     float layer[NETWORK_WIDTH];
     float next[NETWORK_WIDTH];
+    float rate[NETWORK_WIDTH];
+    float next_rate[NETWORK_WIDTH];
     uint at = 2 * NETWORK_INPUTS;
     for (uint o = 0; o < NETWORK_WIDTH; o++)
     {
@@ -320,6 +376,7 @@ public float[NETWORK_OUTPUTS] network_outputs(float inputs[NETWORK_INPUTS])
         for (uint i = 0; i < NETWORK_INPUTS; i++)
             sum += network_weights[at + o * NETWORK_INPUTS + i] * (inputs[i] - network_weights[i]) * network_weights[NETWORK_INPUTS + i];
         layer[o] = max(sum, 0.0);
+        rate[o] = sum > 0.0 ? network_weights[at + o * NETWORK_INPUTS] * network_weights[NETWORK_INPUTS] : 0.0;
     }
     at += NETWORK_INPUTS * NETWORK_WIDTH + NETWORK_WIDTH;
     for (uint hidden = 1; hidden < NETWORK_LAYERS; hidden++)
@@ -327,11 +384,17 @@ public float[NETWORK_OUTPUTS] network_outputs(float inputs[NETWORK_INPUTS])
         for (uint o = 0; o < NETWORK_WIDTH; o++)
         {
             float sum = network_weights[at + NETWORK_WIDTH * NETWORK_WIDTH + o];
+            float sum_rate = 0.0;
             for (uint i = 0; i < NETWORK_WIDTH; i++)
+            {
                 sum += network_weights[at + o * NETWORK_WIDTH + i] * layer[i];
+                sum_rate += network_weights[at + o * NETWORK_WIDTH + i] * rate[i];
+            }
             next[o] = max(sum, 0.0);
+            next_rate[o] = sum > 0.0 ? sum_rate : 0.0;
         }
         layer = next;
+        rate = next_rate;
         at += NETWORK_WIDTH * NETWORK_WIDTH + NETWORK_WIDTH;
     }
     float outputs[NETWORK_OUTPUTS];
@@ -342,5 +405,8 @@ public float[NETWORK_OUTPUTS] network_outputs(float inputs[NETWORK_INPUTS])
             sum += network_weights[at + o * NETWORK_WIDTH + i] * layer[i];
         outputs[o] = sum;
     }
+    sun_rate = 0.0;
+    for (uint i = 0; i < NETWORK_WIDTH; i++)
+        sun_rate += network_weights[at + i] * rate[i];
     return outputs;
 }

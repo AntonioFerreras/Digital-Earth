@@ -6,6 +6,7 @@
 #include <bit>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -466,6 +467,14 @@ en_status en_device_create(const en_device_desc *desc, en_device **out) {
 
         rhi::DeviceDesc rd;
         rd.deviceType = type;
+        // EARTH_GPU picks one of a host's GPUs by its index in the Vulkan driver's list,
+        // so that a process per GPU can share a host; unset, the driver's choice stands.
+        if (const char *gpu = std::getenv("EARTH_GPU")) {
+            rd.deviceType = type == rhi::DeviceType::Default ? rhi::DeviceType::Vulkan : type;
+            rd.adapter = rhi::getRHI()->getAdapter(rd.deviceType, uint32_t(std::strtoul(gpu, nullptr, 10)));
+            if (!rd.adapter)
+                en::raise(EN_ERR_INVALID_ARGUMENT, std::string("EARTH_GPU names no adapter: ") + gpu);
+        }
         rd.enableValidation = d.enable_validation != 0;
         rd.debugCallback = &debug_callback;
         rd.slang.searchPaths = d.shader_search_paths;

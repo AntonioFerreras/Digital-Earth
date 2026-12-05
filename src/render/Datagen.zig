@@ -133,7 +133,7 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
     const datagen_param = try kernel.kernel.param("datagen");
     const points_param = try kernel.kernel.param("points");
     return .{
-        .shared = .{ .device = device, .luts = gpu_luts, .network = null, .lut4d = null, .cloud_volumes = @splat(null), .earth_maps = earth_maps, .tiles = tiles },
+        .shared = .{ .device = device, .luts = gpu_luts, .network = null, .lut4d = null, .cloud_volumes = @splat(null), .clouds_room = (scene.CloudBench{}).cloudsRoom(), .earth_maps = earth_maps, .tiles = tiles },
         .kernel = kernel,
         .datagen_param = datagen_param,
         .points_param = points_param,

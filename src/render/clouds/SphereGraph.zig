@@ -38,10 +38,6 @@ series: gpu.Texture,
 series_bake: CloudBench.Kernel,
 series_baked: bool,
 
-/// The places of the sphere pool, a sphere's whole cell each; the cut spheres' cells
-/// lie past them.
-const places = Spheres.clouds_max * Spheres.cloud_spheres_max;
-
 /// RANGE_VALUES, NEIGHBOUR_VALUES, GRAPH_CELL_VALUES, EXCHANGES_MAX, EXCHANGE_VALUES,
 /// GRAPH_UNKNOWNS, COUNTERS, CUT_FACES_MAX and CUT_FACE_VALUES in
 /// shaders/clouds/sphere_graph.slang; BASIS squared and SUM_VALUES in
@@ -110,6 +106,9 @@ comptime {
 }
 
 pub const Settings = struct {
+    /// The places of the sphere pool, a sphere's whole cell each; the cut spheres'
+    /// cells lie past them.
+    places: u32,
     /// The neighbours the pool of them has room for, over all spheres.
     neighbours: u32,
     /// The cells the cut spheres have room for, over all of them.
@@ -185,7 +184,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         const elements: u64 = if (layout.global == .graph_neighbours_target)
             @as(u64, settings.neighbours) * neighbour_values
         else
-            @as(u64, places) * layout.per_place + (@as(u64, places) + settings.cut_cells) * layout.per_cell + @as(u64, settings.cut_cells) * layout.per_cut_cell + layout.total;
+            @as(u64, settings.places) * layout.per_place + (@as(u64, settings.places) + settings.cut_cells) * layout.per_cell + @as(u64, settings.cut_cells) * layout.per_cut_cell + layout.total;
         held.* = try .init(device, .{
             .size = elements * layout.element,
             .element_size = layout.element,
@@ -207,7 +206,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
     errdefer for (solution[0..solutions]) |held| held.deinit();
     for (&solution) |*held| {
         held.* = try .init(device, .{
-            .size = (@as(u64, places) + settings.cut_cells) * unknowns * @sizeOf([4]f32),
+            .size = (@as(u64, settings.places) + settings.cut_cells) * unknowns * @sizeOf([4]f32),
             .element_size = @sizeOf([4]f32),
             .usage = .{ .shader_resource = true, .unordered_access = true, .copy_source = true },
             .memory = .device,
@@ -260,7 +259,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Spher
         .label = "sphere light series",
     });
     return .{
-        .shared = .{ .capacities = .{ settings.neighbours, settings.cut_cells, places, 0 }, .reach = @splat(0) },
+        .shared = .{ .capacities = .{ settings.neighbours, settings.cut_cells, settings.places, 0 }, .reach = @splat(0) },
         .buffers = buffers,
         .kernels = kernels,
         .solution = solution,
@@ -474,11 +473,11 @@ pub fn save(graph: *const SphereGraph, gpa: std.mem.Allocator, io: std.Io, dir: 
         .{ .source = graph.buffer(.graph_given_target), .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
         .{ .source = graph.solution[graph.latest], .size = @as(u64, pool_threads) * unknowns * @sizeOf([4]f32) },
         .{ .source = graph.buffer(.graph_cut_owners_target), .size = @as(u64, header[2]) * @sizeOf(u32) },
-        .{ .source = graph.buffer(.graph_cells_target), .size = @as(u64, header[2]) * cell_values * @sizeOf([4]f32), .offset = @as(u64, places) * cell_values * @sizeOf([4]f32) },
+        .{ .source = graph.buffer(.graph_cells_target), .size = @as(u64, header[2]) * cell_values * @sizeOf([4]f32), .offset = @as(u64, header[3]) * cell_values * @sizeOf([4]f32) },
         .{ .source = graph.buffer(.graph_cut_faces_target), .size = @as(u64, header[2]) * cut_faces_max * cut_face_values * @sizeOf(u32) },
-        .{ .source = graph.buffer(.graph_exchanges_target), .size = @as(u64, header[2]) * exchanges_max * exchange_values * @sizeOf(f32), .offset = @as(u64, places) * exchanges_max * exchange_values * @sizeOf(f32) },
-        .{ .source = graph.buffer(.graph_given_target), .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, places) * unknowns * @sizeOf([4]f32) },
-        .{ .source = graph.solution[graph.latest], .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, places) * unknowns * @sizeOf([4]f32) },
+        .{ .source = graph.buffer(.graph_exchanges_target), .size = @as(u64, header[2]) * exchanges_max * exchange_values * @sizeOf(f32), .offset = @as(u64, header[3]) * exchanges_max * exchange_values * @sizeOf(f32) },
+        .{ .source = graph.buffer(.graph_given_target), .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, header[3]) * unknowns * @sizeOf([4]f32) },
+        .{ .source = graph.solution[graph.latest], .size = @as(u64, header[2]) * unknowns * @sizeOf([4]f32), .offset = @as(u64, header[3]) * unknowns * @sizeOf([4]f32) },
     };
     for (parts) |part| {
         const start = bytes.items.len;

@@ -28,6 +28,15 @@ NETWORK_OWN = 7
 NETWORK_INPUTS = NETWORK_OWN + 2 * DIRECTIONS
 INPUTS = slice(SPHERES.stop, SPHERES.stop + NETWORK_INPUTS)
 WALKED = slice(INPUTS.stop, INPUTS.stop + NETWORK_INPUTS)
+# The view the point was drawn along, then per stencil level and direction (`stencil_directions`) the mean density and
+# the mean transmittance towards the sun through the rescaled medium over a box about the tap.
+VIEW = slice(WALKED.stop, WALKED.stop + 3)
+STENCIL_LEVELS = 10
+STENCIL_NEAREST = 0.5
+STENCIL_DIRECTIONS = 14
+STENCIL = slice(VIEW.stop, VIEW.stop + 2 * STENCIL_LEVELS * STENCIL_DIRECTIONS)
+# The same as the view network reads them in the bench: from the density pyramid and the shadows on the air.
+PYRAMID = slice(STENCIL.stop, STENCIL.stop + 2 * STENCIL_LEVELS * STENCIL_DIRECTIONS)
 SH_COUNT = 16
 TALLY_SKY = slice(2, 5)
 TALLY_UNSCATTERED = 6
@@ -36,6 +45,8 @@ TALLY_HARMONICS = slice(7, 7 + SH_COUNT)
 SKY_BAND_TOP = (-0.25, 0.0, 0.1, 0.3, 0.6, 1.0)
 SKY_QUARTERS = 4
 TALLY_PARTS = slice(TALLY_HARMONICS.stop, TALLY_HARMONICS.stop + len(SKY_BAND_TOP) * SKY_QUARTERS)
+# The view's sun past the point's single scatter, its square, and the view's sky.
+TALLY_VIEW = TALLY_PARTS.stop
 # clouds/bench_frame.slang's BENCH_SKY_SIZE.
 SKY_SIZE = (256, 128)
 
@@ -69,6 +80,14 @@ def directions():
     offsets = direction_cells()
     length = (offsets**2).sum(1)
     return offsets / np.sqrt(length)[:, None], length != 2
+
+
+def stencil_directions():
+    """The stencil's directions in its frame, whose y is the sun and x the view's part across it: the axes, then the
+    cube's diagonals, in the shader's order: (STENCIL_DIRECTIONS, 3)."""
+    axes = np.array([np.eye(3)[i // 2] * (1.0 if i % 2 == 0 else -1.0) for i in range(6)])
+    corners = np.array([[-1.0 if (c >> b) & 1 else 1.0 for b in range(3)] for c in range(8)]) / math.sqrt(3.0)
+    return np.concatenate([axes, corners])
 
 
 def direction_cells():
@@ -137,6 +156,12 @@ class Samples:
         self.transfer = 4.0 * math.pi * tally[:, TALLY_HARMONICS]
         # Per part of the sky, the fluence a unit radiance there gives.
         self.parts = 4.0 * math.pi * tally[:, TALLY_PARTS]
+        # Older samples carry no view.
+        viewed = tally.shape[1] > TALLY_VIEW
+        self.view = self.values[:, VIEW].astype(np.float64) if viewed else None
+        self.view_sun = tally[:, TALLY_VIEW] if viewed else None
+        self.view_sun_noise = np.sqrt(np.maximum(tally[:, TALLY_VIEW + 1] - tally[:, TALLY_VIEW] ** 2, 0.0) / paths) if viewed else None
+        self.view_sky = tally[:, TALLY_VIEW + 2 : TALLY_VIEW + 5] if viewed else None
 
 
 if __name__ == "__main__":

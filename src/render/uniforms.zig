@@ -57,7 +57,14 @@ pub const CloudBenchFlags = packed struct(u32) {
     growth_cap: bool = false,
     aerial_perspective: bool = false,
     air_shadows: bool = false,
-    _: u18 = 0,
+    /// Read by the host alone: a frame keeps clouds/BrickMap.zig's bricks of earlier
+    /// frames, and makes a slab of each cascade's anew of every `1 << bricks_slabs_log2`.
+    bricks_kept: bool = false,
+    bricks_slabs_log2: u3 = 0,
+    view_network: bool = false,
+    narrow_sun_lattice: bool = false,
+    sun_lattice: bool = false,
+    _: u11 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -73,6 +80,29 @@ pub const CloudBenchUniforms = extern struct {
     sky_sizes: [4]f32,
     far_light: [4]u32,
     detail: [4]u32,
+    sky_shape: [4]f32,
+    wisps: [4]f32,
+    bases: [4]f32,
+    edges: [4]f32,
+    cumulus_shape: [4]f32,
+    cumulus_turrets: [4]f32,
+    cumulus_columns: [4]f32,
+    cumulus_sides: [4]f32,
+    sky_billows: [4]f32,
+    cumulus_updrafts: [4]f32,
+    cumulus_domes: [4]f32,
+    cumulus_footprints: [4]f32,
+    cumulus_fractus: [4]f32,
+    cumulus_shreds: [4]f32,
+    erosion: [4]f32,
+    advection: [4]f32,
+    advection_edges: [4]f32,
+    advection_shape: [4]f32,
+    billow_shape: [4]f32,
+    billow_depth: [4]f32,
+    cumulus_pulses: [4]f32,
+    cumulus_girths: [4]f32,
+    cumulus_density: [4]f32,
 };
 
 pub const SpherePoolUniforms = extern struct {
@@ -82,6 +112,10 @@ pub const SpherePoolUniforms = extern struct {
     far: [4]f32,
     cover: [4]f32,
     sizes: [4]f32,
+    footprint: [4]f32,
+    classes: [9][4]f32,
+    water: [4]f32,
+    droplets: [4]f32,
 };
 
 /// BILLOW_SCALES.
@@ -91,6 +125,11 @@ pub const BillowUniforms = extern struct {
     stretch: [4]f32,
     seed_steps: [4]u32,
     scales: [billow_scales][4]f32,
+    wisps: [4]f32,
+    noise: [4]f32,
+    detail: [4]f32,
+    detail_means: [4]f32,
+    reads: [4]f32,
 };
 
 /// BRICK_CASCADES_MAX.
@@ -103,16 +142,19 @@ pub const SphereGraphUniforms = extern struct {
 
 pub const LightNetworkUniforms = extern struct {
     counts: [4]u32,
+    grid: [4]u32,
 };
 
 pub const BrickMapUniforms = extern struct {
     size: [4]u32,
     lists: [4]u32,
+    refresh: [4]u32,
     edge: [4]f32,
     texel: [4]f32,
     corners: [brick_cascades_max][4]f32,
     sun_across: [2][4]f32,
     sun_corners: [brick_cascades_max][4]f32,
+    shifts: [brick_cascades_max][4]i32,
 };
 
 /// Field names are those of `assets.EarthMaps.Role`.

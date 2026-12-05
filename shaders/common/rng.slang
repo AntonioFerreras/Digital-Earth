@@ -20,6 +20,12 @@ public uint4 pcg4d(uint4 v)
     return v;
 }
 
+// In [0, 1), from a word of a hash.
+public float hash_unit(uint word)
+{
+    return float(word >> 8) / 16777216.0;
+}
+
 public struct Rng
 {
     public uint2 pixel;

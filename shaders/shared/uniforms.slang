@@ -111,6 +111,15 @@ public static const uint CLOUD_BENCH_GROWTH_CAP = 1u << 11;
 public static const uint CLOUD_BENCH_AERIAL_PERSPECTIVE = 1u << 12;
 // The clouds' shadows dim the air's light (clouds/brick_map.slang's `sun_shadow`).
 public static const uint CLOUD_BENCH_AIR_SHADOWS = 1u << 13;
+// The view network (clouds/view_network.slang) lights the approximation per pixel past
+// the sun's single scatter, read from the density pyramid.
+public static const uint CLOUD_BENCH_VIEW_NETWORK = 1u << 18;
+// The view network's narrow taps take the optical depth to their bricks' sun planes
+// from the bricks' lattices (clouds/brick_map.slang's `lattice_sun_depth`).
+public static const uint CLOUD_BENCH_NARROW_SUN_LATTICE = 1u << 19;
+// The view network's march takes the optical depth from each step to its brick's sun
+// plane from the brick's lattice (clouds/brick_map.slang's `lattice_sun_depth`).
+public static const uint CLOUD_BENCH_SUN_LATTICE = 1u << 20;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
@@ -131,6 +140,12 @@ public struct LightNetworkUniforms {
     // x: the samples; y: which of the paths' dispatches this is; z: the paths a sample
     // traces in one; w: the seed its draws are keyed by.
     public uint4 counts;
+    // xy: the pixels across and down of a grid the samples are drawn on, one to a
+    // pixel in rows, each where its view first collides with the cloud; none for
+    // samples drawn anywhere in the frame. z: 1 where those drawn anywhere are where
+    // their view first collides, not where it first scatters in the rescaled medium.
+    // w: unused.
+    public uint4 grid;
 };
 
 // The cloud bench (modes/cloud_bench.slang).
@@ -160,7 +175,8 @@ public struct CloudBenchUniforms {
     // clouds along a side, zero for none; y: the edge of a cloud's tile, bench units;
     // zw: how far the wind has carried it along x and z.
     public float4 sky;
-    // The sky's far clouds (SpherePoolUniforms' `far`).
+    // The sky's far clouds (SpherePoolUniforms' `far`), and in w how many tiles a
+    // cloud's spheres may lie from its own.
     public float4 sky_far;
     // Where the sky's clouds lie and how large they are (SpherePoolUniforms' `cover`
     // and `sizes`), and in the sizes' w the sky's seed.
@@ -168,11 +184,139 @@ public struct CloudBenchUniforms {
     public float4 sky_sizes;
     // x: the sphere light's sweeps on from the light of the clouds past its rays'
     // reach (modes/cloud_far.slang), none to leave that light out; y: where the
-    // light network takes its nodes' light, scene.zig's `LightNetworkReads`; zw: unused.
+    // light network takes its nodes' light, scene.zig's `LightNetworkReads`; z: the
+    // first cascade whose bricks it lights at every node; w: how the march reads its
+    // scattered sun between nodes, scene.zig's `LightNetworkFalloff`.
     public uint4 far_light;
     // x: the scales of billows a brick out of the camera's frustum is filled with;
-    // yzw: unused.
+    // y: where the light network's nodes other than corners read the ways from,
+    // scene.zig's `LightNetworkNodeReads`; z: where their walks take the sun's depth,
+    // scene.zig's `LightNetworkWalkSun`; w: the points along a pixel's view the view
+    // network lights.
     public uint4 detail;
+    // A cumulus sky's clouds (SpherePoolUniforms' `droplets.z`, BillowUniforms'
+    // `stretch.w`): x how far its spheres blend, y how far its towers' billows lean
+    // out; z how large a cumulus's body's billows are on a sphere, of a varied
+    // tower's on a tower of that radius; w the length over which a cumulus's tower
+    // mixes in dry air, in its radii, which the clouds read from `SpherePoolUniforms`'
+    // `droplets`.
+    public float4 sky_shape;
+    // A cumulus sky's wisps (modes/cloud_bricks.slang): x how far they push a cloud's
+    // edge at most and y their noise's period, bench units; z the height over a
+    // cloud's base where they end, of the cloud's depth; w the power by which they
+    // fall off to it.
+    public float4 wisps;
+    // Where a cumulus sky's clouds' density starts (modes/cloud_bricks.slang): x how
+    // far below a cloud's base on the whole, y how far from that each base sphere's
+    // start lies at most either way, both in bench units; z how far apart the base
+    // spheres' starts blend, in their radii; w how far the condensation levels of
+    // the parcels about a point spread, a logistic distribution's scale, bench units.
+    public float4 bases;
+    // How a cumulus sky's clouds thin toward their edges (modes/cloud_bricks.slang): x
+    // the depth in from the edge at which they are whole, bench units; y the age of the
+    // oldest towers, 0 to 1; z the share of towers still growing, of no age; w the
+    // power of how far down a cloud's edge faces by which its wisps fade there.
+    public float4 edges;
+    // How a cumulus sky's clouds are built (modes/cloud_spheres.slang's `cumulus`): x
+    // how high their bases reach, of the recipe's rows; y how high their bodies' domes
+    // rise over the base, of what their depths leave them; z their body's columns'
+    // least width, of the widest; w their turrets' widths but the first's, of the
+    // class's.
+    public float4 cumulus_shape;
+    // x: the power a cumulus's first turret's draw is raised to for how far it rises
+    // from its protrusion toward the cloud's depth; y: how much a turret widens per
+    // length it rises, on the whole; z: how many of its widths the first rises at
+    // most; w: how far the first lies from its largest thermal's middle, a Gaussian's
+    // spread as a share of that thermal's half extents.
+    public float4 cumulus_turrets;
+    // x: a cumulus's widest pulse's radius, of its thermal's half width; y: a lobe's
+    // radius, of the sphere it grows on, on the whole; z: the share of its spheres its
+    // base takes at most; w: the share its lobes are left at least.
+    public float4 cumulus_columns;
+    // x: a cumulus's turret's side turrets per width of its height past its first;
+    // y: their width, of the turret's where they grow, on the whole; z: how far they
+    // stand out past its flank, in their radii; w: a cumulus's depth, of what its
+    // class draws for its width.
+    public float4 cumulus_sides;
+    // What the billows' noise is made as, which the clouds read from `BillowUniforms`'
+    // `noise` and `detail`: x the share of it that is rounded cells, y a scale's
+    // amplitude, of the one before's, z the depth of each finer octave folded into the
+    // finest scale, of the one before's; w how much larger than the smallest a
+    // coarser scale's largest bump is.
+    public float4 sky_billows;
+    // x: the thermals a cumulus's footprint has at most, half as many at least; y: how far a thermal's
+    // middle lies past the rim of the one it merges with, in its own radii, 1 where
+    // the two only touch, at the most a cloud draws; z: how far short of its narrowness's rise an updraft may
+    // stall, 1 where some barely leave the base; w: its base's length per width at
+    // the most.
+    public float4 cumulus_updrafts;
+    // x: how far a thermal's dome's top may lie from its middle, of its half extents;
+    // y: the power of one less the squared way out to the rim that the dome's height
+    // is, a half for a half ellipsoid; z: how much shallower a class's shallowest
+    // clouds are than its depth per width and its least depth have them; w: how much
+    // wider than its foot a pulse's head is at the most.
+    public float4 cumulus_domes;
+    // x: the chance that a thermal of a cumulus's footprint merges with the one drawn
+    // before it, not with any earlier one as likely, so that they lie in a chain;
+    // y: how far its thermals are drawn out along it to reach the length it draws,
+    // none where it is only as long as they lie; z: how even its thermals' areas are,
+    // none for every split as likely and 1 for equal ones; w: the least
+    // thermal spacing a cloud draws.
+    public float4 cumulus_footprints;
+    // A cumulus's fractus (modes/cloud_spheres.slang's `fractus`): x the shreds the
+    // widest cloud has at most; y how far past the cloud a shred may lie, bench units;
+    // z a shred's largest sphere's radius at the most, bench units; w the length a
+    // shred mixes in the dry air about it over, bench units.
+    public float4 cumulus_fractus;
+    // A shred of a cumulus's fractus: x how high over the base's plane it may lie, of
+    // the cloud's depth; y how many times its tails' mixing length its middle's is at
+    // the most; z how far apart its spheres' middles are, of where they would touch;
+    // w how large a sphere of it reads its wisps, of a recipe's row's sphere's beside it.
+    public float4 cumulus_shreds;
+    // How the wisps' noise erodes a cumulus sky's clouds where they thin toward their
+    // edges (modes/cloud_bricks.slang's `eroded`): x the share of the thinned density
+    // it takes at the most; y its period and z its finer period, bench units; w the
+    // share of it read at the finer.
+    public float4 erosion;
+    // The flow that carries a cumulus sky's clouds' margins (modes/cloud_bricks.slang's
+    // `advected`): x how far a flow of unit strength carries them, bench units; y its
+    // coarsest eddies' cells' size, bench units; z an octave's eddies' strength, of
+    // those twice as large; w the steps it is followed in.
+    public float4 advection;
+    // x how deep under a sphere's surface the flow reaches, bench units; y how far a
+    // wind along x carries the cloud that lies z or more past a surface, both bench
+    // units; w the flow's octaves.
+    public float4 advection_edges;
+    // x how many times as long along x, the wind's way, as across it the flow's
+    // eddies are; yzw unused.
+    public float4 advection_shape;
+    // x: how far a billow scale's shift follows the height of the coarser scales'
+    // there; y: how far the billows fade on a sphere's underside. `BillowUniforms`'
+    // `noise` hands both to the clouds. z: 1 where the noise that is not rounded
+    // cells is the distorted fractal; w: how far uphill its octaves are read.
+    public float4 billow_shape;
+    // x: how far the coarsest billows move a surface at most, in or out, in their
+    // units, on billows of z's size, which `BillowUniforms`' `scales` hands the
+    // clouds; y: how strong each of the distorted fractal's octaves is, of the one
+    // before; z: that size, bench units; w: the power of minus which of another
+    // size in z's a sphere's depth is multiplied by. `BillowUniforms`' `reads`
+    // hands y, z and w to the clouds.
+    public float4 billow_depth;
+    // A cumulus's body's pulses' columns (modes/cloud_spheres.slang's `cumulus`): x the
+    // share of them widest at the head, the rest domes; y how much narrower than its
+    // foot a dome's top is at the most; z how far a sphere of one lies off its
+    // axis, in its radii; w how far one leans downwind per length it
+    // rises, at the most.
+    public float4 cumulus_pulses;
+    // x: half a pulse's column's width at its foot, of how high it stands over the
+    // base's plane; y: the share of columns that draw from that on toward a half;
+    // z: how far a column's sphere's middle lies above the one below's, in its radii;
+    // w: unused.
+    public float4 cumulus_girths;
+    // x: how a cumulus's density fades about its billowed surface, scene.zig's
+    // `CumulusDensityFade`; y: 1 where a base sphere's fringe is its own coarsest
+    // billows' trough to crest, not a cloud of the recipe's size's; zw: unused.
+    public float4 cumulus_density;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).
@@ -183,7 +327,7 @@ public struct SpherePoolUniforms {
     public uint4 counts;
     // The sky's clouds, in bench units. x: the edge of the tiles of sky that hold one
     // each; y: the height of their recipes' origins; z: lengths per recipe unit;
-    // w: unused.
+    // w: how many tiles a cloud's spheres may lie from its own.
     public float4 sky;
     // xy: how far the wind has carried the sky along x and z; zw: unused.
     public float4 drift;
@@ -199,19 +343,55 @@ public struct SpherePoolUniforms {
     // The sky's clouds' sizes, as multiples of `sky.z`. x: the least; y: the most;
     // z: the power of a size that the count of clouds of that size falls as; w: unused.
     public float4 sizes;
+    // A cumulus sky's clouds, each drawn between the two of a range
+    // (scene.zig's `CloudBench.Cumulus`). x: its base's length per width at the least;
+    // y: unused; z: how many of `classes`, the first, it is drawn from; w: its
+    // surface's fractal dimension.
+    public float4 footprint;
+    // Per class, three: widths and depths, bench units; depth per width and turrets;
+    // turret widths, bench units, and protrusion per turret width.
+    public float4 classes[9];
+    // xy: the share of the adiabatic liquid water at the base; zw: the liquid water a
+    // metre of rise condenses, kg/m^3/m.
+    public float4 water;
+    // xy: the droplets per cubic metre, drawn evenly in their logarithm; z: the share
+    // of its base spheres' mean radius its spheres blend over; w: the length over which
+    // an updraft mixes in dry air, in its radii.
+    public float4 droplets;
 };
 
 // The billows that displace the clouds' surfaces (clouds/sphere_billows.slang).
 public static const uint BILLOW_SCALES = 3;
 public struct BillowUniforms {
     // The noise's values that stretch to 0 and 1, in x and y, and the stretched noise's
-    // mean, in z; w: unused.
+    // mean, in z; w: the share of a scale's amplitude its shift is moved out by.
     public float4 stretch;
-    // Each scale's seed past its cloud's; w: unused.
+    // Each scale's seed past its cloud's; w: 1 where the noise that is not rounded
+    // cells is the distorted fractal, 0 where it is folded gradient noise.
     public uint4 seed_steps;
     // Per scale, coarsest first, in recipe units: x how far it moves the surface at
     // most, y its billows' size; zw: unused.
     public float4 scales[BILLOW_SCALES];
+    // The wisps' noise as the GPU reads it: x its lowest value, y its highest; zw:
+    // unused.
+    public float4 wisps;
+    // x: the share of the noise that is rounded cells, the rest folded gradient
+    // noise; y: a scale's amplitude, of the one before's; z: how far a scale's shift
+    // follows the height of the coarser scales' there, none for every scale whole;
+    // w: how far the billows fade on a sphere's underside, to none straight down.
+    public float4 noise;
+    // The finest scale's noise with its finer octaves folded in: xyz as `stretch`'s;
+    // w each octave's depth, of the one before's, none for the scale's cells alone.
+    public float4 detail;
+    // Each of the detail table's octaves' mean; w: unused.
+    public float4 detail_means;
+    // How the noise is read. x: how far uphill of the octaves before each of the
+    // distorted fractal's is read, of their slopes in their own cells; y: how strong
+    // each of its octaves is, of the one before; z: the size of billows, in bench
+    // units, whose depth is the scales' amplitudes, and w the power of minus which
+    // of another size in z's a sphere's are multiplied by
+    // (clouds/sphere_billows.slang's `billow_deepening`).
+    public float4 reads;
 };
 
 // The cascades of bricks the clouds' density lies in (clouds/brick_map.slang).
@@ -222,10 +402,17 @@ public struct BrickMapUniforms {
     // has room for; w: the pool's bricks along its x and its y.
     public uint4 size;
     // x: the words the spheres' lists have room for; y: the cells that may list any;
-    // z: the sun's rays along each axis of a cascade's lattice of them; w: the cascade
-    // whose lines of shadows a dispatch of modes/cloud_sun.slang's `trace_shadow_lines`
-    // traces.
+    // z: the sun's rays along each axis of a cascade's lattice of them; w: the part a
+    // dispatch of a kernel that works on one works on: the cascade whose lines of
+    // shadows modes/cloud_sun.slang's `trace_shadow_lines` traces, whose bricks
+    // modes/cloud_bricks.slang's `keep_bricks` and `shift_bricks` move, or whose
+    // pyramid `cover_pyramid` covers; or the level of it `halve_pyramid` makes.
     public uint4 lists;
+    // x: 1 where the frame keeps bricks of earlier frames; y: 1 where a cascade leaves
+    // out the bricks the one before covers, as only where it keeps none it may; z, w:
+    // the frame's slab, the bricks whose place along z in the bench frame, in bricks of
+    // their cascade, falls from z up to w of every x of the bricks along an axis.
+    public uint4 refresh;
     // x: the edge of the first cascade's bricks, bench units, each further cascade's
     // twice the one before's; yzw: unused.
     public float4 edge;
@@ -239,6 +426,9 @@ public struct BrickMapUniforms {
     // Per cascade, xy: where its lowest corner lies in its lattice of the sun's rays,
     // in rays from the lattice's first; zw: unused.
     public float4 sun_corners[BRICK_CASCADES_MAX];
+    // Per cascade, xyz: how many of its bricks its box moved by this frame; w: 1 where
+    // the frame makes all its bricks anew.
+    public int4 shifts[BRICK_CASCADES_MAX];
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;
@@ -251,6 +441,10 @@ public static const uint CLOUD_BENCH_VIEW_ERROR = 3;
 // The approximation's cloud opacity along the view, grey; python/clouds/score.py
 // takes it to find the cloud.
 public static const uint CLOUD_BENCH_VIEW_COVERAGE = 4;
+// A cumulus sky's clouds coloured by their class, and by their parts, flat
+// (modes/cloud_bench.slang's `parts_main`).
+public static const uint CLOUD_BENCH_VIEW_CLASSES = 7;
+public static const uint CLOUD_BENCH_VIEW_PARTS = 8;
 
 // Tile layout of each Earth map (src/assets/TilePlan.zig), one field per
 // assets.EarthMaps.Role: x map width, y map height, z tile width, w apron.

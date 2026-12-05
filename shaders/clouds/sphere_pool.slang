@@ -5,7 +5,9 @@
 
 module sphere_pool;
 
+import clouds.bench_frame;
 import clouds.cloud_record;
+import clouds.sphere_billows;
 import common.constants;
 import shared.uniforms;
 
@@ -21,6 +23,151 @@ public StructuredBuffer<float4> cloud_boxes;
 // point nearer the centre than the least is inside the cloud whatever the billows
 // do, and none of the sphere reaches a point past the most.
 public StructuredBuffer<float2> sphere_bands;
+// Per sphere of a cumulus sky (modes/cloud_spheres.slang's `cumulus`), bench units:
+// x the length over which its updraft mixes in dry air; y how far it blends with its
+// neighbours, none for a tower's; z the unit its billows or wisps are read in, as the recipe's are in a
+// recipe unit; w its part, SPHERE_BASE or SPHERE_TOWER.
+public StructuredBuffer<float4> sphere_parts;
+// Per sphere of a cumulus's tower, its tower's: x the height of its foot, bench frame;
+// y one over its height, per bench unit; z the draw, 0 to 1, its age is read from;
+// w which of the cloud's towers it is, TOWER_*. A base's sphere has none.
+public StructuredBuffer<float4> sphere_towers;
+// A cumulus's towers: a column of its body, its first turret, over the middle, any
+// other, and one out of a turret's side.
+public static const float TOWER_BODY = 0.0;
+public static const float TOWER_FIRST_TURRET = 1.0;
+public static const float TOWER_TURRET = 2.0;
+public static const float TOWER_SIDE_TURRET = 3.0;
+// Per cloud of a cumulus sky: x its base's height, bench frame; y the share of the
+// adiabatic liquid water at its base; z its droplets per cubic metre; w the liquid
+// water a metre of rise condenses, kg/m^3/m.
+public StructuredBuffer<float4> cloud_profiles;
+
+public static const float SPHERE_TOWER = 1.0;
+public static const float SPHERE_BASE = 2.0;
+// SkyShapes' `cumulus` in src/render/scene.zig.
+static const float SKY_CUMULUS = 2.0;
+// The classes of cumulus, as SpherePoolUniforms' `classes` holds them.
+public static const uint CUMULUS_CLASSES = 3;
+// A cumulus's turrets at most: SpherePoolUniforms' congestus's most.
+public static const uint CUMULUS_TURRETS_MAX = 10;
+// The quadratic smooth minimum of two distances lies below the lesser by a quarter of
+// its width at most.
+public static const float MIX_REACH = 0.25;
+
+// How far a cumulus base's edge fades: the coarsest billows' trough to crest on a
+// cloud of the recipe's size, alike on every cloud.
+public float base_fringe()
+{
+    return 2.0 * billow_scales.scales[0].x * pool.sky.z;
+}
+
+// Adds `value` to `weighed` at the Gaussian weight of `apart`, its squared distance
+// in the Gaussian's widths, taken against the least of them so far, `least`, so
+// that none underflows; the weights' sum goes in w with `value.w` one.
+public void weigh_gaussian(inout float least, inout float4 weighed, float apart, float4 value)
+{
+    if (apart < least)
+    {
+        weighed *= exp(apart - least);
+        least = apart;
+    }
+    weighed += exp(least - apart) * value;
+}
+
+// How far a cumulus base sphere of part `part` fades about its billowed surface: with
+// `cumulus_density.y` its own coarsest billows' trough to crest, else `base_fringe`.
+public float sphere_fringe(float4 part)
+{
+    return bench.cumulus_density.y != 0.0 ? 2.0 * billow_scales.scales[0].x * part.z * billow_deepening(part.z) : base_fringe();
+}
+
+// How far a cumulus's sphere of part `part` reaches past its surface beyond its
+// billows or wisps: its blend, and a base's half its fringe.
+public float part_reach(float4 part)
+{
+    return MIX_REACH * part.y + (part.w == SPHERE_BASE ? 0.5 * sphere_fringe(part) : 0.0);
+}
+
+// How far a cumulus sky's wisps push a cloud's edge at most, either way
+// (modes/cloud_bricks.slang): their depth, none for other skies.
+public float wisps_move()
+{
+    return sky_cumulus() ? bench.wisps.x : 0.0;
+}
+
+// How much of a cumulus sky's wisps reach `above` bench units over the base of a
+// cloud `depth` deep: whole at the base, falling to none at their height, a share of
+// the cloud's depth, by their falloff's power.
+public float wisp_share(float above, float depth)
+{
+    float height = bench.wisps.z * depth;
+    return height > 0.0 ? pow(saturate(1.0 - above / height), bench.wisps.w) : 0.0;
+}
+
+// What a cumulus sky's wisps' noise is scaled by at most where it pushes the edge of
+// the pool's sphere `index`, of part `part`: their depth by their share as low as any
+// edge of the sphere may lie, past its billows or a base's wisps, its blend, a base's
+// half fringe and the push itself; none above the wisps' height.
+public float sphere_wisps_move(uint index, float4 part)
+{
+    float depth = wisps_move();
+    if (depth <= 0.0)
+        return 0.0;
+    float4 sphere = cloud_spheres[index];
+    uint cloud = index / CLOUD_SPHERES_MAX;
+    // A scale moves a surface out by twice its amplitude and the lean's share more
+    // at most (clouds/sphere_billows.slang's `billow_shift`).
+    float billows = (2.0 + billow_scales.stretch.w) * part.z * wisp_reach(0, cloud_records[cloud].seed.z, billow_deepening(part.z));
+    float below = billows + part_reach(part) + depth * billow_scales.wisps.y;
+    return depth * wisp_share(sphere.y - sphere.w - below - cloud_profiles[cloud].x, cloud_records[cloud].shape.z);
+}
+
+// How far the flow that carries a cumulus sky's clouds' margins moves a point at the
+// most, of how far a flow of unit strength would: its eddies turn the way and their
+// octaves do not add up, and one in a hundred points is carried farther, measured
+// (docs/research/20261127-light-network.md), and held to this.
+public static const float CARRY_MOST = 1.2;
+
+// How far the flow and its wind carry a cumulus sky's cloud at most
+// (modes/cloud_bricks.slang's `advected`).
+public float advection_reach()
+{
+    return sky_cumulus() ? CARRY_MOST * bench.advection.x + bench.advection_edges.y : 0.0;
+}
+
+// The band of the pool's sphere `index` widened by as far as its cloud's wisps push
+// its edge in and out and the flow carries it, which the bricks and the spheres'
+// lists hold: the flow leaves alone what lies deeper than it reaches. The band itself
+// also holds the billows and shapes the sphere light, which the wisps leave alone.
+public float2 wisped_band(uint index)
+{
+    float pushed = sky_cumulus() ? sphere_wisps_move(index, sphere_parts[index]) : 0.0;
+    float2 band = sphere_bands[index] + pushed * billow_scales.wisps.xy;
+    float carried = advection_reach();
+    return carried > 0.0 ? float2(min(band.x, -bench.advection_edges.x), band.y + carried) : band;
+}
+
+// Whether the clouds are a sky of cumulus.
+public bool sky_cumulus()
+{
+    return pool.counts.z > 0 && pool.cover.w == SKY_CUMULUS;
+}
+
+// The extinction per metre `dz` metres above the base of a cumulus whose updraft
+// mixes over `dilution` metres, of `profile` (`cloud_profiles`): scene.zig's
+// `Cumulus.extinction`, averaged over parcels whose condensation levels spread
+// logistically by `softness` metres about the base. A parcel is cloud or clear air,
+// so its extinction, max(dz, 0)^(2/3), is what averages: the softplus of 2/3 the
+// spread, to the 2/3, keeps that mean's powers at both ends and lies within 15% of it.
+public float cumulus_extinction(float dz, float dilution, float4 profile, float softness)
+{
+    const float water_density = 1000.0;
+    float k = 2.0 * PI * pow(profile.z, 1.0 / 3.0) * pow(3.0 / (4.0 * PI * water_density), 2.0 / 3.0);
+    float scale = 2.0 / 3.0 * softness;
+    dz = max(dz, 0.0) + (scale > 0.0 ? scale * log(1.0 + exp(-abs(dz) / scale)) : 0.0);
+    return k * pow(profile.w * dz, 2.0 / 3.0) * profile.y / (1.0 + dz / dilution);
+}
 
 // Whether the pool's place `index` holds a sphere.
 public bool sphere_grown(uint index)
@@ -38,13 +185,15 @@ public int2 sky_tile(float2 xz)
 // In xyz the direction out of the cloud through `pos`, as far as the clouds' boxes
 // tell, and in w how far along it that cloud's box may reach: from the middle of the
 // box `pos` lies deepest in by the box's own size, among the clouds of its tile of the
-// sky and the tiles about it, the sky's square being about `camera`, or among all the
+// sky and the tiles a cloud may reach it from, the sky's square being about `camera`, or among all the
 // clouds the host placed. Up and no way where there is none.
 public float4 cloud_outwards(float3 pos, float3 camera)
 {
     int side = int(pool.counts.z);
     int2 tile = sky_tile(pos.xz) - sky_tile(camera.xz) + side / 2;
-    uint candidates = side > 0 ? 9 : pool.counts.x;
+    int reach = int(pool.sky.w);
+    uint span = uint(2 * reach + 1);
+    uint candidates = side > 0 ? span * span : pool.counts.x;
     float4 out_of = float4(0.0, 1.0, 0.0, 0.0);
     float deepest = FLOAT_MAX;
     for (uint k = 0; k < candidates; k++)
@@ -52,7 +201,7 @@ public float4 cloud_outwards(float3 pos, float3 camera)
         uint cloud = k;
         if (side > 0)
         {
-            int2 at = tile + int2(k % 3, k / 3) - 1;
+            int2 at = tile + int2(k % span, k / span) - reach;
             if (any(at < 0 || at >= side))
                 continue;
             cloud = uint(at.x + side * at.y);

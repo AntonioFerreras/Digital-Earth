@@ -11,9 +11,12 @@ import atmosphere.phase;
 import clouds.air;
 import clouds.bench_frame;
 import clouds.brick_map;
+import clouds.cloud_record;
 import clouds.sphere_graph;
 import clouds.sphere_light;
+import clouds.sphere_lists;
 import clouds.sphere_pool;
+import clouds.view_network;
 import common.constants;
 import common.rng;
 import common.sampling;
@@ -493,11 +496,13 @@ struct LightMarch : IViewMarch
             float past = sun_shines ? brick_optical_depth(position, -light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.y) : 0.0;
             fluence = corrected_fluence(fluence, gradient, light.sun_direction, float2(towards, past), transport, (bench.options.z & CLOUD_BENCH_CUT_SKIPS_TABLE) != 0 ? whole : 1.0);
         }
+        if (sun_shines && !direct && bench.far_light.w != 0)
+            fluence.x = walk.carried_sun(position, share * towards, share * SERIES_DEPTH_MAX);
         if (sun_shines)
         {
             float forward = forward_series(towards + view_depth + 0.5 * extinction * dt, single_phase, series_angle);
-            // The network's fluence is the whole less this beam at the bricks' nodes,
-            // which between them may come out below none.
+            // The nodes hold the whole less this beam there, which the paths' noise may
+            // leave below none.
             radiance += light.sun * (rescaled * max(exp(-share * towards) + fluence.x, 0.0) + extinction * dt * forward);
         }
         radiance += rescaled * fluence.yzw;
@@ -505,6 +510,116 @@ struct LightMarch : IViewMarch
         view_depth += extinction * dt;
     }
 };
+
+// The approximation lit by the view network. The sun's single scatter is marched at
+// every step, the depth towards the sun walked or, with CLOUD_BENCH_SUN_RAYS, read from
+// the bricks' sun depths; the rest of the light is the network's at the points where the
+// view's opacity crosses each of `bench.detail.w` even shares of it, `drawn` of the way
+// into each, each point standing for its share.
+struct NetworkMarch : IViewMarch
+{
+    uint cascade;
+    Light light;
+    bool sun_rays;
+    bool sun_lattice;
+    float single_phase;
+    float sun_phase;
+    float3 radiance;
+    float transmittance;
+    uint shares;
+    float drawn;
+    uint found;
+    // xyz the point, w its cascade.
+    float4 points[VIEW_NETWORK_POINTS_MAX];
+
+    __init(float3 dir, float sun_phase, float drawn)
+    {
+        cascade = 0;
+        light = Light();
+        sun_rays = (bench.options.z & CLOUD_BENCH_SUN_RAYS) != 0;
+        sun_lattice = (bench.options.z & CLOUD_BENCH_SUN_LATTICE) != 0;
+        single_phase = cloud_phase(dot(dir, light.sun_direction), false);
+        this.sun_phase = sun_phase;
+        radiance = 0.0;
+        transmittance = 1.0;
+        shares = clamp(bench.detail.w, 1, VIEW_NETWORK_POINTS_MAX);
+        this.drawn = drawn;
+        found = 0;
+        points = {};
+    }
+
+    [mutating]
+    void enter(uint cascade)
+    {
+        this.cascade = cascade;
+    }
+
+    bool active()
+    {
+        return transmittance > bench.medium.z;
+    }
+
+    float depth()
+    {
+        return -log(transmittance);
+    }
+
+    [mutating]
+    void step(BrickWalk walk, float3 position, float extinction, float dt, inout Rng rng)
+    {
+        float step_depth = extinction * dt;
+        if (any(light.sun > 0.0))
+        {
+            float full = bench_extinction();
+            // The march towards the sun stops where what it drops, the phase over the
+            // isotropic one times exp(-depth), is below exp(-bench.medium.w).
+            float depth_max = bench.medium.w + log(max(4.0 * PI * single_phase, 1.0));
+            float towards = sun_lattice ? walk.lattice_sun_depth(position, depth_max) : sun_rays ? walk.sun_depth(position, full, depth_max, sun_phase) : brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, depth_max, sun_phase);
+            sun_phase = frac(sun_phase + PHASE_STEP);
+            radiance += extinction * transmittance * step_integral(step_depth) * dt * light.sun * single_phase * exp(-towards);
+        }
+        transmittance *= exp(-step_depth);
+        float opacity = 1.0 - transmittance;
+        while (found < shares && (float(found) + drawn) / float(shares) < opacity)
+        {
+            points[found] = float4(position, float(walk.cascade));
+            found++;
+        }
+    }
+};
+// scene.zig's `view_network_points_max`.
+static const uint VIEW_NETWORK_POINTS_MAX = 4;
+
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void view_network_main(uint3 thread: SV_DispatchThreadID)
+{
+    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    if (!ray.s.valid)
+        return;
+    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    NetworkMarch march = NetworkMarch(ray.dir, phases.y, ray.s.rng.next4().x);
+    float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
+    Light light = march.light;
+    float3 radiance = march.radiance;
+    // The bare sky's mean radiance, its first harmonic's share.
+    float3 mean_sky = light.sky ? bench_sun.Load(int3(1, 0, 0)).rgb / sqrt(4.0 * PI) : float3(0.0);
+    float full = bench_extinction();
+    for (uint k = 0; k < march.found; k++)
+    {
+        float3 pos = march.points[k].xyz;
+        BrickWalk walk = BrickWalk(pos, light.sun_direction, 0.0, uint(march.points[k].w));
+        if (!walk.active() || walk.air())
+            continue;
+        float towards = walk.sun_depth(pos, full, FLOAT_MAX, 0.5);
+        float past = max(sun_ray_depth(walk.cascade, pos) - towards, 0.0);
+        float4 lit = view_light(pos, ray.dir, walk.cascade, towards, past, walk.density(pos));
+        radiance += (light.sun * lit.x + mean_sky * lit.yzw) / float(march.shares);
+    }
+    radiance = light.through_air(ray.dir, radiance, float3(march.transmittance), depth, phases.z);
+    float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
+    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
+}
 
 // The approximation by the sphere light. The rescaled medium counts the light the
 // cloud scatters into its forward peak as passing straight on, so what it lets through
@@ -545,6 +660,130 @@ void preview_main(uint3 thread: SV_DispatchThreadID)
 }
 
 static const float3 REC709_LUMINANCE = float3(0.2126, 0.7152, 0.0722);
+
+// The cascades' colours from the first on, warm to cool, and their swatches' edge,
+// the gap between them and their margin from the image's bottom left corner, in
+// pixels.
+static const float3 CASCADE_COLOURS[8] = {
+    float3(1.0, 0.05, 0.05), float3(1.0, 0.35, 0.02), float3(0.9, 0.85, 0.05), float3(0.1, 0.8, 0.1),
+    float3(0.05, 0.75, 0.85), float3(0.1, 0.25, 1.0), float3(0.55, 0.1, 1.0), float3(1.0, 0.4, 0.75),
+};
+static const uint SWATCH_PIXELS = 24;
+static const uint SWATCH_GAP = 4;
+static const uint SWATCH_MARGIN = 16;
+
+// Which of `count` swatches along the image's bottom left corner `pixel` lies on, if
+// any.
+bool swatch_at(uint2 pixel, uint count, out uint swatch)
+{
+    int2 from = int2(pixel) - int(SWATCH_MARGIN);
+    swatch = uint(from.x) / (SWATCH_PIXELS + SWATCH_GAP);
+    return all(from >= 0) && from.y < int(SWATCH_PIXELS) && swatch < count && uint(from.x) % (SWATCH_PIXELS + SWATCH_GAP) < SWATCH_PIXELS;
+}
+
+// The clouds coloured by the cascade whose bricks the view reads them from, over the
+// sky by their opacity, as bright as the preview's white; the cascades' swatches from
+// the first on lie along the image's bottom left corner.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void cascades_main(uint3 thread: SV_DispatchThreadID)
+{
+    CameraRay ray = CameraRay(thread.xy, 0, false);
+    if (!ray.s.valid)
+        return;
+    Light light = Light();
+    float white = dot(light.sun / PI + light.sky_radiance(float3(0.0, 1.0, 0.0)), REC709_LUMINANCE);
+    uint swatch;
+    if (swatch_at(ray.s.pixel, bricks.size.y, swatch))
+    {
+        accum[ray.s.pixel] = float4(white * CASCADE_COLOURS[swatch % 8] * float(frame.frame.x + 1), 1.0);
+        return;
+    }
+    float extinction = bench_extinction();
+    float3 colour = 0.0;
+    float transmittance = 1.0;
+    for (BrickWalk walk = BrickWalk(ray.pos, ray.dir, 0.0, 0); walk.active() && transmittance > bench.medium.z; walk.advance())
+    {
+        if (walk.air())
+            continue;
+        float opacity = 1.0 - exp(-walk.optical_depth(FLOAT_MAX, extinction, -log(transmittance), 0.5));
+        colour += transmittance * opacity * CASCADE_COLOURS[walk.cascade % 8];
+        transmittance *= 1.0 - opacity;
+    }
+    float3 shown = transmittance * light.through_air(ray.dir, 0.0, 1.0, -1.0, 0.5) + white * colour;
+    accum[ray.s.pixel] = float4(shown * float(frame.frame.x + 1), 1.0);
+}
+// The classes view's colours, humilis, mediocris and congestus; the parts view's, a
+// cumulus's base, then its towers by kind (TOWER_*); and either's for a cloud of no
+// class or part, as a sky not of cumulus has.
+static const float3 CLASS_COLOURS[3] = { float3(0.2, 0.8, 0.15), float3(0.1, 0.35, 1.0), float3(0.9, 0.15, 0.75) };
+static const float3 PART_COLOURS[5] = { float3(0.55), float3(0.05, 0.75, 0.6), float3(1.0, 0.3, 0.05), float3(1.0, 0.8, 0.05), float3(0.95, 0.35, 0.65) };
+static const float3 UNCLASSED_COLOUR = float3(0.55);
+
+// The colour of the sphere nearest `point` of those the cells of brick `brick` of
+// `cascade` list, by its cloud's class or, where `parts`, by its part.
+float3 nearest_colour(float3 point, uint cascade, uint3 brick, bool parts)
+{
+    float nearest = FLOAT_MAX;
+    uint found = 0;
+    for (uint level = 0; level < LIST_LEVELS; level++)
+    {
+        uint list = list_start(list_heads[list_cell(cascade, level, brick >> level)]);
+        for (uint k = 0; k < list_spheres[list]; k++)
+        {
+            uint index = list_spheres[list + 1 + k];
+            float4 sphere = cloud_spheres[index];
+            float gap = distance(point, sphere.xyz) - sphere.w;
+            if (gap < nearest)
+            {
+                nearest = gap;
+                found = index;
+            }
+        }
+    }
+    if (nearest == FLOAT_MAX || !sky_cumulus())
+        return UNCLASSED_COLOUR;
+    if (!parts)
+        return CLASS_COLOURS[min(uint(cloud_records[found / CLOUD_SPHERES_MAX].shape.y), 2u)];
+    return sphere_parts[found].w == SPHERE_BASE ? PART_COLOURS[0] : PART_COLOURS[1 + min(uint(sphere_towers[found].w), 3u)];
+}
+
+// A cumulus sky's clouds coloured flat, as the cascades view colours them, by the
+// class or the part of the sphere nearest the middle of each brick's stretch of the
+// ray; the colours' swatches in order along the image's bottom left corner.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void parts_main(uint3 thread: SV_DispatchThreadID)
+{
+    CameraRay ray = CameraRay(thread.xy, 0, false);
+    if (!ray.s.valid)
+        return;
+    Light light = Light();
+    float white = dot(light.sun / PI + light.sky_radiance(float3(0.0, 1.0, 0.0)), REC709_LUMINANCE);
+    bool parts = bench.options.x == CLOUD_BENCH_VIEW_PARTS;
+    uint swatch;
+    if (swatch_at(ray.s.pixel, parts ? 5 : 3, swatch))
+    {
+        accum[ray.s.pixel] = float4(white * (parts ? PART_COLOURS[swatch] : CLASS_COLOURS[swatch]) * float(frame.frame.x + 1), 1.0);
+        return;
+    }
+    float extinction = bench_extinction();
+    float3 colour = 0.0;
+    float transmittance = 1.0;
+    for (BrickWalk walk = BrickWalk(ray.pos, ray.dir, 0.0, 0); walk.active() && transmittance > bench.medium.z; walk.advance())
+    {
+        if (walk.air())
+            continue;
+        float opacity = 1.0 - exp(-walk.optical_depth(FLOAT_MAX, extinction, -log(transmittance), 0.5));
+        float3 point = ray.pos + 0.5 * (walk.start + walk.stop) * ray.dir;
+        uint3 brick = uint3(floor((point - bricks.corners[walk.cascade].xyz) / brick_edge(walk.cascade)));
+        colour += transmittance * opacity * nearest_colour(point, walk.cascade, brick, parts);
+        transmittance *= 1.0 - opacity;
+    }
+    float3 shown = transmittance * light.through_air(ray.dir, 0.0, 1.0, -1.0, 0.5) + white * colour;
+    accum[ray.s.pixel] = float4(shown * float(frame.frame.x + 1), 1.0);
+}
+
 // Tints of the error view at a factor of two too bright and too dark.
 static const float3 BRIGHTER_TINT = float3(1.0, 0.15, 0.1);
 static const float3 DARKER_TINT = float3(0.1, 0.35, 1.0);

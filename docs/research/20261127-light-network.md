@@ -416,6 +416,205 @@ as many units in the last place of the point's own coordinates. Afterwards the s
 rays and a walk from the shadowed point agree to within 0.1 of the beam on all but
 0.5% of the clouds' pixels in both views, and the sky preset is unchanged.
 
+That move was still too small where the cascade's corner lies farther from the bench
+origin than the point: the brick's row is found from the point less the corner, and
+the subtraction rounds at the corner's size. With the sun 1.7 degrees up and the view
+turned from it, the last cascade's corner lies some 130 km off, the walk again took
+the row's top face for air above the rows, and the sun rays lost every cloud of that
+cascade: whole clouds lit that the reference shades (grazing_rows_fix.png, before,
+after, reference). A brute march of 40 m steps over the same stretch agreed with the
+walk from the point and not with the walk from the sun's end. The point is now moved
+by units in the last place of the largest a corner of any cascade may lie at. The
+two walks then differ only by their sampling, and the march and the sun rays cost
+the same within the laps' noise. The clouds' shadows on the air, walked the same
+way, darken too, and the reference's with them.
+
+## Dark patches where a corner falls short of the beam
+
+The light network's corners hold the sun's light less the beam there, and the view's
+march adds its own beam per point. Where the network's light at a lit corner comes
+out below the beam, by its own error, the difference is negative, and a shadowed
+point between that corner and others takes it: its beam is none, the sum below
+none, and clamped there it is black. Which corners are lit and which points are
+shadowed within a brick moves with the sun, so the patches came and went with its
+angle (dark_splotch_fix.png, before, after, reference). Exact walks for the corner's
+sun depths, for the depth past it, or for every direction left them; path-traced
+corners, which hold the truth less the beam, darkened the same place only mildly.
+The corners now hold the scattered light no less than none.
+
+## A sky that reaches the last cascade
+
+A sky of 32 tiles of 3 km a side ends inside the fifth cascade's box, so the network
+never lit a cloud of the last two cascades, and of its training points 0.5% lie in
+the sixth and none in the seventh (`view = .cascades` colours the clouds by the
+cascade the view reads them from). `sky_side` now goes to 96, the sphere pool holds
+96 by 96 clouds, and `presets/dark-splotch.zon` uses all of it.
+
+Growing a far cloud's 16 largest spheres in place of its 128 would have paid for
+it, but it moves the silhouette, at 64 already: 6% of a telephoto view's pixels
+change by more than 32 of 255 (far_spheres_128_64_32_16_telephoto.png). The spheres'
+own passes were made faster instead, each growing the very same clouds, hashed
+sphere by sphere and band by band over three presets. GPU ms, the fastest of five
+runs: the GPU drives the display, which stretches a lap up to four times.
+
+| | 32 a side, before | after | 96 a side, before | after |
+| --- | --- | --- | --- | --- |
+| `spheres: grow` | 1.26 | 0.59 | 3.88 | 1.49 |
+| `spheres: bands` | 0.51 | 0.29 | 2.89 | 1.83 |
+
+- **Grow.** A draw's 96 probes each tested every sphere so far, 63 of them on
+  average, and doubling that loop doubled most of the pass. A point of the tried
+  sphere's surface lies only in a sphere that overlaps it, so the group first lists
+  those and the probes test them alone. The barriers and the probes' atomic count
+  cost little. 1.15 million draws a frame at 96 a side, 1,119 in the longest cloud.
+- **Bands.** A thread walked a sphere's 32 probes, four table reads each, and the time
+  was the reads' wait, not the texture units: it fell in proportion to the probes.
+  A group to a sphere and a thread to a probe has neighbouring threads read
+  neighbouring points of the tables.
+
+With these, 96 a side adds about 4.6 ms to 32 a side's frame, `bricks: fill` 2 ms of it.
+
+## Cubes where the pool of bricks runs out
+
+Beside a cloud of the largest size (`presets/cubey-bug.zon`) the view showed lit
+cubes of a brick's size inside the cloud's shade (cubey_pool_full.png, above). The
+frame wanted 357,302 bricks and the pool held 262,144, and which bricks went without
+is the order the spheres happened to claim them in. A brick wholly inside a sphere
+and without a slot is cloud but has no light and no sun depth past its sun plane,
+so it shows sunlit; one on a surface and without a slot is air, and lets the sun in
+behind it.
+
+The first cascade alone claimed 271,703 surface bricks and 23,008 whole ones: a
+billow band some bricks deep makes a large cloud's surface a thick shell of 32 m
+bricks. The sky's extent hardly enters, 332,167 bricks at 16 tiles a side. The pool
+now holds 524,288 bricks, 2.8 KB each across voxels, light, sun depths and the
+network's corners, so 745 MB more, which leaves this view 47% to spare (below).
+A camera nearer a larger cloud can still fill it.
+
+In the same view `bricks: fill` takes 26 ms at best, against 5 ms over the sky
+preset, and the billows are most of it. Of the 334,000 bricks it fills, 307,000 are
+in view and read every scale of billows; their samples read a sphere's billows 1.3
+times on average, 322 million reads a frame, and 3% are settled with none. Cutting
+the kernel short at each stage, the fastest of nine runs each:
+
+| the kernel up to | ms |
+| --- | --- |
+| listing the spheres that reach each brick | 3.2 |
+| and each sample's deepest sphere | 4.2 |
+| and the near spheres' undisplaced surfaces | 6.1 |
+| and their billows, all but the voxels' write | 25.0 |
+| the whole | 25.9 |
+
+So the billows take about 19 ms, three quarters, and writing the voxels about 1 ms.
+
+## Growing a cloud's spheres a round at a time
+
+Tried and removed. A cloud grows one draw after another: its group's first thread draws a sphere on a
+parent, the group's 96 threads each test a point of its surface against the spheres
+that overlap it, and it is kept where enough of it sticks out; the next draw sees
+it. The rounds drew a round at once instead, a thread to each draw and
+as many as the step still wants, each tested against the cluster as the round found
+it and then against the round's draws before it that stuck out; the first thread
+keeps them in the round's order, counting draws and failures as the serial growth
+does. Each draw has a random stream of its own, so the clouds differ draw by draw
+from the serial ones but are grown by the same rules (growth_levels_ab_*.png, A the
+serial growth and B the rounds).
+
+It is ten times slower. `spheres: grow` in ms, the fastest of five runs at 960 by 540:
+
+| preset | serial | rounds |
+| --- | --- | --- |
+| sky-clouds | 0.59 | 6.38 |
+| dark-splotch | 5.65 | 43.6 |
+| cubey-bug | 1.53 | 22.5 |
+
+The serial growth already spreads a draw's probes over the group's threads, every
+lane busy; a round gives a thread a whole draw, its 96 probes one after another, and
+the rounds late in a step have a few draws for 96 threads. The probes are as many
+either way, so the rounds only waste lanes: what would make growth cheaper is fewer
+or cheaper probes, not more draws at once.
+
+## Exposure by caps in place of probes
+
+Tried and removed. Each sphere that overlaps a tried one holds a cap of its surface, its share
+(1 - cos θ) / 2 where cos θ = (R² + d² - r²) / (2Rd), R the tried sphere's radius, r
+the other's and d between their centres. One cap is exact; the union of several
+that overlap one another has no short form. The caps kept a
+sphere by the caps alone, two ways tried, over 173,908 draws of sky-clouds against
+the probes' own verdicts:
+
+| the caps' union taken as | draws judged otherwise | mean gap in the share exposed |
+| --- | --- | --- |
+| their sum | 15.8% | 0.128 |
+| their product, each leaving its share of the others' | 8.1% | 0.046 |
+
+Both hold more of the surface than the probes find, nearly every verdict that
+differs a sphere the probes keep; 96 probes alone stray by 0.05 at the shares the
+steps keep at. The product was the one tried further. It costs a cloud more draws, for a step keeps
+drawing until it has its spheres: 237,229 to the probes' 173,908, most of them on
+the towers, whose spheres overlap one another and so their caps on a lobe; the
+longest cloud draws 1,914 times to the probes' 696. Growth is no faster for it:
+`spheres: grow` in ms, the fastest of seven runs at 960 by 540,
+
+| preset | probes | caps |
+| --- | --- | --- |
+| sky-clouds | 0.60 | 1.23 |
+| dark-splotch | 2.01 | 1.88 |
+| cubey-bug | 2.67 | 3.52 |
+
+With few clouds the frame waits on its longest: sky-clouds' time follows its
+longest cloud's draws. exposure_caps_ab_*.png set the two side by side, A the probes
+and B the caps.
+
+## What a cloud's sphere count costs the bricks
+
+Every cloud grown with its first 16 to 128 spheres (`sky_far_spheres`, with
+`sky_near_m` and `sky_far_m` at 0), `bricks: fill` in ms the fastest of five to
+fourteen runs, and from a counting build the bricks, the spheres that reach a
+brick, and the billow reads per sample:
+
+| preset, spheres | 16 | 32 | 64 | 96 | 128 |
+| --- | --- | --- | --- | --- | --- |
+| sky-clouds, ms | 2.82 | 3.33 | 4.17 | 4.99 | 5.43 |
+| bricks | 43,449 | 46,442 | 50,486 | 55,087 | 56,801 |
+| spheres reaching a brick | 2.8 | 3.8 | 5.3 | 6.4 | 7.2 |
+| billow reads a sample | 0.72 | 0.79 | 0.89 | 0.98 | 1.04 |
+| dark-splotch, ms | 2.13 | 2.69 | 3.96 | 4.42 | 5.11 |
+| spheres reaching a brick | 5.5 | 8.8 | 14.3 | 18.3 | 21.0 |
+| cubey-bug, billow reads | 160M | 223M | 253M | 287M | 322M |
+
+Eight times the spheres is about twice the fill: the small and tiny spheres add a
+third more bricks of surface, and the overlap of more spheres at a sample brings a
+third more billow reads to each, which is what the time follows. cubey-bug's times
+stay too noisy to read; its billow reads double as the others' times do.
+
+Not from buried spheres: a sphere is kept only where enough of it sticks out, and
+few are buried after. Against the rest of its cloud, by 96 points of its surface,
+942 of sky-clouds' 74,457 spheres lie wholly inside others and 4,298 show less than
+a tenth; their billows are 0.3% of the reads, 0.4% at most at any count. What grows
+is the reads past a sample's first, where more spheres come near it:
+
+| | sky-clouds, 16 | 128 | cubey-bug, 16 | 128 |
+| --- | --- | --- | --- | --- |
+| samples | 31M | 41M | 165M | 243M |
+| first reads | 18M | 24M | 128M | 197M |
+| reads past the first | 5M | 18M | 32M | 125M |
+
+Of the reads past the first, 88% and 86% bring no surface nearer, and 98% leave the
+sample's density as it was: about two in five of all the reads change nothing. A
+sphere is read wherever its surface, moved out by the most its band allows anywhere
+on it, could come within the fade, and its billows seldom reach that far where the
+sample is.
+
+Buried spheres still cost the bricks, though growth makes few. Every cloud grown
+with 64 spheres and given 64 more, each inside one of them about its centre, at
+half its radius or at nine tenths, leaves the image as it was (0.01% and 0.08% of
+pixels move by more than 8 of 255, none by 32) and the bricks as many, but
+`bricks: fill` over sky-clouds, the fastest of seven runs, goes from 4.12 ms to 4.92
+at half the radius and 6.13 at nine tenths; 64 more spheres grown take it to 5.43.
+A buried sphere is listed and read wherever its radius and band reach the surface's
+fade, the more so the nearer the surface it lies.
+
 ## The air around the clouds
 
 The bench's sky is no longer spectral. `bake_air` (modes/cloud_bench_sky.slang) turns
@@ -468,3 +667,1781 @@ at a sunset). The earth renderer is unchanged and stays spectral.
 2. **From 6.8 to 4.9.** Neither scenes nor weights: a read the walks lack, of which
    the likeliest is the light scattered twice, the first read's own sum along each
    ray.
+
+## Cumulus of a base and towers
+
+`sky_shapes = .cumulus` grows each cloud of a sky as one of three classes, after a table
+from the profile's designer (scene.zig's `Cumulus.classes`):
+
+| | humilis | mediocris | congestus |
+|---|---|---|---|
+| depth | 100-700 m | 0.5-2 km | 2-6 km |
+| width | 0.3-1.5 km | 0.5-2 km | 1-5 km |
+| depth / width | < 1 | about 1 (0.8-1.25 here) | 1-3 |
+| turrets | none, one dome | none, columns only | 3-10, over the upper half |
+| turret width | | | 300-1500 m |
+| protrusion / turret width | | | 1-2.5 (column and cap) |
+
+- **Class:** a cloud's width falls as the sky's size power (Neggers et al.'s 1.7) over
+  its drawn classes' widths, and the class is one of those whose widths hold it, each
+  as likely. A sky draws from the first `Cumulus.classes_drawn` classes; it is 2,
+  humilis and mediocris over 0.3 to 2 km, while congestus's turrets are reworked.
+- **Congestus depth / width:** from 1, where a cumulus grows taller than wide (the
+  visual definition of congestus, Holle's thunderstorm identification guide), up
+  to 3. Hozumi, Harimaya and Magono (1982, JMSJ 60, 691) measured maritime cumulus
+  cells spaced 0.27 times their depth plus 0.88 km apart, so cells 3-5 km deep sit
+  1.7-2.2 km apart and the clouds in them are narrower still. Zuidema et al.'s
+  (2004) MISR height-to-width of 0.3-0.7 is a mean over whole scenes, not single
+  clouds, and does not bear on it. The floor was 1.5 and every congestus looked
+  much taller than wide.
+- **Unit:** the cloud's recipe unit makes it as wide as the recipe's rows, so base,
+  body, billows and lobes keep a varied cloud's proportions.
+- **Base:** the recipe's two rows over a footprint 1 to 1.6 times as long as wide,
+  as deep as the recipe's (half as deep was tried; the bases came out too short).
+- **Body:** the updrafts that made the base, one over each thermal of the
+  footprint, each a succession of pulses: bubbles that rose from the base and left a
+  column of spheres under them (below, "Updrafts as pulses and lobes"). A cloud with
+  no turrets, humilis or mediocris, has its largest thermal's updraft reach its
+  whole depth. Mediocris had 1-3 turrets 200-800 m wide sticking out 0.3-0.6 of
+  their width; they read as caps that did not belong, and a mediocris is now its
+  pulses alone.
+- **Turrets:** columns standing on the highest sphere under their foot. The first
+  stands over the middle.
+  Turrets are narrower toward the dome's rim and stand upright: wind shear shapes
+  the whole cloud, not its turrets alone, and is left for later. A
+  turret's billows and lobes are scaled to its own width.
+- **Lobes:** every sphere of the body and turrets grows lobes over its cap, the
+  lobes grow lobes, and so on while spheres are left; the base grows none.
+- **Blending:** the base's spheres blend as metaballs (`sky_smoothing`), and their
+  edge is pushed in and out by wisps (`cumulus_wisp_depth_m`, below). Towers join as a plain union,
+  and their billows lean out (`sky_billow_lean`).
+- **Mixing radius** (the designer's rule): the body's half width through the base and
+  body, a turret's own radius in it, blended over the narrower sphere's radius
+  wherever two parts meet.
+
+A cumulus grows up to 256 spheres; the recipe's clouds keep 128. Congestus up to 5 km
+wide need tiles wider than 3 km: at 3 km they merged into walls and asked for 890,000
+bricks of the pool's 524,288, so a cumulus sky has its own tile, `sky_cumulus_tile_m`,
+6 km by default. Sky preset at 6 km tiles
+(`screenshots/light-network/cumulus_ab.png`): about 71,000 bricks, grow 0.7 ms,
+fill 5.6 to 14 ms over the four views (single frames), the varied shapes 4 to 6.
+
+Density is the shape times the adiabatic droplets' extinction diluted by entrainment:
+k (Γ dz)^(2/3) f0 / (1 + dz / 0.75 R), with dz the height above the base and R the radius
+of the updraft the point belongs to (a base's half width, a tower's radius). Between a
+base and a tower, the dilution length blends as the spheres do. Per cloud, f0, N and Γ
+are drawn from the docstring's ranges. The march's extinction is the profile's maximum
+for a 1 km updraft (where congestus starts), 0.185 /m, and the bricks store density as
+a share of it. All of a cumulus's bricks have voxels, since density varies inside its
+spheres.
+
+What was tried on the way:
+- **Tower radius capped at the base's half width, zero to two towers:** about 20% of
+  clouds got a tower, rising about 180 m.
+- **Absolute 250 to 750 m towers:** fat, not billowy, and they filled the tiles.
+- **Metaball blend on tower spheres:** it melted the lobes.
+- **A body of one sphere as wide as the cloud:** balloons, its lumps far smaller
+  than it.
+- **Turrets set on the dome's curve:** they floated over columns that stop short of
+  it toward the rim.
+- **Columns capped at 10 spheres:** tall bodies had a gap below their top sphere.
+
+What still softens the towers is the profile's updraft radius, not the clouds' size.
+Measured from the growth code's draws (sky defaults: sizes 0.5 to 4, power 1.7, 100 m
+recipe unit), with size as Neggers, Jonker and Siebesma 2003 define it, the square root
+of the projected area:
+- **Size:** 250 / 444 / 1186 m at the 10th / 50th / 90th percentile (223 to 1782 m), and
+  1100 m area-weighted. Neggers et al.'s LES puts the size that dominates cover and mass
+  flux (the scale break, their Table 2) at 700 m for BOMEX, 1050 m for SCMS and 400 to
+  1250 m over the ARM day, with the -1.7 power law over a decade below it.
+- **Depth:** 194 / 401 / 1088 m. The WMO atlas gives humilis tens to hundreds of metres
+  and mediocris a few hundred metres to about 2 km.
+- **Updraft radius:** the clouds' equivalent radius is 141 / 250 / 669 m, which matches
+  the profile's 250 to 500 m for small cumulus. The towers' own radius is only
+  49 / 87 / 233 m.
+
+So the clouds are the size of real fair-weather cumulus. The profile was handed a
+tower's radius where it means the radius of the updraft feeding the cloud. With 87 m,
+the dilution length is about 65 m, and 300 m up the extinction is about 0.015 /m. A
+throwaway variant holding the radius at 250 m or more gave crisp, billowy towers close
+to the varied clouds' (`screenshots/light-network/cumulus_close.png`: tower radius, held
+at 250 m, varied). Fill is 5 to 6 ms, as for the varied shapes.
+
+## Doubled bricks for cumulus
+
+With the cumulus classes a camera beside a congestus wanted 906,699 bricks of the
+pool's 524,288. The first cascade's bricks went from 32 m to 64 m (voxels 4 m to
+8 m), the brick and pool counts as they were. The cascades double, so this drops the
+finest one and adds a coarser one past the last: beyond the old first cascade every
+point reads the voxels it did, and only clouds within the nearest few kilometres
+read voxels twice as large. A voxel still spans 2.4 pixels at most where a cascade
+hands the view on. Fastest of 5 runs:
+
+| | bricks, 32 m | bricks, 64 m | fill, 32 m | fill, 64 m |
+|---|---|---|---|---|
+| sky preset view | 57,889 | 56,502 | 7.4 ms | 7.1 ms |
+| from below | 92,031 | 90,644 | 11.4 ms | 10.6 ms |
+| beside a congestus | 906,699 | 287,924 | 38.9 ms | 22.9 ms |
+
+Doubling the pool instead would have cost about 1.5 GB more on the GPU.
+
+## Wisps on the bases
+
+A base's edge was a soft fade over 60 m with no strands. Wisps now push a cloud's
+lower edge in and out as its bricks are filled, by noise after Nubis³ (Schneider,
+"Nubis Cubed", SIGGRAPH 2023 Advances, slides 92-113), which erodes at every density
+read instead: `cumulus_wisp_depth_m` (default 360; 0 is the plain edge),
+`cumulus_wisp_height` (a share of the cloud's depth, default 1; first metres over the
+base, default 500), `cumulus_wisp_falloff` (default 1) and
+`cumulus_wisp_period_m` (500 to 2,000, default 1,000). A strength from 0 to 1 beside
+the depth was merged into it: the two multiplied, and the depth alone sets how far
+the bricks reach. Not yet looked at; the screenshots (`cumulus_wisps_edge.png`,
+`cumulus_wisps_below.png`) show the erosion before it.
+
+- **Noise:** a 128³ table that tiles (`src/assets/WispTable.zig`), of "Curly-Alligator"
+  noise at two frequencies, 4 and 8 cells a period, as Nubis³'s table holds. Alligator
+  noise is Houdini's (SideFX's HDK example `alligator.C`, described here and written
+  anew): a jittered point a lattice cell raises a smooth bump a cell in radius, of a
+  random height, and the noise is the tallest bump less the next tallest. Curly is
+  three octaves of it turned inside out, read where two octaves of curl noise carry
+  the place a quarter of a cell: holes where the tall bumps were, dragged into curled
+  streaks. Inversion and carry were matched by eye to the slide's images of its
+  table. Built on every core at start-up, about half a second.
+- **Push:** the cumulus fill moves a cloud's edge out by the noise taken about its
+  mean, `edge -= depth · share · noise`, before the edge's fade. The noise
+  moves the edge out as much as in, so the cloud keeps its size and every slider
+  scales the wisps smoothly. The low frequency lies outside the edge and the high
+  within, as Nubis³ mixes its noise by its dimensional profile. The noise drifts with
+  the clouds.
+- **Height:** `share` is whole at a cloud's base and falls to none
+  `cumulus_wisp_height` of the cloud's depth over it, as
+  `(1 - h / height)^cumulus_wisp_falloff`, on bases and towers alike. The height was
+  in metres until the bodies were made shallower (`cumulus_depth`): tops 700 m up
+  then sat well inside 1,300 m of wisps and frayed.
+- **Underside:** a real cumulus's underside is smooth, flat where the air condenses,
+  and its flanks fray. The wisps fade by `1 - down^cumulus_wisp_underside_power`,
+  `down` being how far the edge faces down: the nearest two spheres' downward share
+  of their outward direction, blended as their surfaces are. Halving the depth instead
+  thinned the flanks' wisps with the underside's. Power 1, the default, left the
+  smoothest underside with the flanks still wispy; 2 to 8 came back toward no fade.
+- **Reach:** the table, taken about its mean, spans −0.66 to +0.34, recorded as
+  the GPU reads it (`BillowUniforms.wisps`), so the wisps push an edge out by at most
+  0.34 · depth · share and in by 0.66. A sphere's bricks and lists reach out by that
+  at the lowest its edge may lie (`wisped_band`), none above the wisps' height; the
+  fill's culling and settled test allow it at the point itself. The stored band stays as the
+  billows left it: it also holds a tower's coarsest billows and shapes the sphere
+  light, and widening it there made the tops blocky and change with the depth
+  (`presets/wisp=blocky-top.zon`).
+- **Profile drop:** a cumulus's extinction grows from its base as `dz^(2/3)` and is
+  none below it, which cut the base flat: the base's spheres hang 0.5 to 0.66 recipe
+  units below it, and wisps pushed down past it held no density.
+  `cumulus_profile_drop_m` (0 to 1,000, default 0, the flat base) starts the profile
+  that far below the base. Its peak is unchanged, so the extinction's most still
+  holds. The h^(2/3) rise is the adiabatic model's and is sharp in life too (optical
+  depth 1 some 60-100 m up); a base looks ragged because each updraft condenses at
+  its own height. So each base sphere draws its own start, up to
+  `cumulus_base_spread_m` (0 to 500, default 0) either way, and the starts blend by
+  a Gaussian of horizontal distance over `cumulus_base_blend` (0.25 to 4, default
+  1) of each sphere's radius. A base has two rows of a few spheres, some 300 to
+  500 m apart on a 1,250 m mediocris, so the starts vary on that scale. Below
+  that scale the parcels about a point condense at levels spread too; the density
+  is their mean extinction, each parcel's `max(dz - δ, 0)^(2/3)` (cloud or clear,
+  so extinction, not water, averages), over a logistic `δ` of scale
+  `cumulus_base_softness_m` (0 to 200, default 22). The softplus of 2/3 that scale,
+  to the 2/3, keeps the mean's powers at both ends and lies within 15% of it
+  between. The default takes a few tenths of a g/kg and of a kelvin of spread under
+  a warm base, 40 to 65 m of condensation level at 125 m per kelvin of dew point
+  depression, whose logistic scale is √3/π of that: a typical spread assumed, not
+  measured here. 30 m, the middle of it, read too soft; 22 m is its least. At 30 m
+  the extinction 30 m below the start is 0.005 /m, and the
+  profile is the adiabatic one from about 100 m up. The most extinction is the
+  same. Costs about
+  1.5 ms of `bricks: fill` at the blocky-top view with the spread at 200 m; the
+  viewer ran 40 s with it without losing the device. Not yet looked at.
+- **Shallow bases:** a base's two rows reach 0.44 to 0.50 of the cloud's width
+  (4,000 drawn), and the body is no lower, so no humilis was flatter than half as
+  deep as wide, against its class's 0 to 1. A cloud drawn shallower than the rows
+  reach (`ROW_TOP`) has rows of spheres `flat = depth / ROW_TOP` as large, and
+  about one over `flat` as many rows of one over `flat` as many each, but no
+  smaller than its spheres can fill. Deeper clouds' rows are drawn as before.
+  Every mediocris's and congestus's base then stood at the same share of its width,
+  so their bases looked alike; each cloud now draws its base's height uniformly
+  from 0 to `cumulus_base_height`, floored by what its spheres can fill.
+- **Merged thermals:** every base was an ellipse, where a real one is ragged and
+  often two or three blobs, the thermals that merged into it. A footprint is now
+  one to three thermals (`THERMALS_MAX`), each split of their area as likely, the
+  first in the middle and each other centred on the rim of one before it, so that
+  the two merge; their longer spread is laid along x and stretched to fill the
+  drawn footprint, so the cloud's width and length per width are unchanged. Rows
+  run over the thermals' union, the body's dome is the highest of the thermals'
+  domes, the first turret stands about the largest thermal's middle and the rest
+  over thermals drawn by their areas. One thermal is the old ellipse.
+- **Turrets beside turrets:** a turret stood on the highest sphere under its foot,
+  so a narrower one landing over the first rose from its top as a thin spike. A
+  turret now stands clear of every earlier turret's spheres, on the body, drawn
+  again up to `COLUMN_TRIES` times and left out where none is clear. Drawn from
+  the class ranges, a congestus has room beside its first turret on a median 62%
+  of its base and none on 5%; a mediocris on 31% and none on 14%, so crowded
+  mediocris keep only their first. A turret's protrusion counted from the sphere under it, but the
+  base's and body's billows, as large as the cloud's, rise about as far (some 240
+  m on a 2 km congestus, against 300 to 750 m for a 300 m turret): it now counts
+  from the highest those billows reach.
+- **Shape of the body:** every mediocris and congestus read as a tall dome with a
+  few turrets: the base's rows reached half the width, the body's dome rose to the
+  depth less the first turret's protrusion, its columns were 0.75 to 1 of their
+  widest wide, and the other turrets drew up to the class's widest. Four settings,
+  defaults chosen by eye: `cumulus_base_height` (0.5) builds the rows of smaller
+  spheres, as the shallow bases are, and a column stands only on a base sphere no
+  column stands over yet, so the columns stay as many; `cumulus_body_height` (0.5)
+  lowers the dome to that share of the height it had over the base, and the first
+  turret rises from it by its protrusion and on toward the cloud's depth by a draw
+  to the power `cumulus_turret_reach_power` (2: a tenth reach past 80% of the
+  way; at its first, every one rose all the way, chimneys on every congestus); `cumulus_column_width_least` (0.4)
+  widens the columns' range down; `cumulus_turret_width` (0.5) narrows every turret
+  but the first. A brick of the half-height bases was reached by 552 spheres, past
+  the fill's 512, so `REACHING_MAX` is 1,024. Half-height bases cost about a third
+  more `bricks: fill` than whole ones in alternated runs on a shared GPU.
+- **Columns, turrets and side turrets:** the body had 7 to 25 columns (median 14),
+  every one overlapping its nearest, their tops on one dome: a single mass. Then
+  one to five columns each stood on a base sphere drawn at random, so that they
+  left gaps and might bunch to a side, and each rose its own share, from 0.3, of
+  the way to the dome; pulses replaced them (below). The
+  cumulus turrets' taper, the recipe tower's 0.78 to 0.92 a sphere, is gone: a
+  rising plume spreads, so a turret widens by up to twice
+  `cumulus_turret_widening` (0.05) of its rise. The first turret lies off the
+  middle by a Gaussian of spread `cumulus_turret_spread` (0.25 of the half extent),
+  cut at twice it, and rises no more than `cumulus_turret_height_most` (1.8) of its
+  widths, so that only short turrets are narrow. A turret taller than wide grows
+  `cumulus_side_turrets` (1) side turrets per width of its height past its first,
+  each a nub of one sphere on its flank in its top half,
+  `cumulus_side_turret_width` (0.4) of its width there and standing out past the
+  flank by `cumulus_side_turret_reach` (0.4) of its own radius, as rising bubbles break out
+  of a tall turret's flanks (`TOWER_SIDE_TURRET`, pink in the parts view). Grown as
+  leaning columns they read as turrets of their own.
+- **Updrafts as pulses and lobes:** the body's one to five columns on random base
+  spheres read as chimneys apart from the base, their spheres showed as spheres, a
+  quarter of the cloud's width each, and the lobes were sparse: two to a column's
+  sphere. A column near the rim was hidden yet counted, and a low base took every
+  sphere, so some mediocris were a base alone. The body is now grown as the cloud
+  forms:
+  - *One updraft per thermal.* The base is where the updraft crosses the
+    condensation level, so the body stands on all of it. A thermal's updraft
+    rises as far as the thermal is wide beside the largest, which reaches the
+    cloud's depth: an updraft mixes with dry air over a length that is its
+    radius's (`Cumulus.dilution_per_radius`).
+  - *Pulses.* An updraft arrives as a succession of bubbles (Scorer and Ludlam
+    1953; Damiani et al. 2006; Heus et al. 2009). Each is a column from the
+    base's plane to its top. The first is the widest, `cumulus_pulse_size`
+    (0.35) of the thermal's half width, at the core, at the updraft's full
+    height. The others draw `cumulus_column_width_least` (0.4) to 1 of that
+    width, lie anywhere within the thermal's rim, and rise as far as they are
+    wide of the way to a quarter-ellipse dome over the thermal: the narrow ones
+    stall low and make the shoulders. A pulse's age for the edge thinning is one
+    less its height's share of the body's, so the top is crisp and the
+    shoulders are spent. Thermals take turns placing pulses, so each has its
+    core before the spheres run out.
+  - *Lobes.* A turbulent interface has fractal dimension 7/3 by Kolmogorov's
+    scaling (Hentschel and Procaccia 1984); Lovejoy 1982 measured 1.35 for cloud
+    perimeters and Siebesma and Jonker 2000 2.36 for simulated cumulus
+    surfaces (`Cumulus.surface_dimension`). A sphere's cap gets the lobes that
+    cover it, more by that dimension than a smooth surface would need, scaled by
+    how much of the cap the 96 probes find outside the other spheres. A lobe's
+    radius is `cumulus_lobe_size` (0.5) of its parent's at most, drawn evenly
+    in its logarithm down to that share squared, where the next step's lobes
+    begin. The steps run coarsest first, each thinned alike when spheres run
+    short. Pulses are as many to a thermal by the same dimension.
+  - *One placement rule.* A pulse's axis lies in no other pulse, and a lobe's
+    centre in no sphere but its parent. The recipe's rule, 40% of a new
+    sphere's surface outside the cluster, turned away most lobes half the
+    parent's size or less, which show 46% at best.
+  - *Billows per sphere.* Every body sphere reads its billows in a unit of its
+    own radius, as turrets did, so a lobe carries billows of its own size.
+  - *Spheres.* Of 256: the base takes `cumulus_base_spheres` (0.3) at most,
+    found by counting its rows (the old estimate ran a third over), and no
+    pulse starts in the lobes' `cumulus_lobe_spheres` (0.4). A sky of 572
+    clouds averaged 61 base, 67 pulse and 100 lobe spheres; 86% of clouds used
+    all 256 and 14% had no body, the shallow humilis. A failed lobe draw costs
+    its parent a quarter of a lobe, so crowded spheres stop drawing: `spheres:
+    grow` took 4 to 10 ms against 13 to 15 before, where a first version that
+    drew until 500 failures in a row took 40 to 80.
+  - *Depth:* with the whole base filled to the class's depth, mediocris (0.8 to
+    1.25 of the base's short width deep) read as bells taller than wide. Berg et
+    al. 2006 (ARM, five summers of fair-weather cumulus) found thickness per chord
+    length mostly between 0.25 and 2 with no single relation, so the measurement
+    does not pin the ratio. `cumulus_depth` (0.6, by eye from renders at 1, 0.75,
+    0.6 and 0.5) scales every class's drawn depth.
+  - *Billows on the body:* tops read wispy, not billowy. Three causes were
+    separated on one cloud's top (wisps off; noise off; noise of other makes):
+    the wisps' height in metres reached the shallower clouds' tops (now a share
+    of the cloud's depth, drawn when the cloud is placed and kept in its
+    record); a sphere's coarsest billow was one and a half of its radii across,
+    so the noise reshaped a lobe instead of putting bumps on it
+    (`cumulus_billow_size`, 0.5 by eye from 1, 0.5 and 0.33, scales the body's
+    billows on each sphere); and the finer scales, near a voxel across, show as
+    fuzz. Rounded cells alone gave the cleanest outline with few small bumps,
+    folded noise alone more bumps and a rougher edge, the half-and-half mix
+    between them: small differences, the mix kept. Finer scales 0.63 as deep as
+    the one before, as a 7/3 surface has them, gave a hairy edge. The path-traced
+    reference is as soft as the light network, so the relief is missing from the
+    shape, not the light.
+  - *Billow noise as rounded cells:* the noise was gradient noise folded about
+    zero over three octaves, half blended with rounded cells. In slices the folds'
+    creases wander across the cells' bumps like veins, and on a hard-surface proxy
+    (a Python port whose calibration matches the bench's, 0.2391, 0.8723, 0.5659)
+    the finer scales read as a crinkled skin, not smaller bumps. The cells alone,
+    each finer scale moving the surface half as far as the one before as its bumps
+    are half as wide, gave bumps on bumps on the proxy. A cap over each cell that
+    falls to nothing at every neighbour (one less the nearest feature's squared
+    distance over the second nearest's, rooted) gave petals, and was dropped.
+    `sky_billow_cells` (1; 0.5 is the old mix) and `sky_billow_falloff` (0.5; the
+    old 0.35) make the noise, recalibrated when they change from the two parts'
+    readings kept at 65,536 points; with the old values the image is the old one
+    to a grey level. `cumulus_billow_size` went to 0.75, by eye from 0.5, 0.75
+    and 1: a pulse's coarsest bump is then 0.86 of its radius across, about its
+    larger lobes' width. In the bench the outlines are scalloped with round
+    bumps; the lit face's relief stays soft, as in the path-traced reference. A
+    cloud in the first cascade has 8 m voxels, so a 130 m pulse's bumps of 110,
+    55 and 28 m are 14, 7 and 3 voxels across, and a small lobe's finer scales
+    are not shown.
+  - *Soft lit face:* the billows are in the shape but hardly show on the sunlit
+    face. Measured on one cloud: the edge's own fade is a voxel, 8 m; tone mapping
+    off made the cloud brighter, not more contoured; edge thinning off changed
+    little; three times the extinction (a test in the fill, not kept) drew every
+    billow with grey creases. The clouds are thin at their billows' scale: by
+    `Cumulus.extinction` at the median droplet count a 700 m cloud's top has about
+    0.05 /m, a free path of 20 m or more, against creases about 30 m deep between
+    bumps 110 m across, so the sun passes through a crease instead of leaving it
+    in shadow. The top holds about a third of its undiluted water, as a tower
+    mixed over 0.75 of the body's half width. `cumulus_dilution_radii` (0.75, as
+    before, to 8) is that length: 4 and 8 show the relief, in the path-traced
+    reference as in the light network, which is a little flatter than the
+    reference at either. A band-passed luminance rms over the lit face read 0.051
+    to 0.056 for every one of these and did not tell them apart; the renders do.
+  - *Dilution default:* `cumulus_dilution_radii` is 4. Warner 1955 (by Albrecht
+    et al. 1990) has the water a fifth of the undiluted near the tops of clouds
+    3,000 m deep, which the formula fits at 0.4 to 1 of a radius: 0.75 was the
+    cloud's mean, and 4 is nearer an updraft's own mass mixing in (0.2 per
+    radius) and its undiluted cores. A tower diluting by its age is left for
+    later.
+  - *Finer bumps folded into the finest scale:* a third table holds the cells'
+    profile at three sizes, a channel each (a period of 8 cells at 16 texels to
+    one, so the finest octave has 4), and the finest scale reads it in place of
+    the features table: its own bumps and those half and a quarter as large in
+    one fetch, each `sky_billow_detail` (1, by eye; 0 is the scale's cells alone,
+    the image then the old one to a grey level) as deep as the one before. The
+    scale reaches as much further as leaves its own bumps their depth. The
+    octaves come with no slope, so the scale is read straight under, which
+    drops its second fetch. A first test, the finest scale's bumps halved, had
+    shown that bumps half as wide show where they keep their depth and not
+    where they are half as deep. Letting a voxel hold an octave from one voxel
+    to a cell, as the wisps do, gave a feathered edge at 1 and hair at 1.5; a
+    bump and its crease held from two voxels and whole from four gave neither.
+    On a typical cloud the gain is small, a finer scallop along the outline:
+    8 m voxels hold little under 30 m. The table adds about 1.2 s to the
+    start (setup 3.2 to 4.3 s) and 17 MB on the GPU.
+  - *Tried and dropped:* pulses half the thermal's half width gave a few
+    quarter-width balls with small bumps; each pulse rising its own random
+    share gave thin needles that took the whole budget; pulses resting half
+    under the base's plane showed as bellies under it.
+- **Billowed bases:** a base was smooth all over, its wisps' gradient noise alone,
+  and read as a smooth band under a mediocris's or a congestus's body. Its bottom is
+  where the air condenses and is smooth; its flanks above are the body's and
+  billow. A base sphere's distance now blends from the wisps' at its bottom to the
+  towers' billows at its top, linearly in height across it, and its band holds
+  both. Billowed all over, every base looked alike, and its top was level within the
+  cloud. Each base sphere now draws how far toward billows its top goes, 0 to 1,
+  blended over the base as its starts are (`base_draws`, the same Gaussian of
+  `cumulus_base_blend` of a radius), so a base is billowed in places and wispy in
+  others. Each also rises by a blended draw of the most that keeps its bottom under
+  the base's plane, `1 - ROW_HEIGHT` of its radius, so its top undulates while its
+  bottom stays where the air condenses.
+- **Edge thinning:** aircraft passes through cumulus find liquid water, droplet
+  count and size falling from core to edge, slowly at first and fast near the edge,
+  as dry air mixed in thins the margin; the density was whole up to the fade and
+  the rims read sharp. `cumulus_edge_thinning_m` (0 to 1,000, default 0, none)
+  thins it in from where the fade ends as `1 - s (1 - d / depth)^2`. A base thins
+  whole, `s = 1`. A cumulus grows in pulses: a rising turret is crisp and one that
+  stops fades from the outside in, top included, its lower flanks first. So each
+  column draws a number when it is grown (hashed from the cloud's seed, leaving its
+  shape alone): those under `cumulus_tower_growing_share` (default 0.5) are still
+  growing and have no age, the rest spread over ages `a` up to
+  `cumulus_tower_age_max`, carried with its foot and top on
+  each of its spheres (`sphere_towers`), and gives `s = a f(t)` at a share `t` of
+  its height: `f` the quadratic through 1 at the foot, `0.25 + 0.5a` halfway and
+  `max(0.5a - 0.25, 0)` at the top, the shares asked for (an old tower 75% and 25%,
+  a half-aged one 50% and none); `2a - t` at first fell too gently. The two
+  nearest spheres' `s` blend as the mixing length does, so towers of different
+  ages meet without a made-up tower between them. A tower's billows also lean out
+  by `sky_billow_lean` times `1 - s`, as a spent turret loses its cauliflower, a
+  base's by all of it; a tower's band reaches in by the whole lean's shift more,
+  since an unleaned surface lies that much further in.
+  Points settle as cloud only past the thinning's depth. About 2-3 ms more fill at
+  200 m on the blocky-top view, measured with the GPU shared; the viewer ran 40 s
+  without losing the device. Not yet looked at.
+- **Voxels:** a voxel holds a high-frequency cell's noise from half its size, and
+  the push fades out as it grows to the whole: at 1,000 m, about whole in the first
+  four cascades and gone from the fifth. Taken about its mean, the fade loses detail
+  but not size.
+
+What did not work:
+- **Erosion by base share and height, with the base's fade widened to the wisps'
+  depth:** half of a widened fade lies outside the surface, so the bases grew by up
+  to half the depth; and where the two nearest spheres switched between a base and a
+  tower the fade jumped between the depth and a voxel, so the bases stepped as the
+  sliders moved.
+- **Erosion at every density read,** as Nubis³ does, with each sample's shape kept
+  beside its density: the same look, but noise at read time is ruled out; all noise
+  goes into the fill.
+- **Curl flow in the fill:** the base's shape read where a point traced back along
+  curl noise, as Houdini's Cloud Wispy Noise advects a cloud. The strands could be no
+  finer than the 8 m voxels the fill writes, and read as torn blobs.
+- **Erosion in the fill, after Schneider 2015:** pitted fuzz, for the same reason.
+- **Fixed 33 m strands, ridges of one gradient noise:** fuzz a few pixels deep.
+- **Lines where two noises' ridges cross:** a scratchy texture.
+
+Cost, at `presets/wisp=blocky-top.zon`'s view with the depth at 0 and at 500 m,
+`bricks: fill` over three alternated runs each:
+
+| reach | depth | bricks | of them all air | `bricks: fill` ms |
+|---|---|---|---|---|
+| any | 0 | 72,054 | 27,251 | 8.9-9.6 |
+| the whole depth out | 500 | 147,798 | 101,313 | 17.3-18.6 |
+| the table's span | 500 | 90,574 | | 12.2-13.1 |
+
+Reaching out by the whole depth marked 76k more bricks, nearly all air: bricks that
+hold cloud went from 44.8k to 46.5k. With the bricks held at 72k the push itself
+costs 2-3 ms of fill. The table's span changes 35 pixels of the image by up to 9/255,
+in rows 609-674, and as many with the span widened a little, so no density is lost
+there; why is not known, perhaps the light reads an all-air brick unlike none.
+
+## The fill that lost the device
+
+The viewer lost the GPU (`VK_ERROR_DEVICE_LOST`, kernel log Xid 13, a shader
+exception in a compute kernel) about 8 to 17 s after it started, on any sky, light
+or view. Headless renders never did, even 2,000 frames at the window's size.
+
+- **Cause:** `fill_bricks` runs a group to a brick and a thread to each of its 9³
+  samples, 729 threads. One group must fit an SM's 65,536 registers, so a thread gets
+  about 88. The cumulus density with its wisps, inlined beside the union's, needs
+  more, and the kernel spilled.
+- **Evidence:** the crash came with the cumulus code inside `fill_bricks` even where
+  it never ran (gated on a value that is always zero). With it compiled out, the
+  viewer ran clean. A never-run block of unrelated arithmetic that needs many
+  registers, added to the union-only fill, brought the crash back. Making the union
+  fill three times slower did not.
+- **Not the cause:** the doubled bricks, 256 spheres a cloud, the pool's depth, the
+  walk's nudge, the exposure test's list of near spheres, the bands' group reduction,
+  wind, the GUI. Committed HEAD ran 60 s clean.
+- **Why only the viewer:** a likely driver fault when the display preempts a spilling
+  kernel. With a second program loading the GPU alongside, the viewer survived 70 s.
+
+**Fix:** two fills. `fill_bricks` keeps a thread to a sample and reads the union
+alone. `fill_cumulus_bricks` gives a thread a run of three samples along z, so 243
+threads a group, each with room for the cumulus's registers. The host picks by the
+sky's shapes. Images match the old fill's to 1/255. Both skies ran 60 s in the viewer.
+
+Fastest fill of all runs (the display made later runs noisy):
+
+| | old, one kernel | union, a sample a thread | union, runs of 3 | cumulus, a sample a thread | cumulus, runs of 3 |
+|---|---|---|---|---|---|
+| varied sky | 5.2 ms | 5.2 ms | 13.7 ms | | |
+| cumulus sky | 5.9 ms | | | 18.1 ms | 4.0 ms |
+
+Each layout wins for one density only. Register counts were not measured (the
+Vulkan driver does not report them here). Likely, freed from the cap, the union
+takes so many registers that one group of 243 fills an SM, a third of the threads
+the 729-thread group keeps busy, while the cumulus at 729 threads spills heavily.
+
+## A brick's own majorant for the paths
+
+The paths' trackers took one majorant for every brick: the cumulus's densest
+possible point, the widest congestus's peak (`Cumulus.extinctionMax`). No cloud of a
+sky comes near it, and at 4 dilution radii it is three times what it was at 0.75.
+
+Cloud f, 1280 by 720, per pixel and sample, one majorant:
+
+| | dilution 0.75 | dilution 4 |
+|---|---|---|
+| lookups along the path | 175 | 526 |
+| real collisions | 16 | 25 |
+| lookups on the rays to the sun | 289 | 916 |
+| reference, ms a sample | 81 | 240 |
+
+- **Null collisions:** 95% of the path's lookups at dilution 4. The time follows the
+  lookups: both tripled.
+- **Largest stored density in view:** 0.23 of the majorant on cloud f, 0.09 to 0.21
+  on clouds g, h and the sky view. Half the paths meet no more than 0.04 to 0.10.
+
+**Fix:** `bound_bricks` finds each slot's largest sample, which no read in the brick
+exceeds, a read between samples being a mean of their roots, squared. A brick's
+majorant is the extinction at that bound. The pass runs only in the frames whose
+kernels track collisions: the reference's views, the network's samples and its
+nodes' paths.
+
+| ms a sample | one majorant | 0.3 of it, everywhere | a brick's own |
+|---|---|---|---|
+| cloud f | 229 | 83 | 48.8 |
+| cloud h | 183 | 65 | 20.7 |
+| cloud g | 103 | | 18.1 |
+| sky view | 103 | | 24.8 |
+
+The pass itself takes 0.05 to 0.8 ms. At 64 samples the image's mean is within 0.1%
+of the old tracker's on clouds f and h, and 16 pixel blocks differ from it by 2.4%
+rms, the same as the old tracker's own noise: its run with 0.3 of the majorant
+differs from it by 2.4% too.
+
+## Cumulus of more than one shape
+
+Every mediocris of a sky read as one round blob, from the side and from above
+(final_side.png, final_sky.png: before and after).
+
+**Why they were one shape:**
+
+- **Proportions.** A base's length was 1 to 1.6 of its width, and a mediocris's depth
+  0.8 to 1.25 of its width times `cumulus_depth`: every cloud about as long, wide
+  and deep as the next.
+- **One dome.** Up to three thermals, each centred on another's rim, so they overlap
+  into one mass. The first pulse stands at the largest thermal's middle and alone
+  reaches the top; every other is lower by its size and by a dome over the thermal.
+- **Squeezed footprints.** The thermals were stretched along both axes to fill the
+  drawn length and width, whatever shape they lay in.
+
+**What moves the look**, in the order of how much:
+
+1. `cumulus_length_most` (3) and `cumulus_depth_spread` (0.55): the ranges of the
+   proportions. These give the long flat clouds and the shallow ones; alone they
+   already part a cloud into two humps with a saddle.
+2. `cumulus_thermals_most` (5) with `cumulus_thermal_spacing` (0.85), and
+   `cumulus_updraft_unevenness` (0.8): separate updrafts of unlike heights, a tower
+   beside a low shelf.
+3. `cumulus_dome_skew` (0.6) and `cumulus_dome_peak` (0.2): where a dome's top lies
+   and how steep its flanks are. Small on their own: lobes, billows and the blend
+   of the spheres round off what they change.
+
+All these defaults are by eye. With the old values (1.6, 0, 3, 0, 0, 0, 0.5) the
+image was the old one to 1/255 before the fit below changed.
+
+**A footprint keeps its thermals' shape.** It is as long as its thermals lie, or as
+the drawn length where that is longer, so thermals are drawn out along the cloud and
+pressed together along it only past `cumulus_length_most`.
+
+**The hang this exposed.** Five spaced thermals pressed into a short footprint were
+narrower than the base's spheres. No row crossed any thermal, so the fit of the
+spheres' size to the base's share counted none and fell back to the wanted height,
+which a small draw makes tiny: one cloud then looped over millions of row places
+and the device was lost (Xid 109, sky seed 11). The fit now starts from, and stays
+under, half the largest thermal's lesser half extent, where a row always crosses
+it, and a row stops once the cloud is out of places. Forty sky seeds ran clean;
+`spheres: grow` stayed at 3 to 6 ms.
+
+### Footprints that are no ellipse
+
+From above the clouds were still circles and long ellipses (final_top.png, before
+and after). The thermals' layout itself was irregular; three things rounded it off:
+
+- **One thermal held most of the area.** With every split of the area as likely, the
+  others were narrower than the base's spheres, got no row of the base, and showed
+  only as low bumps on the largest one's disc.
+- **Thermals merged with any earlier one**, so they gathered about the first.
+- **The stretch to the drawn length** turned every thermal into an ellipse along the
+  cloud, and a footprint of one thermal into a plain ellipse.
+
+What changed, each a slider with a default by eye:
+
+- `cumulus_thermal_evenness` (0.7): the thermals' areas, from every split as likely
+  to equal. This is what lets each thermal hold its own base, and does the most.
+- `cumulus_thermal_chaining` (0.7): the chance a thermal merges with the one before
+  it, so that they lie in a chain that bends: crescents, L shapes, bays.
+- `cumulus_thermal_stretch` (0.5): how far the thermals are drawn out to the drawn
+  length; none keeps each round.
+- A footprint has half of `cumulus_thermals_most` at the least, at every size, so
+  none is one circle; the most a cloud's code holds is 8.
+
+A count that grew with the cloud's width was tried and dropped: it left every small
+cloud a single disc. Forty sky seeds ran with no device lost. `spheres: grow` read
+3 to 5 ms as before; the readings swing to 10 ms while another program loads the
+GPU.
+
+## A sky as full as a fair-weather one, with fractus
+
+The sky held one cloud to a 6 km tile, in six tiles of ten: about 2% of it covered,
+seen from above, where a fair-weather sky has a tenth to a third. Two changes:
+
+- **Tiles of 2 km** (`sky_cumulus_tile_m`, now a slider): 17% covered in the one
+  view measured from above (8% at 2.5 km). The widest mediocris is as wide as a
+  tile, so the largest neighbours touch. A sky that draws congestus wants wider.
+- **Fractus**, the scraps about and between cumulus: each cloud scatters shreds
+  about it, up to `cumulus_fractus_most` (12) for the widest cloud and as many
+  fewer for a narrower one. A shred is three small base spheres in a line at the
+  level where the air condenses, up to `cumulus_fractus_reach` (0.5) of a tile
+  past the cloud, so midway to the next tile's.
+
+A shred needs nothing of the fill: it is a base's sphere, so the base's wisps tear
+it, and its part's numbers make it a scrap and not a small cumulus.
+
+- **Its mixing length is short**, `cumulus_fractus_mixing_m` (30), whatever its
+  radius: its water falls to half that far over the base, which leaves it
+  translucent. With the cloud's own length it was opaque white.
+- **A middle and two tails.** The first shreds, three spheres in a row of one mixing
+  length, came out an even grey. A shred is now five: a middle, and a tail of two
+  to either side whose spheres shrink and wander off the line. The tails keep the
+  short mixing length; the middle's is up to `cumulus_fractus_core` (8) times it,
+  drawn evenly in its logarithm, so some shreds have a dense knot and some are
+  thin throughout.
+- **Stretch.** The spheres' middles lie `cumulus_fractus_stretch` (1.4) of where
+  they would touch apart, and the wisps bridge the gaps. At 2 a shred falls into
+  separate puffs.
+- **Lift.** A shred lies up to `cumulus_fractus_lift` (0.3) of its cloud's depth
+  over the base's plane. The base's wisps fade with height, so a shred lifted far
+  is smoother: at 1 they are plain blobs.
+- **Wisp size.** Each sphere reads its wisps `cumulus_fractus_wisps` (1.5) times as
+  large beside it as a recipe's row's sphere does. The first shreds read them at
+  the cloud's scale, which tore them well but cut them along bricks' faces:
+  somewhere a sphere that small with wisps that large puts cloud past its band.
+  The cuts show from about 3 and not at 2, where the slider ends. Which bound it
+  is was not found; a widest wisp push on every sphere did not remove them.
+
+The shreds' spheres come out of the cloud's 256, kept back before it grows: 60 for
+the widest. They lie outside the cloud's box, which the light network's inputs and
+the octaves' sky light read. `cloud_outwards` now searches as many tiles as a cloud
+may reach from its own, not the nine about it, since a cloud is now longer than a
+tile.
+
+Costs, ground view, 1280x560. The fill's time swings by a third between runs of
+one config, so the bricks are the steadier number.
+
+| Sky | Bricks | `spheres: grow` | `bricks: fill` |
+|---|---|---|---|
+| 6 km tiles, 32 a side | 22k | 5 to 9 ms | 25 to 34 ms |
+| 2 km tiles, 32 a side | 206k | 5 ms | 74 to 96 ms |
+| the same with fractus | 273k | 5 to 9 ms | 74 to 81 ms |
+| 2 km tiles, 96 a side, fractus | 302k | 25 ms | 61 to 97 ms |
+| the same, far clouds of 64 spheres | 301k | 7 ms | 97 ms |
+
+At 96 a side a far brick is reached by some 2,000 spheres and reads 1,024 of them,
+and the lists hold 3.6M of their 4.2M words; with the far clouds at 64 spheres
+neither limit is near. Sixteen sky seeds ran with no device lost. Against the
+path-traced reference the shreds are lit alike, as far as 96 samples show. All four
+fractus defaults are by eye.
+
+### The thin of a cloud eroded
+
+`presets/thin-uniform-bad.zon` showed the shreds, and every cloud's thin edge, as an
+even white veil, in the reference as in the approximation: so the density, not the
+light. Where a cloud thins toward its edge its density was the extinction at that
+height times a smooth ramp of the distance in from the edge, and the wisps' noise
+only moved the edge. A shred, all of it within that ramp and mixing over 30 m, which
+leaves its extinction near level with height, had nothing in it that varied.
+
+The fill now erodes what the thinning leaves (`eroded` in modes/cloud_bricks.slang):
+the wisps' high frequency, read again at two periods of its own, takes up to
+`cumulus_erosion` (1) of that share and the rest is stretched back to the whole,
+as Nubis's remap does. Whole cloud stays whole; the thin has holes, strands and
+denser knots. Half the noise is read at `cumulus_erosion_period_m` (750) and
+`cumulus_erosion_fine` (0.5) of it at `cumulus_erosion_fine_period_m` (350), a
+period's largest cells an eighth of it. All four are sliders at the values the
+user asked for; no erosion is the look before.
+
+- **Where it acts:** wherever the thinning does, so a base's flanks and an aged
+  tower's too, not only fractus. A growing tower, which has no thinning, is
+  untouched.
+- **Cost:** two more reads of the wisps' table for a sample in the thinned zone. The
+  fill's time swung between 35 and 75 ms on one config, with and without it, so
+  the cost is not measured.
+- **The viewer:** runs of 40 s on `cumulus-test` and `thin-uniform-bad` lost no
+  device, with one read and again with two.
+
+## Pulses that are no cylinders
+
+A pulse's column was spheres of one radius stacked straight up: a cylinder with a
+round top. The tallest pulse of a thermal stood out of the base alone, three to five
+times as tall as wide, since the cloud's 256 spheres leave a thermal one or two
+pulses more; and the lobes, which grow on what shows of a sphere's cap, gathered on
+the top sphere and made it a mushroom's.
+
+What a cumulus tower is: a heap of thermals that rose through one another's remains,
+so widest where it joins the cloud, narrowing upward with a convex flank to a domed
+top. A thermal still rising spreads as it rises (Scorer 1957 found a laboratory
+thermal's radius a quarter of its rise), so an active turret may be somewhat wider
+at its head than at its neck. Shear leans both.
+
+`column` now changes its spheres' radii with the way up, and moves its middle. Each
+slider's default is by eye:
+
+- `cumulus_pulse_taper` (0.75): a dome's top is a draw up to this narrower than its
+  foot. The top keeps the pulse's radius, so the foot widens, up to four times.
+  This does the most: the columns of a thermal merge into a heap.
+- `cumulus_pulse_girth` (0.3): a column's largest sphere's radius, of how high the
+  column stands. It was a half, at which one ball may fill a column whole, and with
+  the feet flared the user saw clouds that read as that ball. At 0.22 the columns
+  are lumpy pillars again.
+- `cumulus_pulse_heads` (0.25) of the pulses are heads, each a draw up to
+  `cumulus_pulse_head` (0.4) wider at its top than at its foot, evenly with height.
+- `cumulus_pulse_wander` (0.25): a sphere lies up to this of its radius off the one
+  below.
+- `cumulus_pulse_lean` (0.15): a column leans downwind, along x, by a draw up to
+  this across per length it rises.
+
+Taper, wander and lean at none gave the old cloud to within 1 of 255 in the one
+view compared, before the head had its own setting. A first try narrowed the dome's top and the head's foot from the
+pulse's radius, which made the pillars thinner. With a head as much wider as a
+dome is narrower (0.8), one head grew into a blob five times its foot.
+Twelve sky seeds ran with no device lost; `spheres: grow` read 6 to 7 ms against
+5.5 before on the views compared.
+
+### Columns as piles, sized by their height
+
+Two presets, with billows, wisps and erosion off, showed what the sliders above left:
+`spheres-too-big` a few spheres as large as the cloud, and `skinny-sphere-towers`
+single spheres stacked into thin towers. Both come of one thing: a column was one
+sphere wide, so a wide column was a large ball and a column of small spheres was
+thin. And a pulse's radius was a share of its thermal's width while its height was
+a share of the cloud's depth, so a deep cloud over narrow thermals grew pillars.
+
+- **Width by height.** A column is `cumulus_pulse_girth` (0.25, Scorer's quarter)
+  of its height wide to either side at its foot, and no wider than its thermal.
+  `cumulus_pulse_size` now only spaces the pulses.
+- **Large balls are rare.** `cumulus_pulse_balls` (0.1) of the columns draw their
+  girth from that on toward a half.
+- **A pile, not a stack.** Each sphere lies `cumulus_pulse_wander` (0.6) of its
+  radius off the axis, a golden turn about it from the one below, and is 1/1.6 as
+  large, which keeps the column's width. Every sphere still holds the axis, so the
+  pile has no hole. This replaces the wander that walked the axis itself.
+- **Domes narrow upward** from that foot by up to `cumulus_pulse_taper` (0.5); the
+  flared foot is gone, the girth being what makes the foot wide. Heads are as
+  before.
+
+A column of full height takes 4 or 5 spheres where the stack took 6 to 15, so a
+thermal has spheres for more pulses about its tallest. Rendered on both presets
+and two side views, with the spheres alone and with their billows: heaps of lumps
+of several sizes, no ball as large as its cloud in those views; a tower may still
+read as three balls, a snowman, where it drew few spheres. Twelve sky seeds lost
+no device. `spheres: grow` read 7 ms at 48 a side, as the turn before, and 27 to
+37 ms at 96 a side against some 25 before the columns changed, a reading that
+swings by half between runs.
+
+The piles first rose the recipe's tower's 1.06 of a sphere's radius a sphere, as the
+stacks did, and with the spheres set off the axis that left gaps: a sphere did not
+reach the next but one. `cumulus_pulse_rise` (0.65) is that rise, at which it
+overlaps the next but one as far as the next; a column of full height then takes
+about 8 spheres. At 0.5 the towers are denser and fewer. The two repro presets now
+hold the new girth, taper and wander.
+
+## Shreds torn into strands: three tries, all removed
+
+Photographs of fractus show cloud drawn into thin fibres that curve and hook, with
+clear air between them. Ours read as clumps of dots: a shred is all thin, so the
+erosion shapes all of it, and the erosion's noise is the wisp table's round
+alligator cells. Three ways of reading the wisps' noise (the push of the edge and
+the erosion both) were tried on the shreds, judged by eye against the photographs,
+and none kept; the code holds none of them, and a shred is again a base's sphere
+whose noise is read in place.
+
+1. **A warp by curl noise.** The noise read where a flow of curl noise, the cross
+   of two of the billows' gradient noises' slopes, carried each place: 0.4 of its
+   400 m cells. Strands and hooks, but swirled every way alike, the look of any
+   warped noise and not of wind. Measured on a CPU copy of the flow: strength 1.0
+   on the whole (rms 1.2), its gradient's largest singular value 6.6 a cell
+   (median 6.3, 95th percentile 11.4), so the read place moves `sqrt(1 + (6.6
+   carry)^2)` times as fast as the point and strands are as much thinner than the
+   noise's cells. A cloud's own noise torn so combs a large cumulus's flanks into
+   hair at a carry of 0.15 to 0.4.
+2. **A warp by a wind.** A shear with height, rolls across the wind that all turn
+   one way, and a little of the curl noise. Strands leant and curled the wind's
+   way, but it was still a warp, and looked it: a warp takes whatever lines the
+   noise has, lying any way, and bends them, where the wind makes its lines, which
+   lie along it from the start.
+3. **The wind's stream coordinates.** A flow whose velocity is the cross of two
+   fields' slopes runs along the lines where both are level, so noise read by the
+   two fields' values is the same all along a line of the flow. The fields were
+   height and the way across the wind, each plus gradient noise of 400 m cells,
+   with a share of the point itself to end a strand and a factor that thinned the
+   strands under the noise's cells. Strands lay along the flow and bent together,
+   but many shreds came out as a smooth oval or a smear, and with eddies of 200 m
+   and strands 4 times thinner it looked no better.
+
+A limit all three share, whatever else was wrong with them: the finer erosion period's cells are 44 m and the first
+cascade's voxels 8 m, which hold a strand of about 16 m at the thinnest, so a
+shred a few tens of metres thick holds few strands near the camera and none
+further off, where the fill fades what a voxel cannot hold to the noise's mean.
+
+## The margin carried along a flow (prototype)
+
+Houdini's Cloud Wispy Noise makes no wisp pattern: it moves the density along a
+velocity field of curl noise with a wind added, in several iterations, masked by
+the distance from the cloud's surface
+(https://www.sidefx.com/docs/houdini/nodes/sop/cloudwispynoise.html). The three
+tries above all changed where a noise was read and left the cloud's own shape
+where it was; this moves the shape.
+
+The fill reads a cumulus's density where the flow carried the cloud from
+(`advected` in `shaders/modes/cloud_bricks.slang`): from the sample back through
+curl noise (`curl_flow`, the cross of two of the billows' gradient noises' slopes)
+of three octaves, in steps. Where `cumulus_advection_m` is more than none the
+wisps' push and the erosion are off (`scene.zig` hands the fill none of either), so
+the one slider sets the old look against the new.
+
+- The flow's share at a sample is one outside the nearest sphere and falls to none
+  `cumulus_advection_depth_m` under its surface, times the edge thinning the two
+  nearest spheres' parts give: a base and a shred whole, a tower by its age. What a
+  sphere holds deeper is not moved, so the bricks marked solid stay so.
+- The extinction is read at the sample's own height, not the carried one, or a
+  base's level bottom would wave.
+- The whole way a point is carried is held to `CARRY_MOST`, 1.2 times the carry
+  (below), and the spheres' bands for the bricks and lists (`wisped_band`) are
+  wider by that and the wind.
+- An octave whose cells a voxel does not hold carries nothing: whole from two
+  voxels a cell, none from one.
+
+Defaults, by eye on four views except the roughness: carry 150 m in two octaves
+(first 100 m in three; the user picked 200 m in three, then asked for less of the
+high frequency), coarsest eddies 200 m, 4 steps (first 8), depth 150 m, roughness
+0.79 (a Kolmogorov cascade's velocity falls
+by 2^(-1/3) an octave), wind none. Eddies of 400 m at roughness 0.5 in 4 steps bent
+a shred into smooth sheets with no fibres; 200 m at 0.8 draws curling filaments.
+A carry of 200 m draws more and longer filaments. 4 steps look much as 8 do. A wind
+of 300 m over 200 m smears whole clouds downwind, dense edges too, and reads as a
+stretched copy.
+
+What changes besides the shreds: with the erosion off a cloud's thinned margin is
+a whole veil again, so clouds read larger and softer, and a flank loses the
+erosion's grain for smooth swirls.
+
+### Its cost, and what cut it
+
+As first written the fill cost 44 to 81 ms a frame before and about 400 ms at a
+carry of 200 m in 8 steps (`bricks: fill` at 1600x900; a run varies by a third,
+and by twice when something else has the GPU, so only runs taken in turn compare).
+Steps of 1, 2, 4 and 8 at that carry cost 200 to 217, 214 to 217, 270 to 278 and
+391 to 430 ms, and a carry of 1 m in one step 46: about 150 ms was the wider
+bands, more bricks to fill and more spheres to a brick, and 25 ms a step the
+reads.
+
+- **The reach.** Each step's flow was held to one octave's 99th percentile, 2.9
+  times the flow's strength on the whole, so the bands were 580 m wider. Followed
+  on a CPU copy of the flow (`carry_stats.py`, 200 000 points), a point is carried
+  far less: the octaves do not add up and the eddies turn the way. At a carry of
+  one coarsest cell, as 200 m is, the way over the carry is 0.45 on the whole,
+  0.69 at the 90th percentile, 0.91 at the 99th, 1.10 at the 99.9th and 1.36 at
+  the most; at half a cell 0.51, 0.81, 1.12, 1.37 and 1.87; 4 steps and 8 agree to
+  0.02. The whole way is now held to 1.1 times the carry, which shortens one way
+  in a thousand at the default and one in a hundred at half a cell's carry, and
+  the bands are 220 m wider: 252 ms at 8 steps, 143 at 4.
+- **Samples no cloud can reach.** A sample farther from every sphere's band than
+  its share of the reach reads none and follows no flow: the picture is the same
+  to a grey level in 256, 195 to 212 ms at 8 steps and 120 at 4.
+- **One read an octave.** The curl noise is a table of its own
+  (`BillowTables.flow`, 17 MB) where it was the cross of two reads of the gradient
+  table: 120 to 163 ms at 8 steps, 94 to 134 at 4. Its lattices have their own
+  seeds, so the eddies lie elsewhere than in the first pictures.
+
+Taken in turn with another load on the GPU, three runs each: the old fill 134 to
+160 ms, a carry of 200 m in 4 steps 197 to 255, a carry of 100 m 118 to 152. So
+the default costs about half as much again as the fill it replaces, where it cost
+six times, and a carry of 100 m about what the push and the erosion did. What is
+left over the old fill is mostly the wider bands. The viewer ran 40 s with no
+device lost.
+
+### Two octaves
+
+Three octaves at a carry of 200 m read a little too fine, so the flow's octaves
+are a setting (`cumulus_advection_octaves`, three at most) and two the default:
+eddies of 200 and 100 m, without the 50 m ones. The octaves' strengths are shared
+out of their sum, so with one fewer the two left are each stronger, and a carry of
+150 m, 200 by (1 + 0.79) / (1 + 0.79 + 0.62), leaves them as strong as they were:
+on the CPU copy a point is carried 87 m on the whole, where three octaves at
+200 m carried it 90. The way over the carry is then 0.58 on the whole, 0.90 at the
+90th percentile, 1.21 at the 99th and 1.47 at the 99.9th, so `CARRY_MOST` is 1.2
+and the bands are 180 m wider, where they were 220.
+
+`bricks: fill` taken in turn on an idle GPU, three runs each: the old fill 65 to
+67 ms; three octaves at 200 m 117 to 154; two octaves at 150 m 78 to 92, a third
+more than the old fill. Three steps for four showed no gain past the noise (79 to
+105). Coarsest eddies of 250 m cost the same (79 to 94) and draw wide smooth
+ribbons, more than a little less fine. The viewer ran 40 s with no device lost.
+
+### Eddies stretched along the wind
+
+The user found the wisps too curvy: round eddies carry cloud around them into
+hooks and loops. `cumulus_advection_stretch` makes the eddies that many times as
+long along x, the wind's way, as across it. The noise is read at a place with its
+x divided by the stretch, and the flow across x divided by it too: for a flow that
+is the cross of two fields' slopes, reading both fields at `S x` gives
+`det(S) S^-T` times the flow there, which for `S = diag(1/s, 1, 1)` is the flow
+along x unchanged and that across it over `s`, and still neither gathers nor
+spreads. No point is carried farther than before, so the bands are as they were.
+
+By eye on the preset and a view across the wind: 1.5 (the default) draws shreds
+into streaks with gentle bends and few loops; 2 is straighter and begins to comb a
+large cloud's flank into level teeth; 3 reads as speed lines on the flanks. What
+did not help: a roughness of 0.5 and coarsest eddies of 300 m curl as much; 2
+steps for 4 curl as much and 1 step breaks the wisps into blobs; a carry of 100 m
+with eddies of 300 m curls less but leaves blobs with little wisp. The cost is
+unchanged. The viewer ran 40 s with no device lost.
+
+### Behind a toggle
+
+The user went back to the wisps' push and the erosion and kept this as an option:
+`cumulus_advection` (a checkbox, off) turns the flow on and those two off; the
+carry and the rest keep their values. Off renders as before the prototype, to two
+grey levels in 256.
+
+## Bodies of more, smaller spheres: what the 256 allow
+
+The user's reading of the bodies: vertical cylinders with sphere caps, where they
+should be many much smaller spheres, densely. With billows, wisps and erosion off
+a body shows about fifteen large spheres in a few stacked columns, each column's
+top a ball.
+
+- **More spheres a cloud.** `CLOUD_SPHERES_MAX` 512 renders, at 22.4 GB of the
+  card's 24.5 where 256 takes about 12, and `spheres: grow` 50 ms where it was 16
+  on the preset; 1024 fails to create its buffers. About 4 kB a sphere place more:
+  the pool's own buffers are 64 bytes a place, so the rest is what else is sized
+  by `clouds_max * cloud_spheres_max`, the sphere graph's cells, exchanges and
+  solutions foremost (`SphereGraph.zig`'s `places`). And at 512 the growth as it
+  stands makes more columns of the same build, not a finer body.
+- **The 256 shared out otherwise**, by the settings as they are: a base of 0.15
+  and lobes of 0.65 of the spheres, lobes 0.4 of their parents', leave the base a
+  few fat spheres; with columns thinner and cheaper too (girth 0.18, pulse size
+  0.25, rise 1) the body is thin fingers. Neither is kept.
+- **Why.** Halving a sphere's radius takes four times as many to cover the same
+  surface and eight to fill the same volume. A body's 170 or so spheres over four
+  thermals cover each dome once with spheres about 0.3 of its half width, and the
+  columns' are 0.23 already: the budget is spent. Smaller spheres all over need
+  the places, or a build that spends them on what shows: a few hidden cores under
+  a shell.
+
+### Why a body reads as columns: its pulses are starved
+
+At 256 a closer look at the preset's sky as bare spheres (billows, wisps, erosion
+and fractus off) sorts the clouds: the ones that read as cylinders with sphere caps
+are a wide level base with a few pulses standing apart on it, one or two to a
+thermal, each a pile with its top sphere bare; the ones that read as clouds are
+those whose pulses stand close enough to touch and make one heap.
+
+The growth asks for far more pulses than it gets. A thermal is to have as many as
+a surface of dimension 7/3 has parts of a pulse's mean size, 0.245 of its half
+width: 0.245^(-7/3), about 27. A pulse's column is about ten spheres whatever its
+size, as its spheres are a fixed share of its height. Of a cloud's 256 the base
+took up to 0.3 and the lobes were kept 0.4, which left the pulses about 77: eight
+columns over three to five thermals.
+
+Tested by the shares alone: with the lobes' share none the same sky's bare
+spheres are filled heaps, the pillars on a plate gone, with the base's share as it
+was; halving the base's too adds little and fattens the base's spheres. With the
+billows on the bodies are fuller domes with more relief. So `cumulus_lobe_spheres`
+is 0.15 where it was 0.4 (by eye between 0 and 0.15, which look alike; some lobes
+are kept for the caps): pulses have up to 0.55 of the spheres, about fourteen
+columns.
+
+`spheres: grow` and `bricks: fill` are unchanged past their noise (three runs
+taken in turn: grow 39 to 47 ms before, 39 to 41 after; fill 60 to 82 both). A
+frame's first growth is 115 to 190 ms either way. Twelve sky seeds rendered and
+the viewer ran 40 s with no device lost. `presets/nice-cumulus-shotp.zon` pins the
+old shares.
+
+What is left to be smarter with: in a heap a column's lower spheres are buried in
+its neighbours and the base, and still cost places.
+
+
+## Bumps of varied size: nubs from the billows alone
+
+The domes read as too regular because every bump of a scale is the same ball: the
+features table held one ball per lattice cell, all one size. `sky_billow_variety`
+gives each cell's ball its own size, in height and width alike, from a cell's own
+size up to `1 + variety` times it. As many are of a size or more as a surface of
+`Cumulus.surface_dimension` has parts of it (that size's power of minus 7/3), so a
+few stand out past the many small as nubs. The table stores the bump that stands
+highest at each texel (a power diagram of the feature points), scaled so that the
+largest ball is as high as one; the shader reads it as before, at no cost a frame.
+A change of the slider fills the table anew and uploads it.
+
+What was tried first: balls only smaller than a cell's own. A small ball leaves the
+gaps between cells open (24% of the field at zero for variety 0.6), and its rim
+there is a cliff, down which the finer scales are extruded as streaks. Balls only
+larger always meet their neighbours at a crease; their slopes are gentler than the
+table's of balls all alike (99th percentile 1.8 against 3.6 at variety 0.5, in
+shift per size).
+
+Two faults this showed, both there before it:
+
+- **The finest scale's depth** was taken from the coarse cells' range, which stood in
+  for its own cells' when the two tables' bumps were alike. Varied bumps narrow that
+  range (0.85 to 0.53), which deepened the finest scale 1.6 times, into spikes. It
+  is now taken from the detail table's first octave.
+- **`billow_reach`** took a scale to move the surface as far in as out, its amplitude
+  either way about the lean. A shift is the stretched noise about its mean over
+  twice the amplitude, and the mean is not a half (0.73 for bumps all alike, 0.47
+  at variety 1), so the surface reached past the band its bricks hold and was cut
+  along their faces: flat slabs on near clouds, plain with the wisps off. The reach
+  is now `2 mean - lean` in and `2 (1 - mean) + lean` out, each scale by its own
+  mean.
+
+Ruled out on the way: the 32 band probes (128 render the same), and the stretch's
+clip of the highest 2%.
+
+Left open: with the wisps on, a near cloud still shows a few flat facets at
+variety 0.25 to 0.5; none seen at 1 and 1.5. The default, 1, is by eye. Cost: the
+fill is within its run-to-run spread (54 to 64 ms across variety 0 to 1.5, two
+interleaved runs).
+
+`presets/billow-ball.zon` shows the billows on lone spheres: the `recipe` shapes
+with `sky_far_spheres` 1 and `sky_far_m` 0, so that each cloud grows its first
+sphere alone.
+
+## Against Houdini's Cloud Billowy Noise and photographs
+
+Houdini's node displaces the cloud's surface along its normal in iterations, each
+of smaller elements and a third or so of the amplitude before it, with a fractal
+noise that may be distorted or mixed with Worley cells; it can scale an iteration by
+the noise accumulated before it (Deepen Valleys) and fade the displacement by the
+normal's angle to an up vector. Ours is the same iteration, read as distances and
+not on voxels, with rounded cells for the noise.
+
+What made ours read as fur, on a lone sphere seen from 1.5 km: `sky_billow_detail`
+at 1 gave the finest scale's half and quarter size bumps the depth of its own, two
+and four times as steep. At 0.5, where a bump half the size is half as deep, the
+sphere is a cauliflower; that is the default now. A sphere seen from 10 km shows
+none of this, its voxels being too coarse, which misled the first comparisons.
+
+Two sliders taken from the node, both left at none:
+
+- `sky_billow_valleys`: a scale keeps of its shift what the coarser scales' height
+  there is, whole on a crest and none in a trough. On the sphere it smooths more
+  than it sharpens.
+- `sky_billow_underside`: the billows fade the further down the sphere's surface
+  faces, to none straight down, which leaves a smooth underside as photographs
+  of mediocris have. It changes little on a cumulus, whose base is its own part.
+
+`sky_billow_falloff` at Houdini's 0.35 leaves large smooth lobes with little on
+them; 0.5 stays.
+
+## The sphere pool sized by the sky
+
+The pool's buffers and the sphere light's cells were sized for 96 by 96 clouds
+whatever the sky: 12.3 GB on the GPU for the lone spheres as for the whole sky.
+`sky_side_room` is the widest sky the renderer has room for, read when it starts;
+the pool holds that many clouds squared. With 4 a side a render and the viewer hold
+4.3 GB, with 24 a side 4.8 GB; what is left is not broken down. `sky_side` past the
+room is held to it.
+
+## Houdini's cloud noise in the folds' place
+
+Houdini's Cloud Noise is "a custom noise fractal that distorts the noise with each
+fractal iteration", with rounded Worley cells mixed in at will. Its code is not
+public. What its pages show: a slice at a distortion of one is broad bright patches
+between thin dark creases, and a cloud displaced by it (the cloud modelling guide's
+pictures) is covered in round puffs of mixed sizes with sharp creases, on a shape
+that is itself hundreds of small spheres.
+
+`sky_billow_fractal` reads such a fractal where the noise is not rounded cells
+(`sky_billow_cells`), in place of the folded gradient noise: three octaves of
+gradient noise, each read uphill of the octaves before by `sky_billow_distortion`
+of their slopes, in their own cells, at their gain. The high ground spreads and the
+low is squeezed to creases.
+
+The distortion's unit is ours, not Houdini's. A reading first folds over itself
+where the move times the noise's curvature passes one: the sharpest crest of
+improved gradient noise curves by 13.1 a cell squared, one point in a thousand by
+10.5, so from a distortion of 0.076. At 0.25 to 0.4 a slice looks as Houdini's
+picture of one does; at 1 it is ripples. The default, 0.3, is by eye.
+
+Two tries failed before it looked like billows:
+
+- **Baked into a table** (129 texels a side, 16 to the coarsest cell), the creases,
+  thinner than a texel, were blurred away: smooth lobes with no puffs. It is worked
+  in the shader now, three reads of the gradient table a scale, as the folds take.
+- **Read off the surface** (`sky_billow_rest`, Houdini's Rest Position Bias, since
+  removed). Read between the sample and the surface, the fractal gave the round
+  puffs of Houdini's pictures, and pieces that parted from the cloud, which its page
+  warns of: a surface that overhangs can pinch off, and no one sample can tell.
+
+Off by default; `presets/billow-ball-houdini.zon` shows it on the lone spheres.
+
+## The surface as a height over the sphere
+
+Loose pieces hung beside the clouds with our own noise too, at depth 0.5. A scale
+sought each sample's nearest point on the surface before it by one step along that
+surface's slope, and took whichever of that and the point straight under was
+nearer; neighbouring samples then stood on different points, and a bump's tip could
+be cut from its foot. Three steps toward the nearest point left the same piece.
+
+`displaced_distance` now makes the surface a height over the sphere, one for each
+way out of its centre: a sample is inside where it is lower than the surface over
+its foot on the sphere, so that all of a cloud hangs together whatever the
+settings. A scale still pushes along the normal the scales before left, which
+leans downhill of them: over a foot stands what was pushed from uphill of it, by
+the push times the slope, as high as the push along that leaning normal. No
+overhangs, and five reads a sample where there were six.
+
+What it shows on a sphere five times as large (2 km across its unit, so that the
+finest billows are twenty voxels wide): at depth 0.3 our cells are cauliflower and
+the fractal sharp-crested puffs; at depth 0.5 both stand out as fins and spikes, a
+height that deep being taller than its billows are wide. No loose piece in any of
+ten renders, the cumulus sky's among them.
+
+On one such sphere alone (`presets/billow-ball.zon`: a sky of one tile, all of it
+covered), across depths: our cells are fins at 0.5, a little spiky at 0.3, clean
+cauliflower at 0.2 and gentle at 0.15; the fractal is spiky at 0.3, sharp-crested
+at 0.2 and round folded lobes at 0.15. The default depth is 0.2, and
+`presets/billow-ball-houdini.zon` pins 0.15, both by eye.
+
+At a distortion of 0.3 the fractal's lobes are crossed by lines, the creases its
+readings leave where they fold over themselves. They thin as the distortion
+falls: fewer at 0.2, none through the lobes at 0.12, where creases still part one
+lobe from the next, and smooth lumps at 0.076 and below. The default is 0.12, by
+eye.
+
+Its billows were coarser than our cells': its coarsest octave's cells were 1.3
+times the rounded cells' size, and each octave 0.45 of the one before. The
+coarsest's cells are now the rounded cells' size, and `sky_billow_roughness` is
+each octave's strength of the one before: 0.6 comes nearest our cells' fineness,
+0.75 and up go pointed. Smaller billows are steeper at a depth, so the preset's
+depth is 0.115, the 0.15 that was best less by that 1.3. Both by eye.
+
+## The billows' depth
+
+The coarsest scale moved the surface 0.3 recipe units either way at most, a fixed
+number: 0.6 from trough to crest on billows 1.3 across, and every finer scale as
+steep or steeper. `sky_billow_depth` is that number now, 0.15 by eye: on the lone
+sphere 0.2 is still cauliflower, 0.14 gentle swells and 0.1 nearly the ball.
+
+What follows the depth besides the steepness: a cumulus's towers lean their
+billows out by a share of it and its base's fringe is twice it, so at half the
+depth and the same lean a cloud is thinner and gaps open between its towers.
+`sky_billow_lean` at 1 gives the towers back the bulk they had at 0.5 of twice the
+depth. The fill has less to fill: 44 and 47 ms against 80 and 76 ms, two
+interleaved runs on a sky 24 clouds a side.
+
+The user then tried depth 0.3 with lean 1, and settled on depth 0.5 with lean 0.5
+as the defaults; the billow sliders show for every sky shape, the lone spheres'
+too. At depth 0.3 and lean 1 a tower's spheres
+stand out by about 0.7 of their unit on the whole, and a near cumulus's towers
+merge into fat blocks with flat sides. That is their shape and no cut: bands half
+a unit wider either way render the same but for 2% of the pixels.
+
+## A base's billows sized to its spheres
+
+A cumulus's tower, turret, lobe and shred spheres read billows sized to their own
+radius; its base's read them sized to the cloud's recipe unit, though a base's rows
+are of spheres `flat` as large, smaller in a narrow footprint. There a deep billow
+stood as tall as the base spheres themselves: in `presets/billow-blowup.zon`, from a
+depth of about 0.3 the base swelled over the body and its edges went to flat walls
+and straight creases, which other clouds, of rows nearer the recipe's size, did not
+show. A base's billows and wisps are now `flat` times the recipe unit, as large
+beside its spheres as the recipe's beside its rows. At 0.45 and 0.6 that cloud keeps
+its shape; at the default 0.2 the bases of cumulus-test are a little leaner, being
+of smaller billows.
+
+With the base's billows smaller, the user judged 0.45 the depth that suits the
+mediocris, where on the lone sphere five times the recipe's they had judged 0.2.
+
+## Billow depth falls with a sphere's size
+
+Billows were as deep beside every sphere's own size: a large sphere's as steep as a
+small one's. The user's two picks say they should not be. The spheres of the sky's
+clouds over 1.5 km wide have a median radius of 50 m (cumulus-test, 48 a side: 10th
+to 90th percentile of all spheres 11 to 84 m, the largest 346 m), their billows'
+unit 0.9 of that; the lone sphere's radius is 1890 m and its unit 2000 m. 0.45 at a
+unit of 45 m and 0.2 at one of 2000 m make the depth, of the unit, fall as the
+unit's power of minus ln(0.45 / 0.2) / ln(2000 / 45) = 0.22: the depth itself grows
+as the size's 0.78th power.
+
+`sky_billow_depth` is now the depth at billows of `sky_billow_depth_size_m`, 45 m,
+and a sphere's is `(unit / 45 m)^-sky_billow_depth_falloff` times that
+(`billow_deepening` in clouds/sphere_billows.slang). Over the sky's spheres that
+ranges from 1.4 times at 10 m to 0.65 times at 300 m. The lone sphere five times
+the recipe's renders as it did at a depth of 0.2, and cumulus-test about as it did
+at 0.45. For comparison, a surface of fractal dimension 7/3, the cumulus surface's
+(`Cumulus.surface_dimension`), has bumps as deep as their size's power of 3 - 7/3 =
+2/3, a falloff of 1/3; the user's picks give 0.22.
+
+The lone-sphere preset no longer pins a depth: at the recipe's size it reads 0.28.
+The Houdini-style preset's 0.115, picked on the large sphere, is 0.26 now.
+
+## One cascade of bricks filled a frame
+
+The fill was 65 of the 100 ms of a cumulus-test frame (48 a side, 1920x1080, 4090).
+With `bricks_fill = .one_cascade`, the default, a frame makes one cascade's bricks
+in turn, and the others keep their bricks, their slots of the pool and their
+boxes. A slot is now its brick's while the brick's table word names it; a frame
+gives up the slots of the cascade it makes, and those of bricks that came out all
+air, onto a stack that its claims take from first.
+
+A cascade made alone may not leave out the bricks the cascade before covers: that
+cascade may move off them before this one is made again, and a point there would
+read air. So it fills them too, and lists the spheres there. On cumulus-test that
+takes 261,341 claims where leaving them out took 216,390, and the lists 5.9 M words
+where they took 3.2 M; the lists' room went from 4,194,304 words to 8,388,608.
+
+The claims fall very unevenly over the cascades, so the frames do too:
+
+| cascade | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| bricks claimed | 123,445 | 55,072 | 31,902 | 26,486 | 15,589 | 6,027 | 2,820 |
+
+A frame that makes cascade 0 claims 57% of the bricks a frame that made every
+cascade claimed; the mean over seven frames is 17%. A still camera renders as every cascade
+filled does (48 pixels of 1920x1080 differ by more than 8 of 255). Flying 4.8 km
+over 9 frames, 600 m a frame, the last frame shows no holes and matches every
+cascade filled at the same camera; the kept cascades lag the clouds and camera by up
+to seven frames.
+
+A brick out of view is filled with `detail.x` scales of billows; a kept cascade's
+bricks that came into view stayed so until their cascade's turn, and the view lagged
+behind in detail. Now `review_bricks` gives those bricks back to the fill in the same
+frame: each slot records the scales its brick was filled with, and a brick of a kept
+cascade that is now to be read with more is filled again. A brick under the cascade
+before counts as out of view, as no ray reads it. Turning the camera 30 degrees a
+frame with the cascades about the camera, it refills 1,600 to 2,400 bricks a frame,
+and the fourth frame matches every cascade filled (mean difference 0.005 of 255,
+against 0.17 without it).
+
+With the cascades about the view, the same turn leaves the kept cascades' boxes over
+where the camera looked, and the new view reads the coarse cascades only: far
+blurrier than any billows left out.
+
+So a frame now first makes every cascade whose box is wanted elsewhere than it lies,
+the boxes all placed where they are wanted, each inside the next one's wanted box;
+only where none moved does it make one cascade in turn. The cascades made are a bit
+mask (`refresh.x`). The 120-degree turn over four frames then fills 224,024,
+127,415, 124,194 and 160,052 bricks and its last frame matches every cascade filled
+(mean difference 0.004 of 255). Turning 3 degrees a frame for 20 frames fills 8,248
+to 173,812 bricks a frame, 64,850 on average, where filling every cascade at the
+last view fills 105,201 (that fill leaves out the bricks under the cascade before);
+the last frame matches it (0.002 of 255).
+
+## Filling fewer bricks, and filling them faster
+
+The fill is all density: with the density left at zero it takes 1 to 3 ms of 50.
+Timed one process, many identical jobs, the fastest of each part left out in turn
+(cumulus-test, every brick, 216,390 bricks): the base's draws 20 ms, the billows 15
+ms (the read uphill of the coarser scales 4 of them), the base's wisps 10 ms; the
+erosion, the wisps' push and the extinction under 1 ms each; all of those out, 15 ms.
+
+The base's draws loop over every base sphere of the cloud at every sample, and
+depend on the sample's x and z alone. A thread now runs its samples along y and
+reads the draws once for them: 47.9 to 37.1 ms, the image the same (2 of 255 at
+most). With that, the billows are 13 ms and the base's wisps 5.
+
+Clouds move slowly, so the bricks are now kept from frame to frame (`bricks_fill =
+.slabs`). A frame fills only:
+
+- the bricks a cascade's box moved onto: the box keeps the bricks it still covers,
+  its table moved with it (`keep_bricks`, `shift_bricks`);
+- those that came into view (`review_bricks`);
+- a slab of each cascade, the bricks whose place along z in the bench frame falls in
+  one of `bricks_slabs` (8) shares of the cascade's side, so that every brick is made
+  anew every 8 frames.
+
+With the camera still, a frame fills 24,065 bricks where every brick is 261,341:
+the fill 7.3 ms, the mark 1.8 and the claim 1.5, where every brick took 37 ms to
+fill. Flying 600 m a frame it fills 22,000 to 56,000 bricks a frame; turning 30
+degrees a frame, 39,000 to 84,000; turning 3, 15,000 to 45,000, 30,000 on average.
+The last frames match every brick filled (mean differences 0.003 to 0.032 of 255).
+The flight's are largest: the sky gives a cloud fewer spheres the farther it lies
+(`sky_near_m`, `sky_far_m`), and a kept brick holds a cloud as it was where the
+camera was when the brick was filled, until its slab comes round.
+
+## The network fitted to cumulus, and its light in coarse bricks
+
+The built-in weights were fitted to the skies of spheres alone. On cumulus their sun
+came out dark and their sky bright and less blue, so the clouds read darker and greyer
+the further they lay. They are now fitted again with the walks' reads, to 400 cumulus
+scenes (`scenes.py` on nice-cumulus-shot with the cumulus settings at their defaults,
+half low sun and half backlit, 8,192 points and 2,048 paths each) and the 300 skies of
+spheres of `train_l`, and scored on 16 cumulus scenes and on the skies of spheres held
+out. Errors as `train.py` prints them, absolute over the truth's sum, with the log2
+mean of the ratio:
+
+| weights | cumulus sun | cumulus sky | spheres' sun | spheres' sky |
+| --- | --- | --- | --- | --- |
+| noise of the paths alone | 0.070 | | 0.043 | |
+| before, spheres alone | 0.165 (-0.13) | 0.067 (+0.08) | 0.144 (+0.02) | 0.061 (+0.05) |
+| cumulus alone | 0.111 (+0.01) | 0.045 (+0.00) | 0.469 (-1.26) | 0.175 (-0.18) |
+| cumulus and spheres, built in | 0.115 (+0.01) | 0.047 (+0.00) | 0.149 (+0.00) | 0.063 (+0.06) |
+
+Weights fitted to cumulus alone fail on the skies of spheres, whose densities lie
+about 0.3 to 1 of the medium's where a cumulus's lie about 0.035. At the
+nice-cumulus-shot view, the brightness of each cascade's clouds over the
+reference's, and their blue over red over the reference's:
+
+| cascade | before | built in |
+| --- | --- | --- |
+| 0 | 0.93, 1.05 | 1.01, 1.00 |
+| 1 | 0.88, 1.10 | 0.97, 1.03 |
+| 2 | 1.02, 1.03 | 1.09, 0.97 |
+| 3 | 0.94, 1.09 | 0.98, 1.04 |
+
+What remains is the light's own loss in coarse bricks. With the first cascade's bricks
+made 2 to 16 times wider, the same view of billow-ball reads its cloud from ever
+coarser bricks:
+
+| brick edge | network, ways | network, walks | paths at the 27 nodes |
+| --- | --- | --- | --- |
+| x1 | 0.87 | 0.91 | 0.98 |
+| x2 | 0.79 | 0.87 | 0.96 |
+| x4 | 0.78 | 0.84 | 0.91 |
+| x8 | 0.62 | 0.67 | 0.87 |
+| x16 | 0.43 | 0.47 | 0.68 |
+
+The density coarsens with the bricks, so even the paths' column falls. At points
+drawn in those coarse bricks the network, given walks, is within 0.93 to 0.98 of the
+paths at every width: its fault is not its value at a point but that it runs only at
+the bricks' corners, eight voxels apart, with the light between them interpolated,
+where the paths light all 27 nodes. The sun's light falls off within a transport mean
+free path of a lit surface, faster than the sky's, so as the corners fall further
+from it the cloud darkens and the sky's colour takes over. Ways in place of walks
+cost 4 to 5% more.
+
+## Two fixes for the coarse-brick light loss, prototyped
+
+Two settings, both off by default:
+
+- `light_network_every_node_from`: the first cascade whose bricks the network lights at
+  all 27 nodes instead of only the 8 corners.
+- `light_network_falloff = .sun_depth`: each node also stores its transport sun depth
+  and how fast the network says its scattered sun falls with that depth. The rate is
+  carried through the MLP as a forward-mode derivative of output 0 with respect to
+  input 0. The march carries each of the 8 surrounding nodes' light to its own step's
+  depth. Uncapped, the carry made white hot spots, so the result is now capped at the
+  brightest of the 8 nodes.
+
+Brightness against the reference, then blue/red against the reference's:
+
+| View | Corners | Every node | Falloff | Both |
+| --- | --- | --- | --- | --- |
+| nice-cumulus ×1, c1 | 0.968 / 1.029 | 1.031 / 0.993 | 0.967 / 1.030 | 1.014 / 1.002 |
+| nice-cumulus ×1, c3 | 0.978 / 1.039 | 1.034 / 0.975 | 0.985 / 1.032 | 1.014 / 0.996 |
+| nice-cumulus ×4, c0 | 0.919 / 1.002 | 1.001 / 0.956 | 0.912 / 1.006 | 0.975 / 0.970 |
+| billow-ball ×4 | 0.747 / 1.087 | 0.855 / 1.040 | 0.781 / 1.071 | 0.797 / 1.064 |
+| billow-ball ×16 | 0.503 / 1.339 | 0.476 / 1.372 | 0.432 / 1.472 | 0.442 / 1.436 |
+
+At ×8 and ×16 the billow-ball's density itself blurs, and neither fix helps.
+
+Cost on nice-cumulus at 1920×1080, from single runs:
+
+| Setting | `network: share` |
+| --- | --- |
+| Corners only | 0.2 ms |
+| Every node from cascade 3 | 7.6 ms |
+| Every node from cascade 1 | 13 ms |
+| Every node in every cascade | 18 ms |
+
+The extra nodes run inside `share_nodes`, in groups of 27 threads that leave a warp
+partly idle. Listing them in the node list would be cheaper. The falloff's march cost
+was not measurable.
+
+### Marched reads for the nodes that are not corners
+
+`light_network_node_reads` sets what a non-corner node reads along each of the 26
+directions:
+- `.marched`: an exact walk to its own brick's side, then the ways blended between that
+  side's corners.
+- `.marched_past`: an exact walk to the far side of the 3×3×3 block of bricks around its
+  own, then the ways of the brick it leaves.
+
+Billow-ball brightness against the reference, with every node lit:
+
+| Brick edge | Averaged | Marched | Marched past | Exact walks | Path-traced floor |
+| --- | --- | --- | --- | --- | --- |
+| ×4 | 0.855 | 0.862 | 0.846 | 0.859 | 0.908 |
+| ×8 | 0.642 | 0.757 | 0.842 | 0.839 | 0.864 |
+| ×16 | 0.476 | 0.550 | 0.711 | 0.709 | 0.698 |
+
+Marched past matches full walks. `.marched` falls short because 18 of the 19 nodes lie on
+a face or an edge, so in the outward directions they march nothing.
+
+On nice-cumulus, exact reads at every node come out 2–8% bright and warm: blue/red
+0.89–0.95, against corners-only 1.00–1.04. Every node with the falloff stays closest
+there (0.98–1.02).
+
+Cost of `network: share` at 1920×1080 on nice-cumulus:
+
+| Setting | ms |
+| --- | --- |
+| Marched, every cascade | 23 |
+| Marched past, every cascade | 49 |
+| Marched past, from cascade 3 | 27 |
+
+Each quarter-mean-free-path part of a walk marches towards the sun for its own sun
+depth, and that dominates the cost.
+
+### Cheaper marched reads
+
+Two changes:
+
+- **The 19 nodes between corners run from the node list.** `list_nodes` lists them after
+  the corners in a cascade lit at every node, and `network_light_nodes` lights both in
+  one dispatch instead of inside `share_nodes`. Same image (billow-ball ×4, marched past:
+  equal means, largest pixel difference 0.2% of the mean).
+- **`light_network_walk_sun`** sets how a walk takes the sun's depth at each part:
+  - `.each_part`: its own march to the brick's sun plane, as before.
+  - `.twice_a_brick`: marches at a brick stretch's quarters, a line through them for
+    the parts.
+  - `.brick_mean`: the brick's mean density to its sun plane, as the ways take it.
+  
+  Past the plane, all three read the cached sun rays.
+
+`network: nodes` at 1920×1080 on nice-cumulus, every cascade lit at every node
+(corners only: 0.7 ms):
+
+| Reads | Sun at each part | Twice a brick | Brick mean |
+| --- | --- | --- | --- |
+| Marched | 18.1 | | 8.7 |
+| Marched past | 34.5 | 22.3 | 11.8 |
+| Marched past, from cascade 3 | | 11.3 | 6.8 |
+
+The node list alone took marched from 23 to 18 ms, and marched past from 49 to 35.
+
+Billow-ball brightness against the reference, marched past:
+
+| Brick edge | Corners only | Sun at each part | Twice a brick | Brick mean |
+| --- | --- | --- | --- | --- |
+| ×1 | 0.868 | 0.930 | 0.929 | 0.895 |
+| ×4 | 0.747 | 0.846 | 0.834 | 0.748 |
+| ×8 | 0.680 | 0.842 | 0.806 | 0.689 |
+| ×16 | 0.503 | 0.711 | 0.677 | 0.771 |
+
+- **Twice a brick** keeps nearly all of the gain, and looks the same as the sun at each
+  part on both scenes.
+- **The brick mean** gives most of the gain back at ×4 and ×8, and comes out grayer. Its
+  ×16 figure is high, but it is no closer to the reference to look at.
+- On nice-cumulus all three stay bright and warm, as marched past was before (cascade 1:
+  1.04, 1.04 and 1.00).
+
+With the sun's cost gone, most of what is left is the walk along the 26 directions itself.
+
+## Cheaper reads than 26 directions, fitted offline
+
+Asked: 26 directions cost too much to read at every node; find reads that are much
+cheaper and as good. The samples already store raw reads about each point (the depth
+along 26 directions to six radii and to the end, the density at those taps, the sun's
+depth at 14 by 6 of them), so candidate sets were emulated from those and fitted without
+new renders. One network for sun and sky, 3×64 unless noted, 300 `cu3` scenes, scored on
+the 32 held out; error over the truth's sum, the paths' noise alone leaving 0.070 of the
+sun's.
+
+| Reads beside the point's own | Inputs | Sun | Sky |
+| --- | --- | --- | --- |
+| none | 7 | 0.199 | 0.105 |
+| 26 directions, the ways (what the bench runs) | 59 | 0.133 | 0.054 |
+| 26 directions, exact walks | 59 | 0.115 | 0.046 |
+| 14 directions, exact walks | 35 | 0.117 | 0.050 |
+| 6 axis directions, exact walks | 19 | 0.149 | 0.058 |
+| 6 cones through blurred density, to 16 mean free paths | 19 | 0.144 | 0.058 |
+| density at 26 × 6 taps with the sun's depth at 14 × 6 | 247 | 0.137 | 0.069 |
+| shell means, to 16 mean free paths | 79 | 0.141 | 0.073 |
+| shell means, with the whole depths' mean | 29 | 0.131 | 0.059 |
+| shell means and gradients, with the whole depths' | 83 | 0.123 | 0.055 |
+| shell means, the whole depths' mean, 6 axis walks | 41 | 0.122 | 0.050 |
+| shell means and gradients, the whole depths', 6 axis walks | 95 | 0.119 | 0.049 |
+
+A shell mean is, per radius, the mean over directions of the density, of the sun's
+transmittance and of their product in the shell out to that radius: what a blurred copy
+of each field at that scale would give in one read. A gradient is the same fields' first
+moment over directions.
+
+- 14 exact directions lose almost nothing to 26.
+- Reads within 16 mean free paths lose the sky. The whole depths' mean over directions
+  wins it back, and with gradients the shell means beat the ways.
+- Shell means with 6 axis walks come within 0.007 of 26 exact walks, in 41 inputs.
+- A 2×32 network costs a quarter of 3×64 a point and loses 0.004 to 0.008 on each set
+  (26 exact walks: 0.123 and 0.049).
+
+What the emulation leaves open: shells are means over 26 lines, not the box means a
+pyramid of blurred fields holds; and the whole depths' mean was taken from the 26 walks,
+where a pyramid would give it from scales past 16 mean free paths. Samples with the
+pyramid's own reads would settle both. The script is not in the tree.
+
+## MRPNN-style reads, and light towards the view
+
+Asked: try MRPNN's way of reading the cloud for the sun, with the network giving the
+view-dependent light itself, and check it holds on much larger clouds.
+
+**New samples** (`cu4`: 200 training and 24 held-out scenes as before; `cu4L`: 159 and 16
+with clouds drawn three times larger, `scenes.py --sizes 3`). Beside the old reads, each
+point now holds:
+
+- **The stencil.** 10 levels, each's taps twice as far out as the last's from 0.5
+  transport mean free paths. At each level, 14 taps along the axes and the cube's
+  diagonals of a frame turned with the sun as y and the view's part across it as x.
+  Per tap, the mean density and the mean sun transmittance through the rescaled medium
+  over a box as wide as the tap lies far: what a mip pyramid would give in one read.
+- **The view's light.** Paths on from the point as the reference's go on from a view's
+  first collision: the sun past the point's single scatter, and the sky.
+
+`network: points` takes about 150 ms a scene of 32,768 points.
+
+Errors on the held-out scenes, over the truth's sum (paths' noise alone leaves 0.072 of
+the sun towards the view and 0.074 of its fluence); 3×64 unless noted, one network a
+target:
+
+| Reads beside the point's own | Inputs | Sun to view, normal | large | Sky to view, normal | large |
+| --- | --- | --- | --- | --- | --- |
+| the view's angle only | 9 | 0.327 | 0.325 | 0.190 | 0.162 |
+| 26 walked directions | 61 | 0.232 | 0.225 | 0.119 | 0.113 |
+| 14 walked directions | 37 | 0.232 | 0.231 | 0.120 | 0.116 |
+| the stencil | 289 | 0.162 | 0.164 | 0.088 | 0.081 |
+| the stencil, its density only | 153 | 0.190 | 0.194 | | |
+| the stencil, its sun transmittance only | 153 | 0.174 | 0.177 | | |
+| the stencil and per direction its phase | 303 | 0.150 | 0.137 | | |
+| those and the whole depths' mean | 307 | 0.146 | 0.136 | | |
+| the same without the three finest levels | 223 | 0.147 | 0.139 | | |
+| the same without the three coarsest levels | 223 | 0.167 | 0.157 | | |
+| the stencil, phase and whole depths, 2×32 | 307 | 0.164 | 0.156 | | |
+| the stencil, phase and whole depths, 3×128 | 307 | 0.142 | 0.128 | | |
+
+The sun's fluence, the nodes' light today: none 0.197 and 0.205, 26 walked directions
+0.114 and 0.111, the stencil 0.094 and 0.091.
+
+- **The stencil beats 26 walked directions on every target, and holds on clouds three
+  times larger.** The walks and the ways are fluence reads in the bench's frame; the
+  stencil turns with the sun and the view.
+- **Both fields count.** Density alone or transmittance alone loses half the gain.
+- **The coarse levels matter and the fine ones barely.** 7 levels from the fourth on
+  lose 0.001 to 0.003.
+- **The phase per direction**, a function of the view's angle alone with one phase,
+  helps most on large clouds.
+
+Not yet known: whether reads a real pyramid gives (aligned boxes, trilinear between
+them) serve as well as these boxes about each tap; what the stencil costs per pixel; and
+what the per-pixel network's light looks like in the bench.
+
+**Sampling on other hosts.** `EARTH_GPU` (native/src/gpu.cpp) picks a host's GPU by its
+index in the Vulkan driver's list. A build with `-Dtarget=x86_64-linux-gnu.2.28
+-Dcpu=x86_64_v3 --prefix DIR`, the environment's SDL3, libstdc++, libgcc_s, libiconv and
+Vulkan loader copied into DIR/lib, and the worktree's `LUT`, `textures` and `presets`
+renders samples on a host without pixi. Of three processes started at once on one host,
+one first scene's samples came out empty, likely the shared shader cache being written
+by all three.
+
+## The view network in the bench
+
+`light = .view_network` (docs/outlines/20261204-view-network.md). The march takes the sun's
+single scatter exactly at every step, its depth towards the sun from the bricks' sun
+depths. The network gives the rest of the light at `view_network_points` points along
+the view, where its opacity crosses even shares of it, one draw a pixel and frame.
+
+**The stencil from a pyramid.** Each frame, per cascade, a grid of its bricks' mean
+density and mean sun's beam: each slot's beam is taken at its eighths' middles, walked
+to its sun plane, and a brick without a slot takes the shadows on the air's. The cells a
+finer cascade covers are taken from it, and each grid is halved down to one cell, all
+in one rg16f atlas (`bricks: pyramid`, 0.7 ms). A box narrower than a brick of its tap's
+cascade reads the tap itself, its beam walked to the sun. On a held-out scene these
+reads correlate with the boxes' means at 0.95–1.00 for density and 0.95–1.00 for the beam
+at levels 0–8 (0.89 at the coarsest).
+
+The shadows on the air alone, 16 places along the sun a line, cost the fit 0.03 of the
+sun's error (0.196 against 0.168 with the boxes' beams on the same points).
+
+**The fit.** 359 scenes drawn where the view first collides (`--samples-collide`,
+`cu6`: 200 of cumulus as before, 159 three times larger), one network 3×64 from 303 reads
+to the sun past the single scatter and the sky over the bare sky's mean
+(`train_view.py`; built in as `src/render/clouds/view_network.f32`). Held out:
+
+| | Sun | Noise | Sky |
+| --- | --- | --- | --- |
+| cumulus, 24 scenes | 0.160 | 0.069 | 0.089 |
+| three times larger, 16 | 0.145 | 0.065 | 0.081 |
+
+**In the bench**, 960×540 at 32 frames against the path-traced reference at 512, the
+error of the clouds' luminance over its sum:
+
+| Scene | Light network | View network |
+| --- | --- | --- |
+| cu4_held_005 | 0.032 (+0.002) | 0.027 (−0.003) |
+| cu4_held_002 | 0.042 (+0.027) | 0.031 (−0.002) |
+| cu4L_held_002 | 0.101 (−0.036) | 0.100 (+0.008) |
+| cu4L_held_005 | 0.027 (−0.005) | 0.027 (−0.001) |
+
+The light network here is its default: the ways, corners only. Most of what is left is
+the reference's own noise. The view network keeps the billows' shading sharper, and
+does not brighten the far bank of cloud as the light network does.
+
+**Cost**, 1920×1080 on cu4_held_005: the march is 11.3 ms with one point, 18.5 with two
+and 33.6 with four, against the light network's 3 ms march and its passes (about 5 ms).
+About 4 ms of it is the single scatter, and 7.5 ms each point.
+
+## How dense the cumulus come out
+
+Measured along view rays from 20 held-out skies by a diagnostic sampler (not kept),
+each ray tagged by the cloud type of the nearest sphere where it enters cloud; the
+model's own extinction (`cumulus_extinction` at the point for its nearest sphere) beside
+what the bricks hold.
+
+Extinction at the points where views first hit: median 0.017 /m (mean free path 60 m).
+Past entry, median along the view (the densest tenth in brackets):
+
+| Depth | 20 m | 50 m | 100 m | 200 m | 300 m |
+| --- | --- | --- | --- | --- | --- |
+| mediocris | 0.006 (0.09) | 0.021 (0.12) | 0.036 (0.13) | 0.043 (0.13) | 0.044 (0.13) |
+| humilis | 0.002 (0.02) | 0.005 (0.04) | 0.010 (0.05) | 0.017 (0.06) | 0.017 (0.05) |
+| fractus shreds | 0 | 0.001 | 0.002 | 0.003 | 0.002 |
+
+Real cumulus hold 0.03–0.3 /m, typically 0.05–0.1; fractus 0.01–0.05.
+
+What the bricks hold over the model's own value at the same point, inside cloud
+(median), with the wisps (`cumulus_wisp_depth_m = 0`) and the billows
+(`sky_billow_depth = 0`) taken out in turn, ten skies:
+
+| Depth | | 20 m | 50 m | 100 m | 150 m | 200 m |
+| --- | --- | --- | --- | --- | --- | --- |
+| humilis | as made | 0.15 | 0.31 | 0.46 | 0.57 | 0.61 |
+| | no wisps | 0.15 | 0.35 | 0.47 | 0.56 | 0.70 |
+| | no billows | 0.41 | 0.91 | 0.97 | 0.96 | 0.94 |
+| mediocris | as made | 0.13 | 0.42 | 0.73 | 0.90 | 0.97 |
+| | no billows | 0.26 | 0.82 | 0.98 | 0.99 | 0.99 |
+| fractus | as made | 0.03 | 0.11 | 0.23 | 0.27 | 0.27 |
+| | neither | 0.10 | 0.50 | 0.33 | 0.12 | 0.12 |
+
+- The billows take most of it: a cloud's density follows its distance to the billowed
+  surface, so their troughs thin it 100–200 m in, half of a humilis's whole depth.
+  The wisps take a tenth at most.
+- The first 20–30 m are the surface's fade either way.
+- A fractus shred is thin three ways: its 30 m mixing length leaves the model itself
+  at about 0.01 /m, the billows halve that, and a shred of 45–90 m is mostly fade.
+
+### Denser small clouds
+
+Three settings, now the defaults: `cumulus_fringe = .sphere` (a base sphere's fade is
+its own coarsest billows' trough to crest, not a recipe-sized cloud's), `cumulus_density_fade
+= .outside` (the profile's density at the billowed surface, none half a fade out, where
+`.centred` took it from half a fade in), `cumulus_fractus_mixing_m = 120` (was 30, about
+a shred's width). The old behaviour is `.recipe`, `.centred` and 30.
+
+Inside cloud, median extinction and its share of the model at the point, ten skies:
+
+| | 50 m | 100 m | 200 m | 300 m |
+| --- | --- | --- | --- | --- |
+| humilis, before | 0.002 (0.31) | 0.007 (0.46) | 0.015 (0.61) | 0.020 (0.64) |
+| humilis, fringe alone | 0.003 (0.38) | 0.009 (0.66) | 0.018 (0.74) | 0.022 (0.74) |
+| humilis, fade alone | 0.001 (0.36) | 0.007 (0.78) | 0.021 (0.96) | 0.027 (0.97) |
+| humilis, all three | 0.002 (0.56) | 0.009 (0.94) | 0.022 (0.98) | 0.031 (0.99) |
+| mediocris, before | 0.017 (0.42) | 0.033 (0.73) | 0.045 (0.97) | 0.046 (0.98) |
+| mediocris, all three | 0.025 (0.67) | 0.042 (0.97) | 0.052 (0.99) | 0.052 (0.99) |
+| fractus, before | 0.001 (0.11) | 0.002 (0.23) | 0.002 (0.27) | 0.002 (0.21) |
+| fractus, all three | 0.007 (0.42) | 0.011 (0.68) | 0.008 (0.50) | 0.006 (0.36) |
+
+Path traced, the small clouds read crisper and denser and lose some of their outer
+halo, where a narrower fringe ends sooner; the images' luminance moves by −3 to +3%.
+The light network's and the view network's weights were fitted to the clouds before.
+
+The view network fitted again to the denser clouds (`cu7`, the same 359 scenes and
+split; built in): held out, sun 0.153 and 0.140, sky 0.088 and 0.078 (cumulus, three
+times larger). In the bench against references of the new clouds, the cloud's
+luminance error, light network (weights of the old clouds) against view network:
+cu4_held_005 0.033 / 0.028, cu4_held_002 0.042 (+0.023) / 0.032 (−0.003),
+cu4L_held_002 0.106 (−0.037) / 0.102 (+0.008), cu4L_held_005 0.031 / 0.030.
+
+## The view network's cost per pixel
+
+Measured on `presets/cumulus-test.zon` at 1920x1080, two points a pixel, the `march`
+lap averaged over 32 frames on the RTX 4090. Frame-to-frame noise is about ±1 ms.
+The error is the clouds' luminance error at 960x540 and 32 spp against a 1024 spp
+reference.
+
+| | ms | error |
+| --- | --- | --- |
+| as first built (fp32, the inputs held in an array, normalized per weight) | 47.3 | 0.0408 |
+| inputs' scales folded into the first layer, each input spent as it is read | 25.7 | 0.0408 (identical) |
+| tensor cores (`VK_NV_cooperative_vector`), half-float weights, stencil read whole first | 14.5–15.5 | 0.0408 |
+
+Of the fp32 version's 25.7 ms, the walks and the network each cost 11–15 ms in the
+other's presence and far less alone. Without the narrow taps' walks it took 10.3 ms;
+without the first layer's weight loads, 14.9. Halving the first layer's registers
+(half sums) saved only 1.5 ms. The weight loads, about 4,800 vector loads a point
+through the same path as the walks' density reads, were what cost.
+
+The tensor cores take half floats and give half floats only: on the 4090 the float
+path's one combination is fp16 input, matrix, bias and result. So the first layer's
+eleven chunks (the point's own and the view's 23 inputs, then a level's 28) are summed
+in float, and each input is scaled in float before it is cast. Against the fp32
+network a frame differs by 1.1% a pixel with no bias, and the error against the
+reference is the same.
+
+The tensor cores run a wave's threads together. Inside the stencil's loop, with the
+14 directions unrolled around their walks, the same network took 46–61 ms. With the
+stencil read whole into an array by a plain loop and the network after it, it takes
+14.8.
+
+What is left, of about 15 ms: the single scatter's march 4.2, the network about 3, the
+pyramid reads and the rest about 2, and the narrow taps' walks to the sun about 9.5
+(6.2 ms without them). About 28 of a point's 140 taps walk, at its first four
+levels. Their cost is the walk itself, not its steps: walking at two voxels a step
+saves nothing.
+
+Narrow taps' beams tried without refitting:
+
+| beam of a narrow tap | ms (fp32 network) | error |
+| --- | --- | --- |
+| walked (as fitted) | 25.7 | 0.041 |
+| the pyramid's | 13.5 | 0.087 (+0.059) |
+| the brick's mean density to its sun plane | 14.7 | 0.087 (−0.033) |
+| interpolated from 4³ walked points a brick | — | 0.045 (−0.002) |
+| interpolated from 2³ walked points a brick | — | 0.057 (−0.003) |
+
+The nearest levels, fitted without (`train_view.py --first-level`, the same `cu7`
+samples, sun and sky held out; seeds 0–2 where given):
+
+| network reads from level | inputs | sun, cumulus | sun, 3x larger | sky |
+| --- | --- | --- | --- | --- |
+| 0 (0.5 transport mean free paths) | 303 | 0.153–0.154 | 0.140–0.141 | 0.088 / 0.079 |
+| 1 | 275 | 0.157 | 0.142 | 0.087 / 0.077 |
+| 2 | 247 | 0.152–0.156 | 0.140 | 0.089 / 0.078 |
+| 3 (4 transport mean free paths) | 219 | 0.154–0.158 | 0.141–0.146 | 0.087 / 0.077 |
+| 4 | 191 | 0.161 | 0.157 | 0.086 / 0.077 |
+| 5 | 163 | 0.174 | 0.162 | 0.088 / 0.080 |
+
+Up to level 3 the nearest taps add nothing the point's own reads and the farther
+levels do not hold. In the bench (cumulus-test, 1080p, against the reference):
+
+| | ms | error | one frame's error |
+| --- | --- | --- | --- |
+| all levels, two points a pixel | 14.5–15.5 | 0.0408 | |
+| from level 3, two points | 11.5 | 0.0404 | 0.066 |
+| from level 4, two points | 9.4 | 0.0423 | |
+| from level 3, one point | 7.5 | 0.0417 | 0.083 |
+
+From level 3 the walks still cost about 6 ms (5.5 ms with none): in this scene's
+coarser cascades a brick spans more than 4 transport mean free paths. The view network
+reads from level 3 (`VIEW_FIRST_LEVEL`); the samples keep every level.
+
+The sun's lattice per brick (`sun_lattice`): each frame, every slot's brick walks 5³
+points, its corners among them, to its sun plane, half floats in `brick_sun_lattice`
+(about 250 MB over the whole pool). A point reads the walked part trilinearly between
+the eight about it and the brick's sun depths past the plane. The network is the one
+fitted to walked beams (from level 3), not fitted again. Building the lattice takes 0.7
+ms (0.4 ms at 4³).
+
+| narrow taps' depth | single scatter's depth | march ms | error | bias |
+| --- | --- | --- | --- | --- |
+| walked | walked | 10.4–11.5 | 0.0404 | +0.003 |
+| lattice, 4³ at cell middles | walked | 6.8 | 0.0437 | +0.001 |
+| lattice, 5³ with corners | walked | 6.9 | 0.0432 | −0.005 |
+| walked | lattice, 5³ | 8.9 | 0.0434 | −0.008 |
+| lattice, 5³ | lattice, 5³ | 5.5 | 0.0466 | −0.016 |
+
+Points at the cells' middles read past the outer ones near a brick's faces; points at
+its corners do not, and fit hardly better, so what the lattice loses is the beam's
+detail finer than a quarter of a brick. At 2x on the near clouds the four look alike;
+the lattice darkens them by up to 1.6%. The network fitted to lattice beams might win
+back the narrow taps' part; the single scatter's is not the network's to win back.
+
+Fitted again to the lattice's beams. The samples' points come back the same at one
+frame of their seeds, so the stencil alone was read again (`cache/light_network/
+samples/lattice/run.sh`, about 40 minutes here) and set in place of theirs
+(`train_view.py --stencils`); the 0.6% of points one frame did not find again
+(floating-point order) are left out. Held out the fit is a little worse than the
+walked one's on walked beams: sun 0.162 and 0.148 against 0.156 and 0.146. In the
+bench, both depths from the lattice, against the references:
+
+| scene | walked, walked fit | lattice, walked fit | lattice, lattice fit |
+| --- | --- | --- | --- |
+| cumulus-test | 0.0404 (+0.003) | 0.0466 (−0.016) | 0.0446 (−0.007) |
+| cu4_held_002 | 0.0312 (−0.004) | 0.0353 (−0.013) | 0.0341 (−0.011) |
+| cu4L_held_002 | 0.1020 (+0.003) | 0.1064 (−0.022) | 0.1107 (+0.014) |
+
+The fit wins back a little on the cumulus and loses a little on the large clouds:
+on average neither. The lattice's cost is the beam's detail within a quarter of a
+brick, which no fit recovers.

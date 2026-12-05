@@ -35,6 +35,10 @@ RWStructuredBuffer<uint> brick_sun_first_target;
 // Negative where a ray is read and `plane_sun_depths` has yet to write its depth.
 [format("r16f")]
 RWTexture3D<float> brick_sun_target;
+// clouds/brick_map.slang's `brick_sunlit`.
+RWStructuredBuffer<float> brick_sunlit_target;
+// clouds/brick_map.slang's `brick_sun_lattice`.
+RWStructuredBuffer<uint> brick_sun_lattice_target;
 // Laid out as the sun depths: per ray, the depth from where it leaves the brick on to
 // the sun, negative where the ray was not found to cross the brick.
 [format("r16f")]
@@ -278,4 +282,52 @@ void trace_shadow_lines(uint3 line: SV_DispatchThreadID)
     }
     for (; slice < SHADOW_SLICES; slice++)
         sun_shadows_target[first + uint3(0, 0, slice)] = beam * exp(-depth);
+}
+
+// The points a brick's mean beam is taken at: the middles of its eighths.
+static const uint SUNLIT_POINTS = 8;
+static groupshared float sunlit_points[SUNLIT_POINTS];
+
+// A group to a slot, a thread to an eighth of its brick: the mean over the brick of the
+// sun's beam through the rescaled medium, each eighth's middle walked to the brick's
+// sun plane and read past it from its sun depths.
+[shader("compute")]
+[numthreads(SUNLIT_POINTS, 1, 1)]
+void sunlit_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    SlotBrick brick;
+    if (!brick.find(group))
+        return;
+    float3 sun = frame.sun_direction.xyz;
+    float3 at = brick.low + (float3(thread & 1, (thread >> 1) & 1, thread >> 2) + 0.5) * 0.5 * brick.edge;
+    BrickWalk walk = BrickWalk(at, sun, 0.0, brick.cascade);
+    float share = 1.0 - cloud_phase_mean_cosine(true);
+    sunlit_points[thread] = exp(-share * walk.sun_depth(at, bench.medium.x * bench.origin.w, FLOAT_MAX, 0.5));
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0)
+        return;
+    float sum = 0.0;
+    for (uint point = 0; point < SUNLIT_POINTS; point++)
+        sum += sunlit_points[point];
+    brick_sunlit_target[brick.slot] = sum / float(SUNLIT_POINTS);
+}
+
+static groupshared float lattice_depths[2 * SUN_LATTICE_WORDS];
+
+// A group to a slot, a thread to a point of its brick's lattice: the optical depth from
+// the point to the brick's sun plane, walked, into `brick_sun_lattice`.
+[shader("compute")]
+[numthreads(SUN_LATTICE_POINTS, 1, 1)]
+void sun_lattice(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    SlotBrick brick;
+    if (!brick.find(group))
+        return;
+    uint3 point = uint3(thread % SUN_LATTICE, thread / SUN_LATTICE % SUN_LATTICE, thread / (SUN_LATTICE * SUN_LATTICE));
+    float3 at = brick.low + float3(point) / float(SUN_LATTICE - 1) * brick.edge;
+    BrickWalk walk = BrickWalk(at, frame.sun_direction.xyz, 0.0, brick.cascade);
+    lattice_depths[thread] = walk.plane_depth(at, bench.medium.x * bench.origin.w, FLOAT_MAX, 0.5);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < SUN_LATTICE_WORDS)
+        brick_sun_lattice_target[brick.slot * SUN_LATTICE_WORDS + thread] = f32tof16(lattice_depths[2 * thread]) | (f32tof16(lattice_depths[2 * thread + 1]) << 16);
 }

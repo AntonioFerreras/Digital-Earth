@@ -203,7 +203,7 @@ void sphere_pairs<P : IPairPass>(uint index)
     if (!sphere_grown(index))
         return;
     float4 sphere = cloud_spheres[index];
-    float2 band = sphere_bands[index];
+    float2 band = wisped_band(index);
     for (uint cascade = 0; cascade < bricks.size.y; cascade++)
     {
         float3 corner = bricks.corners[cascade].xyz;

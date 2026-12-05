@@ -2,8 +2,12 @@
 //! about the camera, each a table of what its bricks hold, and a pool of voxels for
 //! the bricks a cloud's surface may cross. shaders/modes/cloud_bricks.slang's kernels
 //! make all of it anew each frame from the frame's spheres (`build`), which they first
-//! list by the cells of the cascades they lie in (shaders/clouds/sphere_lists.slang);
-//! nothing of a frame's bricks or lists outlives it.
+//! list by the cells of the cascades they lie in (shaders/clouds/sphere_lists.slang).
+//! A frame makes every brick, or keeps those of earlier frames, their voxels and
+//! their slots of the pool, as clouds move slowly, and makes only those a cascade's
+//! box moved onto, those that came into view, and a slab of each cascade in turn
+//! (`follow`); the lists are made anew each
+//! frame.
 
 const BrickMap = @This();
 
@@ -21,13 +25,32 @@ groups: gpu.Buffer,
 rows: gpu.Buffer,
 cursor: gpu.Buffer,
 slots: gpu.Buffer,
+/// The slots given up, a stack that a frame's claims take from before the slots no
+/// brick has held.
+free: gpu.Buffer,
+/// The table and groups of a cascade whose box moved, as they were.
+kept: gpu.Buffer,
+kept_groups: gpu.Buffer,
+/// The slots a frame fills: those its claims gave, and those of kept bricks that came
+/// into view.
+fresh: gpu.Buffer,
+/// Per slot, how many scales of billows its brick was filled with.
+detail: gpu.Buffer,
 list_heads: gpu.Buffer,
 list_cells: gpu.Buffer,
 list_spheres: gpu.Buffer,
+/// The groups of the kernels a group to a slot, over every slot handed out, and of the
+/// fill, over `fresh`.
 arguments: gpu.Buffer,
+fill_arguments: gpu.Buffer,
 voxels: gpu.Texture,
+/// Per slot, the most its brick's density reads (`bound`).
+bounds: gpu.Buffer,
 /// The sphere light at the slots' bricks (shaders/modes/cloud_light.slang).
 light: gpu.Texture,
+/// At the same nodes, how the light network's scattered sun falls with the depth
+/// towards the sun (shaders/clouds/brick_map.slang's `brick_falloff`).
+falloff: gpu.Texture,
 /// The slots' bricks' sun depths, those where the rays leave the bricks, the first ray
 /// of each brick, and the rays that are read (shaders/modes/cloud_sun.slang).
 sun: gpu.Texture,
@@ -41,17 +64,40 @@ sun_ray_depths: gpu.Texture,
 sun_shadows: gpu.Texture,
 sun_shadow_band: gpu.Buffer,
 shadow_kernel: CloudBench.Kernel,
+/// Per slot, its brick's mean density and mean sun's beam; and the clouds' density and
+/// the sun's beam blurred at every scale (shaders/clouds/brick_map.slang's
+/// `brick_means`, `brick_sunlit` and `brick_pyramid`), with the kernels that make the
+/// beams and the pyramid, in `pyramid_entries`' order.
+means: gpu.Buffer,
+sunlit: gpu.Buffer,
+sunlit_kernel: CloudBench.Kernel,
+pyramid: gpu.Texture,
+pyramid_kernels: [pyramid_entries.len]CloudBench.Kernel,
+/// Per slot, the optical depths from points through its brick to the brick's sun plane
+/// (shaders/clouds/brick_map.slang's `brick_sun_lattice`), and the kernel that walks them.
+sun_lattice: gpu.Buffer,
+lattice_kernel: CloudBench.Kernel,
 /// The kernels that make the sun depths, in `sun_steps`' order.
 sun_kernels: [sun_steps.len]CloudBench.Kernel,
 /// The kernels that make the bricks, in `steps`' order.
 kernels: [steps.len]CloudBench.Kernel,
+/// `fill_bricks` for a cumulus sky, a thread to a run of samples.
+cumulus_fill: CloudBench.Kernel,
+bounds_kernel: CloudBench.Kernel,
+/// Whether the bricks may be kept: false before any are made, and where the last
+/// frame left out the bricks that the cascade before each covers.
+placed: bool,
+/// The slab the next frame that keeps bricks makes.
+slab: u32,
+/// Moves a cascade's table with its box, from `kept`.
+shift_kernel: CloudBench.Kernel,
 
 /// BRICK_SAMPLES, GROUP_BRICKS, LIST_LEVELS, GROUP_ROW and REACHING_MAX in the shaders.
 const brick_samples = 9;
 const group_bricks = 8;
 const list_levels = 4;
 const group_row = 1 << 10;
-pub const brick_spheres_max = 512;
+pub const brick_spheres_max = 1024;
 /// LIGHT_SAMPLES and SUN_SAMPLES in shaders/clouds/brick_map.slang.
 const light_samples = 3;
 const sun_samples = 16;
@@ -64,6 +110,9 @@ const shadow_slices = 16;
 
 /// shaders/modes/cloud_sun.slang's entries in the order they run, a group to a slot
 /// of the pool or a thread to a ray of a cascade's lattice.
+/// shaders/modes/cloud_bricks.slang's entries that make the pyramid.
+const pyramid_entries = [_][*:0]const u8{ "base_pyramid", "cover_pyramid", "halve_pyramid" };
+
 const sun_steps = [_]struct { entry: [*:0]const u8, over: enum { slots, rays }, lap: []const u8 }{
     .{ .entry = "mark_sun_rays", .over = .slots, .lap = "sun: mark" },
     .{ .entry = "trace_sun_rays", .over = .rays, .lap = "sun: rays" },
@@ -75,18 +124,23 @@ comptime {
 }
 
 /// shaders/modes/cloud_bricks.slang's entries in the order they run, and what each
-/// runs over: a thread to a cell of the lists, which are more than the table's
-/// bricks, a thread to a cell that may list any sphere, a thread or a group to a place
-/// of the sphere pool, one thread, or a group to a slot of the pool.
-const steps = [_]struct { entry: [*:0]const u8, over: enum { cells, listed_cells, spheres, sphere_groups, once, slots }, lap: ?[]const u8 }{
+/// runs over: a thread to a slot of the pool, run only where the frame keeps bricks; a
+/// thread to a brick of a cascade, a dispatch to each cascade whose box moved and
+/// `shift_kernel` after each; a thread to a cell of the lists, which are more than the table's bricks;
+/// a thread to a cell that may list any sphere; a thread or a group to a place of the
+/// sphere pool; one thread; or a group to a slot the frame fills.
+const steps = [_]struct { entry: [*:0]const u8, over: enum { pool, moved, cells, listed_cells, spheres, sphere_groups, once, fresh }, lap: ?[]const u8 }{
+    .{ .entry = "release_bricks", .over = .pool, .lap = "bricks: release" },
+    .{ .entry = "keep_bricks", .over = .moved, .lap = "bricks: shift" },
     .{ .entry = "clear_bricks", .over = .cells, .lap = "bricks: clear" },
     .{ .entry = "count_lists", .over = .spheres, .lap = "lists: count" },
     .{ .entry = "place_lists", .over = .listed_cells, .lap = "lists: place" },
     .{ .entry = "fill_lists", .over = .spheres, .lap = "lists: fill" },
     .{ .entry = "mark_bricks", .over = .sphere_groups, .lap = "bricks: mark" },
-    .{ .entry = "claim_bricks", .over = .sphere_groups, .lap = null },
-    .{ .entry = "count_bricks", .over = .once, .lap = "bricks: claim" },
-    .{ .entry = "fill_bricks", .over = .slots, .lap = "bricks: fill" },
+    .{ .entry = "claim_bricks", .over = .sphere_groups, .lap = "bricks: claim" },
+    .{ .entry = "review_bricks", .over = .pool, .lap = "bricks: review" },
+    .{ .entry = "count_bricks", .over = .once, .lap = null },
+    .{ .entry = "fill_bricks", .over = .fresh, .lap = "bricks: fill" },
 };
 
 pub const Settings = struct {
@@ -115,16 +169,26 @@ pub const Global = enum {
     brick_rows_target,
     brick_cursor,
     brick_slots,
+    brick_free,
+    brick_kept,
+    brick_kept_groups,
+    brick_fresh,
+    brick_detail,
     list_heads,
     list_heads_target,
     list_spheres,
     list_cells_target,
     list_spheres_target,
     brick_arguments,
+    brick_fill_arguments,
     brick_voxels,
     brick_voxels_target,
+    brick_bounds,
+    brick_bounds_target,
     brick_light,
     brick_light_target,
+    brick_falloff,
+    brick_falloff_target,
     brick_sun,
     brick_sun_target,
     brick_sun_leaving_target,
@@ -137,6 +201,14 @@ pub const Global = enum {
     sun_shadows_target,
     sun_shadow_band,
     sun_shadow_band_target,
+    brick_means,
+    brick_means_target,
+    brick_sunlit,
+    brick_sunlit_target,
+    brick_pyramid,
+    brick_pyramid_target,
+    brick_sun_lattice,
+    brick_sun_lattice_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -149,7 +221,7 @@ pub fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
 }
 
 pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!BrickMap {
-    assert(settings.bricks % (4 * group_bricks) == 0);
+    assert(settings.bricks % (4 * group_bricks) == 0 and std.math.isPowerOfTwo(settings.bricks));
     assert(settings.cascades > 0 and settings.cascades <= uniforms.brick_cascades_max);
     const slot_count = settings.pool_side * settings.pool_side * settings.pool_depth;
     const table = try initBuffer(device, tableLength(settings.bricks, settings.cascades), .{}, "cloud brick table");
@@ -162,6 +234,16 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
     errdefer cursor.deinit();
     const slots = try initBuffer(device, slot_count, .{}, "cloud brick slots");
     errdefer slots.deinit();
+    const free = try initBuffer(device, slot_count, .{}, "cloud brick slots given up");
+    errdefer free.deinit();
+    const kept = try initBuffer(device, tableLength(settings.bricks, 1), .{}, "cloud bricks kept");
+    errdefer kept.deinit();
+    const kept_groups = try initBuffer(device, tableLength(settings.bricks / group_bricks, 1), .{}, "cloud brick groups kept");
+    errdefer kept_groups.deinit();
+    const fresh = try initBuffer(device, slot_count, .{}, "cloud brick slots to fill");
+    errdefer fresh.deinit();
+    const detail = try initBuffer(device, slot_count, .{}, "cloud brick billow scales");
+    errdefer detail.deinit();
     const list_heads = try initBuffer(device, listCells(settings.bricks, settings.cascades), .{}, "cloud sphere list heads");
     errdefer list_heads.deinit();
     const list_cells = try initBuffer(device, listedCells(settings.list_words), .{}, "cloud sphere list cells");
@@ -170,6 +252,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
     errdefer list_spheres.deinit();
     const arguments = try initBuffer(device, 3, .{ .indirect_arguments = true }, "cloud brick arguments");
     errdefer arguments.deinit();
+    const fill_arguments = try initBuffer(device, 3, .{ .indirect_arguments = true }, "cloud brick fill arguments");
+    errdefer fill_arguments.deinit();
     const voxels: gpu.Texture = try .init(device, .{
         .kind = .@"3d",
         .format = .r8_unorm,
@@ -180,6 +264,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .label = "cloud brick voxels",
     });
     errdefer voxels.deinit();
+    const bounds = try initBuffer(device, slot_count, .{}, "cloud brick bounds");
+    errdefer bounds.deinit();
     const light: gpu.Texture = try .init(device, .{
         .kind = .@"3d",
         .format = .rgba16_float,
@@ -190,6 +276,16 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .label = "cloud brick light",
     });
     errdefer light.deinit();
+    const falloff: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .rg16_float,
+        .width = settings.pool_side * light_samples,
+        .height = settings.pool_side * light_samples,
+        .depth_or_layers = settings.pool_depth * light_samples,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud brick light falloff",
+    });
+    errdefer falloff.deinit();
     const sun = try initSunDepths(device, settings, "cloud brick sun depths");
     errdefer sun.deinit();
     const sun_leaving = try initSunDepths(device, settings, "cloud brick sun depths, leaving");
@@ -234,6 +330,33 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
     errdefer sun_shadow_band.deinit();
     const shadow_kernel: CloudBench.Kernel = try .init(device, "modes/cloud_sun", "trace_shadow_lines", &.{});
     errdefer shadow_kernel.deinit();
+    const means = try initBuffer(device, slot_count, .{}, "cloud brick means");
+    errdefer means.deinit();
+    const sunlit = try initBuffer(device, slot_count, .{}, "cloud brick sun beams");
+    errdefer sunlit.deinit();
+    const sunlit_kernel: CloudBench.Kernel = try .init(device, "modes/cloud_sun", "sunlit_bricks", &.{});
+    errdefer sunlit_kernel.deinit();
+    const sun_lattice = try initBuffer(device, slot_count * lattice_words, .{}, "cloud brick sun lattices");
+    errdefer sun_lattice.deinit();
+    const lattice_kernel: CloudBench.Kernel = try .init(device, "modes/cloud_sun", "sun_lattice", &.{});
+    errdefer lattice_kernel.deinit();
+    const pyramid: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .rg16_float,
+        .width = 2 * settings.bricks,
+        .height = settings.bricks,
+        .depth_or_layers = settings.bricks * settings.cascades,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud density pyramid",
+    });
+    errdefer pyramid.deinit();
+    var pyramid_kernels: [pyramid_entries.len]CloudBench.Kernel = undefined;
+    var pyramid_compiled: usize = 0;
+    errdefer for (pyramid_kernels[0..pyramid_compiled]) |kernel| kernel.deinit();
+    for (&pyramid_kernels, pyramid_entries) |*kernel, entry| {
+        kernel.* = try .init(device, "modes/cloud_bricks", entry, &.{});
+        pyramid_compiled += 1;
+    }
     var sun_kernels: [sun_steps.len]CloudBench.Kernel = undefined;
     var sun_compiled: usize = 0;
     errdefer for (sun_kernels[0..sun_compiled]) |kernel| kernel.deinit();
@@ -248,10 +371,17 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         kernel.* = try .init(device, "modes/cloud_bricks", step.entry, &.{});
         compiled += 1;
     }
+    const cumulus_fill: CloudBench.Kernel = try .init(device, "modes/cloud_bricks", "fill_cumulus_bricks", &.{});
+    errdefer cumulus_fill.deinit();
+    const bounds_kernel: CloudBench.Kernel = try .init(device, "modes/cloud_bricks", "bound_bricks", &.{});
+    errdefer bounds_kernel.deinit();
+    const shift_kernel: CloudBench.Kernel = try .init(device, "modes/cloud_bricks", "shift_bricks", &.{});
+    errdefer shift_kernel.deinit();
     return .{
         .shared = .{
             .size = .{ settings.bricks, settings.cascades, slot_count, settings.pool_side },
             .lists = .{ settings.list_words, listedCells(settings.list_words), ray_side, 0 },
+            .refresh = .{ 0, 1, 0, settings.bricks },
             .edge = .{ settings.edge, 0, 0, 0 },
             .texel = .{
                 1 / @as(f32, @floatFromInt(voxels.desc.width)),
@@ -262,18 +392,27 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
             .corners = @splat(@splat(0)),
             .sun_across = @splat(@splat(0)),
             .sun_corners = @splat(@splat(0)),
+            .shifts = @splat(.{ 0, 0, 0, 1 }),
         },
         .table = table,
         .groups = groups,
         .rows = rows,
         .cursor = cursor,
         .slots = slots,
+        .free = free,
+        .kept = kept,
+        .kept_groups = kept_groups,
+        .fresh = fresh,
+        .detail = detail,
         .list_heads = list_heads,
         .list_cells = list_cells,
         .list_spheres = list_spheres,
         .arguments = arguments,
+        .fill_arguments = fill_arguments,
         .voxels = voxels,
+        .bounds = bounds,
         .light = light,
+        .falloff = falloff,
         .sun = sun,
         .sun_leaving = sun_leaving,
         .sun_first = sun_first,
@@ -282,8 +421,20 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .sun_shadows = sun_shadows,
         .sun_shadow_band = sun_shadow_band,
         .shadow_kernel = shadow_kernel,
+        .means = means,
+        .sunlit = sunlit,
+        .sunlit_kernel = sunlit_kernel,
+        .sun_lattice = sun_lattice,
+        .lattice_kernel = lattice_kernel,
+        .pyramid = pyramid,
+        .pyramid_kernels = pyramid_kernels,
         .sun_kernels = sun_kernels,
         .kernels = kernels,
+        .cumulus_fill = cumulus_fill,
+        .bounds_kernel = bounds_kernel,
+        .placed = false,
+        .slab = 0,
+        .shift_kernel = shift_kernel,
     };
 }
 
@@ -319,6 +470,9 @@ fn initSunDepths(device: gpu.Device, settings: Settings, label: [*:0]const u8) g
     });
 }
 
+/// SUN_LATTICE_WORDS in shaders/clouds/brick_map.slang.
+const lattice_words = (5 * 5 * 5 + 1) / 2;
+
 fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_arguments: bool = false, copy_source: bool = false }, label: [*:0]const u8) gpu.Error!gpu.Buffer {
     return .init(device, .{
         .size = elements * @sizeOf(u32),
@@ -330,8 +484,18 @@ fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_argume
 }
 
 pub fn deinit(map: BrickMap) void {
+    map.shift_kernel.deinit();
+    map.bounds_kernel.deinit();
+    map.cumulus_fill.deinit();
     for (map.kernels) |kernel| kernel.deinit();
     for (map.sun_kernels) |kernel| kernel.deinit();
+    for (map.pyramid_kernels) |kernel| kernel.deinit();
+    map.pyramid.deinit();
+    map.sunlit_kernel.deinit();
+    map.sunlit.deinit();
+    map.lattice_kernel.deinit();
+    map.sun_lattice.deinit();
+    map.means.deinit();
     map.shadow_kernel.deinit();
     map.sun_shadow_band.deinit();
     map.sun_shadows.deinit();
@@ -340,12 +504,20 @@ pub fn deinit(map: BrickMap) void {
     map.sun_first.deinit();
     map.sun_leaving.deinit();
     map.sun.deinit();
+    map.falloff.deinit();
     map.light.deinit();
+    map.bounds.deinit();
     map.voxels.deinit();
+    map.fill_arguments.deinit();
     map.arguments.deinit();
     map.list_spheres.deinit();
     map.list_cells.deinit();
     map.list_heads.deinit();
+    map.detail.deinit();
+    map.fresh.deinit();
+    map.kept_groups.deinit();
+    map.kept.deinit();
+    map.free.deinit();
     map.slots.deinit();
     map.cursor.deinit();
     map.rows.deinit();
@@ -379,17 +551,34 @@ pub const View = struct {
     }
 };
 
-/// Places every cascade's box, two groups of its bricks at a time, so that its voxels
-/// stay where they are while the camera moves within a group and its box is made of
-/// whole groups of the next cascade, which lies about it. The last is centred on
-/// `camera`, so that what lies behind is held too. The others are centred on it as
-/// well where `view` is null; else each lies over the view, from the camera out to
-/// the greatest depth its box holds all of, the room left along an axis split to
-/// both sides, and then inside the cascade after it. Each cascade's lattice of the
-/// rays of the sun, which lies towards the unit `sun`, has a ray pass through the
-/// bench frame's origin, so that the rays too stay where they are, and starts
-/// `sun_ray_margin` rays before the box.
-pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32, view: ?View) void {
+/// Has the next frame make every brick.
+pub fn forget(map: *BrickMap) void {
+    map.placed = false;
+}
+
+/// Places the cascades' boxes and chooses the bricks the frame makes. Each box lies
+/// where it is wanted: two groups of its bricks at a time, so that its voxels stay
+/// where they are while the camera moves within a group and its box is made of whole
+/// groups of the next cascade, which lies about it. The last is centred on `camera`,
+/// so that what lies behind is held too. The others are centred on it as well where
+/// `view` is null; else each lies over the view, from the camera out to the greatest
+/// depth its box holds all of, the room left along an axis split to both sides, and
+/// then inside the cascade after it.
+///
+/// Where `slabs` is null, or no bricks may be kept, the frame makes every brick,
+/// leaving out those the cascade before each covers only where `slabs` is null. Else
+/// it keeps the bricks of earlier frames and makes those a box moved onto, all of a
+/// cascade whose box moved by its side or more, and the next of `slabs` slabs of
+/// each cascade, the bricks whose place along z in the bench frame falls in that
+/// share of every cascade's side, so that each brick is made anew every `slabs`
+/// frames. A cascade that is kept may come to lie partly outside the next, and the
+/// cascade before may move off bricks it covered when they were made, so a frame
+/// that keeps any leaves none out.
+///
+/// Each cascade's lattice of the rays of the sun, which lies towards the unit `sun`,
+/// has a ray pass through the bench frame's origin, so that the rays too stay where
+/// they are, and starts `sun_ray_margin` rays before the box.
+pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32, view: ?View, slabs: ?u32) void {
     const side: f64 = @floatFromInt(map.shared.size[0]);
     const cascades = map.shared.size[1];
     // The snapping down takes up to a snap of the box from the side it is on.
@@ -399,12 +588,13 @@ pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32, view: ?View) void {
     if (spans) |reach| {
         for (reach) |span| widest = @max(widest, span[1] - span[0]);
     }
-    var outer: [3]f64 = undefined;
-    for (0..cascades) |from_last| {
+    var wanted: [uniforms.brick_cascades_max][3]f64 = undefined;
+    var from_last: u32 = 0;
+    while (from_last < cascades) : (from_last += 1) {
         const cascade = cascades - 1 - from_last;
         const edge = @as(f64, map.shared.edge[0]) * @as(f64, @floatFromInt(@as(u32, 1) << @intCast(cascade)));
         const snap = 2 * group_bricks * edge;
-        for (map.shared.corners[cascade][0..3], camera, 0..) |*lowest, at, axis| {
+        for (&wanted[cascade], camera, 0..) |*lowest, at, axis| {
             var low = @floor((at - 0.5 * fitted * edge) / snap) * snap;
             if (from_last > 0) {
                 if (spans) |reach| {
@@ -412,11 +602,35 @@ pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32, view: ?View) void {
                     const room = fitted * edge - depth * (reach[axis][1] - reach[axis][0]);
                     low = @floor((at + depth * reach[axis][0] - 0.5 * room) / snap) * snap;
                 }
-                low = std.math.clamp(low, outer[axis], outer[axis] + side * edge);
+                const outer = wanted[cascade + 1][axis];
+                low = std.math.clamp(low, outer, outer + side * edge);
             }
-            outer[axis] = low;
-            lowest.* = @floatCast(low);
+            lowest.* = low;
         }
+    }
+    const sides: u32 = map.shared.size[0];
+    if (slabs != null and map.placed) {
+        const count = slabs.?;
+        assert(std.math.isPowerOfTwo(count) and count * group_bricks <= sides);
+        const slab = map.slab % count;
+        map.shared.refresh = .{ 1, 0, slab * sides / count, (slab + 1) * sides / count };
+        map.slab = slab + 1;
+        for (wanted[0..cascades], map.shared.corners[0..cascades], map.shared.shifts[0..cascades], 0..) |want, corner, *shift, cascade| {
+            const edge = @as(f64, map.shared.edge[0]) * @as(f64, @floatFromInt(@as(u32, 1) << @intCast(cascade)));
+            var whole: i32 = 0;
+            for (shift[0..3], want, corner[0..3]) |*by, w, c| {
+                by.* = @intFromFloat(@round((w - c) / edge));
+                if (@abs(by.*) >= sides) whole = 1;
+            }
+            shift[3] = whole;
+        }
+    } else {
+        map.shared.refresh = .{ 0, @intFromBool(slabs == null), 0, sides };
+        map.shared.shifts = @splat(.{ 0, 0, 0, 1 });
+        map.placed = slabs != null;
+    }
+    for (wanted[0..cascades], map.shared.corners[0..cascades]) |want, *corner| {
+        for (corner[0..3], want) |*c, w| c.* = @floatCast(w);
     }
     // The first direction is across the sun's and the axis the sun's lies least along.
     var least: usize = 0;
@@ -471,19 +685,41 @@ fn normalized(v: [3]f64) [3]f64 {
     return .{ v[0] / length, v[1] / length, v[2] / length };
 }
 
-/// Makes the bricks of the spheres in the pool's first `pool_threads` places.
-pub fn build(map: *const BrickMap, run: CloudBench.Run, pool_threads: u32) gpu.Error!void {
+/// Makes the bricks `follow` chose of the spheres in the pool's first
+/// `pool_threads` places, filled as a cumulus sky's where `cumulus`.
+pub fn build(map: *BrickMap, run: CloudBench.Run, pool_threads: u32, cumulus: bool) gpu.Error!void {
+    const keeps = map.shared.refresh[0] != 0;
     for (map.kernels, steps) |kernel, step| {
         switch (step.over) {
+            .pool => if (keeps) try run.dispatch(kernel, kernel.groups(Spheres.rows(map.shared.size[2]))) else continue,
+            .moved => {
+                const bricks = tableLength(map.shared.size[0], 1);
+                var moved = false;
+                for (map.shared.shifts[0..map.shared.size[1]], 0..) |shift, cascade| {
+                    if (shift[3] != 0 or std.mem.eql(i32, shift[0..3], &.{ 0, 0, 0 })) continue;
+                    map.shared.lists[3] = @intCast(cascade);
+                    try run.dispatch(kernel, kernel.groups(Spheres.rows(bricks)));
+                    try run.dispatch(map.shift_kernel, map.shift_kernel.groups(Spheres.rows(bricks)));
+                    moved = true;
+                }
+                if (!moved) continue;
+            },
             .cells => try run.dispatch(kernel, kernel.groups(Spheres.rows(listCells(map.shared.size[0], map.shared.size[1])))),
             .listed_cells => try run.dispatch(kernel, kernel.groups(Spheres.rows(map.shared.lists[1]))),
             .spheres => if (pool_threads > 0) try run.dispatch(kernel, kernel.groups(Spheres.rows(pool_threads))),
             .sphere_groups => if (pool_threads > 0) try run.dispatch(kernel, .{ @min(pool_threads, group_row), std.math.divCeil(u32, pool_threads, group_row) catch unreachable, 1 }),
             .once => try run.dispatch(kernel, .{ 1, 1, 1 }),
-            .slots => try run.dispatchIndirect(kernel, map.arguments, 0),
+            .fresh => try run.dispatchIndirect(if (cumulus) map.cumulus_fill else kernel, map.fill_arguments, 0),
         }
         if (step.lap) |name| try run.lap(name);
     }
+}
+
+/// Finds the most the density reads in each brick `build` gave a slot, which the
+/// kernels that track collisions take a brick's majorant from.
+pub fn bound(map: *const BrickMap, run: CloudBench.Run) gpu.Error!void {
+    try run.dispatchIndirect(map.bounds_kernel, map.arguments, 0);
+    try run.lap("bricks: bounds");
 }
 
 /// Makes the sun depths of the bricks `build` made.
@@ -511,15 +747,52 @@ pub fn shadowLines(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
     try run.lap("air: shadows");
 }
 
+/// Walks every slot's lattice of points to its brick's sun plane, once `build` made the
+/// bricks.
+pub fn sunLattice(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
+    try run.dispatchIndirect(map.lattice_kernel, map.arguments, 0);
+    try run.lap("bricks: sun lattice");
+}
+
+/// Blurs the bricks `build` made into the pyramid, once `sunDepths` and `shadowLines`
+/// made their sun depths and the shadows on the air: every slot's mean beam, every
+/// cascade's bricks' means, the cells the cascade before covers taken from that one a
+/// cascade at a time, then each level from the one before.
+pub fn makePyramid(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
+    const side = map.shared.size[0];
+    const cascades = map.shared.size[1];
+    const base, const cover, const halve = map.pyramid_kernels;
+    try run.dispatchIndirect(map.sunlit_kernel, map.arguments, 0);
+    try run.dispatch(base, base.groups(.{ side, side, side * cascades }));
+    for (1..cascades) |cascade| {
+        map.shared.lists[3] = @intCast(cascade);
+        try run.dispatch(cover, cover.groups(.{ side, side, side }));
+    }
+    var level: u32 = 1;
+    while (side >> @intCast(level) > 0) : (level += 1) {
+        const cells = side >> @intCast(level);
+        map.shared.lists[3] = level;
+        try run.dispatch(halve, halve.groups(.{ cells, cells, cells * cascades }));
+    }
+    try run.lap("bricks: pyramid");
+}
+
 /// What the last frame's bricks and lists took of their pools, as the shaders'
 /// `brick_cursor` holds it.
 pub const Usage = extern struct {
+    /// The slots handed out, past the pool's room where it ran out; given up or not.
     slots: u32,
     list_words: u32,
     /// The most spheres that reached one brick, where more than its voxels are read
     /// from; zero where no brick had more.
     brick_spheres: u32,
     list_cells: u32,
+    /// Of the slots handed out, those given up.
+    free: u32,
+    /// How many of `free` the frame's claims took, the count past them too.
+    popped: u32,
+    /// The slots the frame filled: its claims' and those filled again.
+    fresh: u32,
 };
 
 /// Read back, for a report.
@@ -538,12 +811,20 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .brick_rows, .brick_rows_target => .{ .buffer = map.rows },
         .brick_cursor => .{ .buffer = map.cursor },
         .brick_slots => .{ .buffer = map.slots },
+        .brick_free => .{ .buffer = map.free },
+        .brick_kept => .{ .buffer = map.kept },
+        .brick_kept_groups => .{ .buffer = map.kept_groups },
+        .brick_fresh => .{ .buffer = map.fresh },
+        .brick_detail => .{ .buffer = map.detail },
         .list_heads, .list_heads_target => .{ .buffer = map.list_heads },
         .list_cells_target => .{ .buffer = map.list_cells },
         .list_spheres, .list_spheres_target => .{ .buffer = map.list_spheres },
         .brick_arguments => .{ .buffer = map.arguments },
+        .brick_fill_arguments => .{ .buffer = map.fill_arguments },
         .brick_voxels, .brick_voxels_target => .{ .texture = map.voxels },
+        .brick_bounds, .brick_bounds_target => .{ .buffer = map.bounds },
         .brick_light, .brick_light_target => .{ .texture = map.light },
+        .brick_falloff, .brick_falloff_target => .{ .texture = map.falloff },
         .brick_sun, .brick_sun_target => .{ .texture = map.sun },
         .brick_sun_leaving_target => .{ .texture = map.sun_leaving },
         .brick_sun_first, .brick_sun_first_target => .{ .buffer = map.sun_first },
@@ -551,5 +832,9 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .sun_ray_depths, .sun_ray_depths_target => .{ .texture = map.sun_ray_depths },
         .sun_shadows, .sun_shadows_target => .{ .texture = map.sun_shadows },
         .sun_shadow_band, .sun_shadow_band_target => .{ .buffer = map.sun_shadow_band },
+        .brick_means, .brick_means_target => .{ .buffer = map.means },
+        .brick_sunlit, .brick_sunlit_target => .{ .buffer = map.sunlit },
+        .brick_sun_lattice, .brick_sun_lattice_target => .{ .buffer = map.sun_lattice },
+        .brick_pyramid, .brick_pyramid_target => .{ .texture = map.pyramid },
     };
 }

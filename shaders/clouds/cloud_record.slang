@@ -5,9 +5,12 @@
 
 module cloud_record;
 
-// The most spheres the recipe grows: its two rows, its tower and every sphere grown
-// on them.
-public static const uint CLOUD_SPHERES_MAX = 128;
+// The most spheres a cloud grows: a congestus's base, its tall body's columns, its
+// turrets and what grows on them.
+public static const uint CLOUD_SPHERES_MAX = 256;
+// The most a cloud of the recipe's grows, its two rows, its tower and every sphere
+// grown on them, as it was made.
+public static const uint RECIPE_SPHERES_MAX = 128;
 public static const uint NO_PARENT = 0xffffffff;
 
 public struct CloudRecord
@@ -22,7 +25,9 @@ public struct CloudRecord
     // z: the scales of billows that displace its surface, none for the plain union.
     public uint4 seed;
     // x: not zero where its rows and towers vary from the recipe's own by its seed;
-    // y: how tall it then builds, from 0, a flat cloud, to 1; zw: unused.
+    // y: how tall it then builds, from 0, a flat cloud, to 1; zw: unused. For a
+    // cumulus, y its class (CUMULUS_*), z its depth from its base to its top and w its
+    // widest turret's width, bench units.
     public float4 shape;
 
     // Where the bench frame's `pos` lies in the cloud's recipe.

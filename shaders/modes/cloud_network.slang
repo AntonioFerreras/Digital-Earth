@@ -5,17 +5,21 @@
 //
 //     network_points  per sample, its point and everything read about it
 //     network_paths   per sample, paths from its point: the sun's light past its first
-//                     scatter and the sky's, summed over the dispatches
+//                     scatter and the sky's, and the same as the view would see them,
+//                     summed over the dispatches
 //
 // A sample's light is the fluence there: what arrives from every direction, which a
 // path from the point along a direction drawn evenly finds as the reference's paths
-// find a pixel's, every scatter with the phase's reduced peak.
+// find a pixel's, every scatter with the phase's reduced peak. Its view's light is what
+// the point scatters towards the camera past the sun's single scatter there: a path on
+// from the point as the reference's from the camera goes on from its first collision.
 
 import atmosphere.phase;
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.cloud_record;
 import clouds.light_network;
+import clouds.view_network;
 import clouds.sphere_lists;
 import clouds.sphere_pool;
 import common.constants;
@@ -57,12 +61,23 @@ static const uint SAMPLE_SUN_TAPS = SAMPLE_TAPS + DIRECTIONS * RADII;
 static const uint SAMPLE_SPHERES = SAMPLE_SUN_TAPS + SUN_DIRECTIONS * RADII;
 static const uint SPHERE_VALUES = 18;
 // Then the network's inputs there, as the bricks' nodes take theirs from the ways, and
-// as walks from the point give them.
+// as walks from the point give them; the view the point was drawn along; per level and
+// direction of the view network's stencil, the density and the sun's transmittance
+// through the rescaled medium, each a mean over a box about its tap; and the same as
+// the view network reads them.
 static const uint SAMPLE_INPUTS = SAMPLE_SPHERES + SPHERE_VALUES;
-static const uint SAMPLE_VALUES = SAMPLE_INPUTS + 2 * NETWORK_INPUTS;
+static const uint SAMPLE_VIEW = SAMPLE_INPUTS + 2 * NETWORK_INPUTS;
+static const uint SAMPLE_STENCIL = SAMPLE_VIEW + 3;
+static const uint SAMPLE_PYRAMID = SAMPLE_STENCIL + STENCIL_VALUES;
+static const uint SAMPLE_VALUES = SAMPLE_PYRAMID + STENCIL_VALUES;
+// A box's mean is over a jittered point in each of this many cells along each of its
+// axes: of the density, and of the sun's transmittance, each point of which is a walk.
+static const uint BOX_DENSITY_CELLS = 3;
+static const uint BOX_SUN_CELLS = 2;
 // The sun's light past its first scatter and its square, the sky's radiance, its
-// luminance's square, the paths that met no cloud, the sky's harmonics, and how many
-// paths left towards each part of the sky.
+// luminance's square, the paths that met no cloud, the sky's harmonics, how many paths
+// left towards each part of the sky; then the view's sun past the point's single
+// scatter, its square, and the view's sky.
 static const uint TALLY_SKY = 2;
 static const uint TALLY_UNSCATTERED = 6;
 static const uint TALLY_HARMONICS = 7;
@@ -72,7 +87,8 @@ static const uint TALLY_PARTS = TALLY_HARMONICS + SH3_COUNT;
 static const uint SKY_BANDS = 6;
 static const float SKY_BAND_TOP[SKY_BANDS] = { -0.25, 0.0, 0.1, 0.3, 0.6, 1.0 };
 static const uint SKY_QUARTERS = 4;
-static const uint TALLY_VALUES = TALLY_PARTS + SKY_BANDS * SKY_QUARTERS;
+static const uint TALLY_VIEW = TALLY_PARTS + SKY_BANDS * SKY_QUARTERS;
+static const uint TALLY_VALUES = TALLY_VIEW + 5;
 // Views drawn for a sample before it is given up: most of a frame's see no cloud.
 static const uint ATTEMPTS = 64;
 // Optical depths past which a walk stops: towards the sun from the point, and from a
@@ -177,13 +193,19 @@ void network_points(uint3 thread: SV_DispatchThreadID)
     float3 sun = frame.sun_direction.xyz;
     float3 camera = to_bench(frame.camera_position.xyz);
     // Where a view from the camera first scatters in the rescaled medium, which is how
-    // the sphere light's march weighs its light.
+    // the sphere light's march weighs its light; on a grid or with `network.grid.z` on,
+    // where the view first collides, as the reference's does, on a grid the view
+    // through the sample's pixel.
+    bool grid = network.grid.x != 0;
+    bool collide = grid || network.grid.z != 0;
     float3 pos = 0.0;
+    float3 view = 0.0;
     float travelled = -1.0;
-    for (uint attempt = 0; attempt < ATTEMPTS && travelled < 0.0; attempt++)
+    for (uint attempt = 0; attempt < (grid ? 1 : ATTEMPTS) && travelled < 0.0; attempt++)
     {
-        float3 view = camera_direction(rng.next4().xy * float2(frame.frame.yz));
-        travelled = brick_collision(camera, view, 0, transport, rng);
+        float2 pixel = grid ? (float2(index % network.grid.x, index / network.grid.x) + rng.next4().xy) / float2(network.grid.xy) : rng.next4().xy;
+        view = camera_direction(pixel * float2(frame.frame.yz));
+        travelled = brick_collision(camera, view, 0, collide ? extinction : transport, rng);
         pos = camera + travelled * view;
     }
     network_samples[base + 15] = travelled < 0.0 ? 0.0 : 1.0;
@@ -195,7 +217,7 @@ void network_points(uint3 thread: SV_DispatchThreadID)
     // Every other sample is moved to one of the nodes the bricks hold their light at,
     // the eight about it each as likely as the point's light takes of it.
     float4 pick = rng.next4();
-    bool node = (index & 1) != 0 && !walk.air();
+    bool node = !collide && (index & 1) != 0 && !walk.air();
     if (node)
     {
         float3 low = bricks.corners[cascade].xyz + float3(walk.place()) * edge;
@@ -247,16 +269,95 @@ void network_points(uint3 thread: SV_DispatchThreadID)
     for (uint i = 0; i < NETWORK_INPUTS; i++)
         inputs[i] = 0.0;
     if (slot != 0)
-        inputs = network_reads(slot - 1, cascade, walk.place(), pos, false);
+        inputs = network_reads(slot - 1, cascade, walk.place(), pos, false, 0);
     for (uint i = 0; i < NETWORK_INPUTS; i++)
         network_samples[base + SAMPLE_INPUTS + i] = inputs[i];
     if (slot != 0)
-        inputs = network_reads(slot - 1, cascade, walk.place(), pos, true);
+        inputs = network_reads(slot - 1, cascade, walk.place(), pos, true, 0);
     for (uint i = 0; i < NETWORK_INPUTS; i++)
         network_samples[base + SAMPLE_INPUTS + NETWORK_INPUTS + i] = inputs[i];
+    for (uint axis = 0; axis < 3; axis++)
+        network_samples[base + SAMPLE_VIEW + axis] = view[axis];
+    write_stencil(base + SAMPLE_STENCIL, pos, view, cascade, rng);
+    float reads[STENCIL_VALUES];
+    stencil_reads(pos, view, 0, reads);
+    for (uint i = 0; i < STENCIL_VALUES; i++)
+        network_samples[base + SAMPLE_PYRAMID + i] = reads[i];
 }
 
-// A thread to a sample: `network.counts.z` paths from its point.
+// The stencil about `pos`, a point of `cascade`, for a view along `view`, into
+// `network_samples` from `at`.
+void write_stencil(uint at, float3 pos, float3 view, uint cascade, inout Rng rng)
+{
+    float extinction = bench.medium.x * bench.origin.w;
+    float share = 1.0 - cloud_phase_mean_cosine(true);
+    float3 sun = frame.sun_direction.xyz;
+    float3x3 axes = stencil_frame(sun, view);
+    for (uint level = 0; level < STENCIL_LEVELS; level++)
+    {
+        float far = stencil_reach(level);
+        for (uint d = 0; d < STENCIL_DIRECTIONS; d++)
+        {
+            float3 tap = pos + far * mul(stencil_direction(d), axes);
+            uint value = at + 2 * (level * STENCIL_DIRECTIONS + d);
+            float density = 0.0;
+            for (uint cell = 0; cell < BOX_DENSITY_CELLS * BOX_DENSITY_CELLS * BOX_DENSITY_CELLS; cell++)
+                density += density_at(box_point(tap, far, cell, BOX_DENSITY_CELLS, rng), cascade);
+            float sunlit = 0.0;
+            for (uint cell = 0; cell < BOX_SUN_CELLS * BOX_SUN_CELLS * BOX_SUN_CELLS; cell++)
+                sunlit += exp(-share * brick_optical_depth(box_point(tap, far, cell, BOX_SUN_CELLS, rng), sun, cascade, extinction, FLOAT_MAX, TAP_DEPTH_MAX, 0.5));
+            network_samples[value] = density / float(BOX_DENSITY_CELLS * BOX_DENSITY_CELLS * BOX_DENSITY_CELLS);
+            network_samples[value + 1] = sunlit / float(BOX_SUN_CELLS * BOX_SUN_CELLS * BOX_SUN_CELLS);
+        }
+    }
+}
+
+// A jittered point in cell `cell` of the `cells` along each axis of the box `side` wide
+// about `centre`.
+float3 box_point(float3 centre, float side, uint cell, uint cells, inout Rng rng)
+{
+    float3 place = float3(cell % cells, cell / cells % cells, cell / (cells * cells));
+    return centre + ((place + rng.next4().xyz) / float(cells) - 0.5) * side;
+}
+
+// Where a path from `pos` along `dir`, near `cascade`, ends after at most `collisions`
+// collisions, every scatter with the phase's reduced peak: the sun's light it scattered
+// on the way per unit irradiance, and whether it left the clouds, along which direction
+// and after how many collisions.
+struct PathEnd
+{
+    float scattered;
+    bool left;
+    float3 dir;
+    uint met;
+
+    __init(float3 pos, float3 dir, uint cascade, uint collisions, inout Rng rng)
+    {
+        float extinction = bench.medium.x * bench.origin.w;
+        float3 sun = frame.sun_direction.xyz;
+        bool sun_shines = (bench.options.z & CLOUD_BENCH_SUN) != 0;
+        scattered = 0.0;
+        left = false;
+        for (met = 0; met < collisions; met++)
+        {
+            float t = brick_collision(pos, dir, cascade, extinction, rng);
+            if (t < 0.0)
+            {
+                left = true;
+                break;
+            }
+            pos += t * dir;
+            cascade = cascade_of(pos, cascade);
+            if (sun_shines)
+                scattered += cloud_phase(dot(dir, sun), true) * brick_transmittance(pos, sun, cascade, extinction, rng);
+            dir = sample_cloud_phase(rng.next4().xyz, dir, true);
+        }
+        this.dir = dir;
+    }
+};
+
+// A thread to a sample: `network.counts.z` paths from its point, and as many on from it
+// as its view's.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void network_paths(uint3 thread: SV_DispatchThreadID)
@@ -269,47 +370,44 @@ void network_paths(uint3 thread: SV_DispatchThreadID)
         return;
     float3 origin = float3(network_samples[base], network_samples[base + 1], network_samples[base + 2]);
     uint first = uint(network_samples[base + 3]);
+    float3 view = float3(network_samples[base + SAMPLE_VIEW], network_samples[base + SAMPLE_VIEW + 1], network_samples[base + SAMPLE_VIEW + 2]);
     // Keyed apart from the points' draws and from every other dispatch's.
     Rng rng = Rng(uint2(index & 0xffff, index >> 16), 0x9e3779b9u * (network.counts.y + 1) + network.counts.w);
-    float extinction = bench.medium.x * bench.origin.w;
-    float3 sun = frame.sun_direction.xyz;
-    bool sun_shines = (bench.options.z & CLOUD_BENCH_SUN) != 0;
     ReadFrame read = ReadFrame();
     float tally[TALLY_VALUES];
     for (uint value = 0; value < TALLY_VALUES; value++)
         tally[value] = 0.0;
     for (uint path = 0; path < network.counts.z; path++)
     {
-        float3 pos = origin;
-        float3 dir = sample_sphere_uniform(rng.next4().xy);
-        uint cascade = first;
-        float scattered = 0.0;
-        for (uint bounce = 0; bounce < bench.options.y; bounce++)
+        PathEnd end = PathEnd(origin, sample_sphere_uniform(rng.next4().xy), first, bench.options.y, rng);
+        tally[0] += end.scattered;
+        tally[1] += end.scattered * end.scattered;
+        if (end.left)
         {
-            float t = brick_collision(pos, dir, cascade, extinction, rng);
-            if (t < 0.0)
-            {
-                float3 radiance = bench_sky.SampleLevel(linear_repeat_u, sky_uv(dir), 0.0).rgb;
-                float luminance = dot(radiance, REC709_LUMINANCE);
-                tally[TALLY_SKY] += radiance.r;
-                tally[TALLY_SKY + 1] += radiance.g;
-                tally[TALLY_SKY + 2] += radiance.b;
-                tally[TALLY_SKY + 3] += luminance * luminance;
-                tally[TALLY_UNSCATTERED] += bounce == 0 ? 1.0 : 0.0;
-                float basis[SH3_COUNT] = sh_basis<3>(dir);
-                for (uint j = 0; j < SH3_COUNT; j++)
-                    tally[TALLY_HARMONICS + j] += basis[j];
-                tally[TALLY_PARTS + sky_part(read, dir)] += 1.0;
-                break;
-            }
-            pos += t * dir;
-            cascade = cascade_of(pos, cascade);
-            if (sun_shines)
-                scattered += cloud_phase(dot(dir, sun), true) * brick_transmittance(pos, sun, cascade, extinction, rng);
-            dir = sample_cloud_phase(rng.next4().xyz, dir, true);
+            float3 radiance = bench_sky.SampleLevel(linear_repeat_u, sky_uv(end.dir), 0.0).rgb;
+            float luminance = dot(radiance, REC709_LUMINANCE);
+            tally[TALLY_SKY] += radiance.r;
+            tally[TALLY_SKY + 1] += radiance.g;
+            tally[TALLY_SKY + 2] += radiance.b;
+            tally[TALLY_SKY + 3] += luminance * luminance;
+            tally[TALLY_UNSCATTERED] += end.met == 0 ? 1.0 : 0.0;
+            float basis[SH3_COUNT] = sh_basis<3>(end.dir);
+            for (uint j = 0; j < SH3_COUNT; j++)
+                tally[TALLY_HARMONICS + j] += basis[j];
+            tally[TALLY_PARTS + sky_part(read, end.dir)] += 1.0;
         }
-        tally[0] += scattered;
-        tally[1] += scattered * scattered;
+        // The point is the view's first collision, whose scatter keeps the phase's peak
+        // as the reference's first does.
+        PathEnd seen = PathEnd(origin, sample_cloud_phase(rng.next4().xyz, view, false), first, bench.options.y - 1, rng);
+        tally[TALLY_VIEW] += seen.scattered;
+        tally[TALLY_VIEW + 1] += seen.scattered * seen.scattered;
+        if (seen.left)
+        {
+            float3 radiance = bench_sky.SampleLevel(linear_repeat_u, sky_uv(seen.dir), 0.0).rgb;
+            tally[TALLY_VIEW + 2] += radiance.r;
+            tally[TALLY_VIEW + 3] += radiance.g;
+            tally[TALLY_VIEW + 4] += radiance.b;
+        }
     }
     for (uint value = 0; value < TALLY_VALUES; value++)
         network_tally[TALLY_VALUES * index + value] += tally[value];
@@ -324,9 +422,12 @@ static const float OUTPUT_MAX = 6.0;
 static const uint GROUP_ROW = 1u << 10;
 
 // The corners the network lights, each once though as many as eight bricks share it:
-// per corner, BRICK_CORNERS times its slot and which of its brick's it is.
+// per corner, BRICK_CORNERS times its slot and which of its brick's it is. From
+// BRICK_CORNERS times the pool's slots on, the nodes it lights that are not corners, in
+// a cascade lit at every node: per node, BRICK_NODES times its slot and its index.
 RWStructuredBuffer<uint> network_nodes;
-// The corners listed so far, and those of the list `count_nodes` closed.
+// The corners listed so far and those of the list `count_nodes` closed, then the same
+// of the other nodes.
 RWStructuredBuffer<uint> network_cursor;
 RWStructuredBuffer<uint> network_arguments;
 
@@ -360,18 +461,31 @@ struct LitBrick
 };
 
 // Per corner of the group's brick, whether the brick lights it; and where its corners
-// start in the list.
+// and its other nodes start in their lists.
 static groupshared uint corner_listed[BRICK_CORNERS];
 static groupshared uint corners_first;
+static groupshared uint between_first;
+
+// The nodes of a brick, and those of them not corners.
+static const uint BRICK_NODES = LIGHT_SAMPLES * LIGHT_SAMPLES * LIGHT_SAMPLES;
+static const uint NODES_BETWEEN = BRICK_NODES - BRICK_CORNERS;
+
+// The node of a brick at `index`, x fastest.
+uint3 brick_node(uint index)
+{
+    return uint3(index % LIGHT_SAMPLES, index / LIGHT_SAMPLES % LIGHT_SAMPLES, index / (LIGHT_SAMPLES * LIGHT_SAMPLES));
+}
 
 // A group to a slot, a thread to a corner of its brick: lists the corners the brick
-// lights.
+// lights, and in a cascade lit at every node its other nodes.
 [shader("compute")]
 [numthreads(2, 2, 2)]
 void list_nodes(uint3 group: SV_GroupID, uint3 corner: SV_GroupThreadID, uint thread: SV_GroupIndex)
 {
     LitBrick brick;
-    bool own = brick.find(group) && corner_owner(brick.cascade, brick.place + corner).x == brick.slot;
+    bool found = brick.find(group);
+    bool own = found && corner_owner(brick.cascade, brick.place + corner).x == brick.slot;
+    bool every = found && brick.cascade >= bench.far_light.z;
     corner_listed[thread] = uint(own);
     GroupMemoryBarrierWithGroupSync();
     if (thread == 0)
@@ -380,8 +494,23 @@ void list_nodes(uint3 group: SV_GroupID, uint3 corner: SV_GroupThreadID, uint th
         for (uint i = 0; i < BRICK_CORNERS; i++)
             count += corner_listed[i];
         InterlockedAdd(network_cursor[0], count, corners_first);
+        if (every)
+            InterlockedAdd(network_cursor[2], NODES_BETWEEN, between_first);
     }
     GroupMemoryBarrierWithGroupSync();
+    if (every)
+    {
+        // The thread takes every BRICK_CORNERS-th node between corners from its own on.
+        uint between = 0;
+        for (uint index = 0; index < BRICK_NODES; index++)
+        {
+            if (all(brick_node(index) % (LIGHT_SAMPLES - 1) == 0))
+                continue;
+            if (between % BRICK_CORNERS == thread)
+                network_nodes[BRICK_CORNERS * bricks.size.z + between_first + between] = BRICK_NODES * brick.slot + index;
+            between++;
+        }
+    }
     if (!own)
         return;
     uint before = 0;
@@ -390,53 +519,89 @@ void list_nodes(uint3 group: SV_GroupID, uint3 corner: SV_GroupThreadID, uint th
     network_nodes[corners_first + before] = BRICK_CORNERS * brick.slot + thread;
 }
 
-// Closes the list for the kernels over it, whose groups it counts, and empties it for
-// the next frame's.
+// Closes the lists for the kernels over them, whose groups it counts, over the corners
+// and over every listed node, and empties them for the next frame's.
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void count_nodes()
 {
     uint corners = network_cursor[0];
+    uint between = network_cursor[2];
     network_cursor[0] = 0;
     network_cursor[1] = corners;
-    uint groups = (corners + NODE_GROUP - 1) / NODE_GROUP;
-    network_arguments[0] = min(groups, GROUP_ROW);
-    network_arguments[1] = (groups + GROUP_ROW - 1) / GROUP_ROW;
-    network_arguments[2] = 1;
+    network_cursor[2] = 0;
+    network_cursor[3] = between;
+    for (uint list = 0; list < 2; list++)
+    {
+        uint groups = (corners + list * between + NODE_GROUP - 1) / NODE_GROUP;
+        network_arguments[3 * list] = min(groups, GROUP_ROW);
+        network_arguments[3 * list + 1] = (groups + GROUP_ROW - 1) / GROUP_ROW;
+        network_arguments[3 * list + 2] = 1;
+    }
 }
 
-// A thread to a listed corner: the network's light there, the sun's less the beam
-// through the rescaled medium, which the view's march adds at each of its steps. With
-// `network.counts.y` not zero each direction is walked from the corner, which is slow
-// and what the ways stand in for.
-[shader("compute")]
-[numthreads(NODE_GROUP, 1, 1)]
-void network_light_nodes(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID)
+[format("rg16f")]
+RWTexture3D<float2> brick_falloff_target;
+
+// The network's light at node `node` of the lit brick at `brick` of `cascade`, into its
+// slot `slot`: the sun's less the beam through the rescaled medium, which the view's
+// march adds at each of its steps, and how fast what is left falls with the depth
+// towards the sun. With `network.counts.y` not zero each direction is walked from the
+// node, which is slow and what the ways stand in for; with `bench.detail.y` on, a node
+// not a corner walks out that many bricks and reads the ways from there.
+void light_node(uint slot, uint cascade, uint3 brick, uint3 node)
 {
-    uint listed = (group.y * GROUP_ROW + group.x) * NODE_GROUP + thread.x;
-    if (listed >= network_cursor[1])
-        return;
-    uint slot = network_nodes[listed] / BRICK_CORNERS;
-    uint3 corner = brick_corner(network_nodes[listed] % BRICK_CORNERS);
-    uint index = brick_slots[slot];
-    uint side = bricks.size.x;
-    uint cascade = index / (side * side * side);
-    uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);
-    float3 pos = bricks.corners[cascade].xyz + float3(brick + corner) * brick_edge(cascade);
-    float inputs[NETWORK_INPUTS] = network_reads(slot, cascade, brick, pos, network.counts.y != 0);
+    float3 pos = bricks.corners[cascade].xyz + (float3(brick) + float3(node) / float(LIGHT_SAMPLES - 1)) * brick_edge(cascade);
+    // A corner's ways are its own; elsewhere they are the corners' unless marched.
+    bool corner = all(node != 1);
+    float inputs[NETWORK_INPUTS] = network_reads(slot, cascade, brick, pos, network.counts.y != 0, corner ? 0 : bench.detail.y);
+    float rate;
+    float outputs[NETWORK_OUTPUTS] = network_outputs(inputs, rate);
     // Held to the range the network was fitted within, whatever it reads.
-    float outputs[NETWORK_OUTPUTS] = network_outputs(inputs);
+    rate = outputs[0] > OUTPUT_MIN && outputs[0] < OUTPUT_MAX ? rate : 0.0;
     for (uint o = 0; o < NETWORK_OUTPUTS; o++)
         outputs[o] = clamp(outputs[o], OUTPUT_MIN, OUTPUT_MAX);
     // The bare sky's fluence: its radiance over every direction.
     float3 bare = (bench.options.z & CLOUD_BENCH_SKY) != 0 ? sqrt(4.0 * PI) * bench_sun.Load(int3(1, 0, 0)).rgb : float3(0.0);
     // The first input is the log of one more than the transport depth towards the sun.
-    brick_light_target[light_texel(slot) + (LIGHT_SAMPLES - 1) * corner] = float4(exp(outputs[0]) - exp(1.0 - exp(inputs[0])), exp(float3(outputs[1], outputs[2], outputs[3])) * bare);
+    float towards = exp(inputs[0]) - 1.0;
+    float beam = exp(-towards);
+    float sun = exp(outputs[0]);
+    // The scattered sun is held no less than none: a node where the network falls short
+    // of the beam would otherwise take it from the shadowed points beside it.
+    float scattered = max(sun - beam, 0.0);
+    // Its fall is the whole sun's less the beam's own, held to the beam's rate at most
+    // either way, past which carrying it from the node would outgrow what feeds it.
+    float falls = scattered > 0.0 ? clamp(-(sun * rate / (1.0 + towards) + beam) / scattered, -1.0, 1.0) : 0.0;
+    uint3 texel = light_texel(slot) + node;
+    brick_light_target[texel] = float4(scattered, exp(float3(outputs[1], outputs[2], outputs[3])) * bare);
+    brick_falloff_target[texel] = float2(towards, falls);
+}
+
+// A thread to a listed node, the corners' and then the others': the network's light
+// there.
+[shader("compute")]
+[numthreads(NODE_GROUP, 1, 1)]
+void network_light_nodes(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID)
+{
+    uint listed = (group.y * GROUP_ROW + group.x) * NODE_GROUP + thread.x;
+    uint corners = network_cursor[1];
+    if (listed >= corners + network_cursor[3])
+        return;
+    bool corner = listed < corners;
+    uint entry = corner ? network_nodes[listed] : network_nodes[BRICK_CORNERS * bricks.size.z + listed - corners];
+    uint per_slot = corner ? BRICK_CORNERS : BRICK_NODES;
+    uint slot = entry / per_slot;
+    uint index = brick_slots[slot];
+    uint side = bricks.size.x;
+    uint3 node = corner ? (LIGHT_SAMPLES - 1) * brick_corner(entry % per_slot) : brick_node(entry % per_slot);
+    light_node(slot, index / (side * side * side), uint3(index % side, index / side % side, index / (side * side) % side), node);
 }
 
 // A group to a slot, a thread to a node of its brick: the mean of the light at the
 // brick's corners the node lies between, each read where the brick that lit it holds
-// it. A corner the brick lit itself is left as it is.
+// it. A corner the brick lit itself is left as it is, as is every node of a cascade
+// lit at every node (`bench.far_light.z` on), which `network_light_nodes` lit.
 [shader("compute")]
 [numthreads(LIGHT_SAMPLES, LIGHT_SAMPLES, LIGHT_SAMPLES)]
 void share_nodes(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
@@ -444,7 +609,10 @@ void share_nodes(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     LitBrick brick;
     if (!brick.find(group))
         return;
+    if (brick.cascade >= bench.far_light.z && any(node == 1))
+        return;
     float4 sum = 0.0;
+    float2 falloff = 0.0;
     float count = 0.0;
     bool lit_here = false;
     for (uint choice = 0; choice < BRICK_CORNERS; choice++)
@@ -454,11 +622,15 @@ void share_nodes(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
             continue;
         uint4 owner = corner_owner(brick.cascade, brick.place + corner);
         lit_here = all(node != 1) && owner.x == brick.slot;
-        sum += brick_light_target[light_texel(owner.x) + (LIGHT_SAMPLES - 1) * owner.yzw];
+        uint3 texel = light_texel(owner.x) + (LIGHT_SAMPLES - 1) * owner.yzw;
+        sum += brick_light_target[texel];
+        falloff += brick_falloff_target[texel];
         count += 1.0;
     }
-    if (!lit_here)
-        brick_light_target[light_texel(brick.slot) + node] = sum / count;
+    if (lit_here)
+        return;
+    brick_light_target[light_texel(brick.slot) + node] = sum / count;
+    brick_falloff_target[light_texel(brick.slot) + node] = falloff / count;
 }
 
 // A group to a slot, a thread to a node of its brick: the light there by

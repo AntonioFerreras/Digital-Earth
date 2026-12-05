@@ -51,7 +51,7 @@ const usage =
     \\                                 its multiple-scattering table), for accuracy studies
     \\  --no-clouds                    leave the cloud shell out of presets that have one
     \\  --clouds-only                  the clouds alone: no air and a black surface
-    \\  --bench-view reference|approximation|split|error|coverage|preview
+    \\  --bench-view reference|approximation|split|error|coverage|preview|cascades
     \\                                 what the cloud_bench mode shows (default: the config's)
     \\  --out-graph <file>             also the cloud bench's sphere light's cells as the
     \\                                 last frame left them, for
@@ -60,6 +60,17 @@ const usage =
     \\                                 bench's light, for python/clouds/light_network:
     \\                                 every frame traces 64 paths from each
     \\  --samples <n>                  how many of them (default: 32768)
+    \\  --samples-collide               draw them where the view first collides with the
+    \\                                 cloud, not where it first scatters in the rescaled
+    \\                                 medium
+    \\  --time-every-frame             wait for each frame to finish, so that the GPU's
+    \\                                 timings cover every frame, not the first few
+    \\  --samples-grid <n>             draw them instead on a grid n pixels across, of the
+    \\                                 render's shape, one to a pixel where its view first
+    \\                                 collides with the cloud
+    \\  --view-network <file.f32>      the cloud bench's view network, from
+    \\                                 python/clouds/light_network/train_view.py, in
+    \\                                 place of the one built in
     \\  --light-network <file.f32>     the cloud bench's light network, from
     \\                                 python/clouds/light_network/export.py, in place
     \\                                 of the one built in
@@ -118,7 +129,11 @@ const RenderArguments = struct {
     out_graph_path: ?[]const u8 = null,
     out_samples_path: ?[]const u8 = null,
     light_network_path: ?[]const u8 = null,
+    view_network_path: ?[]const u8 = null,
     network_samples: u32 = 32768,
+    samples_grid: u32 = 0,
+    samples_collide: bool = false,
+    time_every_frame: bool = false,
     single_scattering: bool = false,
     no_clouds: bool = false,
     clouds_only: bool = false,
@@ -236,12 +251,20 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.render.out_linear_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--out-graph")) {
             arguments.render.out_graph_path = try nextValue(args, &index);
+        } else if (std.mem.eql(u8, arg, "--view-network")) {
+            arguments.render.view_network_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--light-network")) {
             arguments.render.light_network_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--out-samples")) {
             arguments.render.out_samples_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--samples")) {
             arguments.render.network_samples = try parseCount(arg, try nextValue(args, &index), render.CloudBench.samples_max);
+        } else if (std.mem.eql(u8, arg, "--samples-collide")) {
+            arguments.render.samples_collide = true;
+        } else if (std.mem.eql(u8, arg, "--time-every-frame")) {
+            arguments.render.time_every_frame = true;
+        } else if (std.mem.eql(u8, arg, "--samples-grid")) {
+            arguments.render.samples_grid = try parseCount(arg, try nextValue(args, &index), render.CloudBench.samples_max);
         } else if (std.mem.eql(u8, arg, "--single-scattering")) {
             arguments.render.single_scattering = true;
         } else if (std.mem.eql(u8, arg, "--no-clouds")) {
@@ -442,6 +465,14 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         },
         else => return error.InvalidArguments,
     };
+    if (options.view_network_path) |path| switch (renderer.mode) {
+        .cloud_bench => |*mode| {
+            const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
+            defer gpa.free(bytes);
+            try mode.setViewWeights(bytes);
+        },
+        else => return error.InvalidArguments,
+    };
     log.info("setup {d:.0} ms", .{milliseconds(start.durationTo(Io.Timestamp.now(io, .awake)))});
 
     for (jobs) |job| {
@@ -463,14 +494,21 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
         }
         renderer.cloud_bench = job_config.cloud_bench;
         renderer.restart();
+        switch (renderer.mode) {
+            .cloud_bench => |*mode| mode.bricks.forget(),
+            else => {},
+        }
         if (job.out_samples != null) switch (renderer.mode) {
-            .cloud_bench => |*mode| try mode.askSamples(.{ .samples = options.network_samples, .seed = job.samples_seed }),
+            .cloud_bench => |*mode| try mode.askSamples(samplesRequest(options, job.samples_seed)),
             else => return error.InvalidArguments,
         };
         const frame_view = job_config.camera.view(job_config.sunDirection());
         try streamTiles(io, device, &renderer, frame_view, job_config.tone());
         const render_start = Io.Timestamp.now(io, .awake);
-        for (0..job.spp) |_| try renderer.render(frame_view, job_config.tone());
+        for (0..job.spp) |_| {
+            try renderer.render(frame_view, job_config.tone());
+            if (options.time_every_frame) try device.waitIdle();
+        }
         try device.waitIdle();
         const render_ms = milliseconds(render_start.durationTo(Io.Timestamp.now(io, .awake)));
         std.debug.assert(renderer.sampleCount() == job.spp);
@@ -484,7 +522,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
                 var text: [render.GpuLaps.Report.text_len]u8 = undefined;
                 std.debug.print("gpu ms a part, over the frames it ran in of {d} timed: {s}\n", .{ mode.laps.total.frames, mode.laps.total.write(&text) });
                 const taken, const room = try mode.brickUsage();
-                std.debug.print("bricks of voxels: {d} of the pool's {d}; sphere lists: {d} cells of {d}, {d} words of {d}\n", .{ taken.slots, room.slots, taken.list_cells, room.list_cells, taken.list_words, room.list_words });
+                std.debug.print("bricks of voxels: {d} of the pool's {d}, {d} filled in the last frame; sphere lists: {d} cells of {d}, {d} words of {d}\n", .{ @min(taken.slots, room.slots) - taken.free, room.slots, taken.fresh, taken.list_cells, room.list_cells, taken.list_words, room.list_words });
                 std.debug.print("a voxel spans up to {d:.1} pixels where a cascade hands the view to the next\n", .{mode.voxel_pixels});
                 if (taken.brick_spheres > 0) std.debug.print("a brick was reached by {d} spheres, and read from {d}\n", .{ taken.brick_spheres, room.brick_spheres });
                 if (try mode.graphUsage()) |graph| {
@@ -520,6 +558,14 @@ fn loadJobs(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []co
 }
 
 /// The command line's choices over a config's.
+/// The samples `options` asks for, drawn by `seed`: on a grid `samples_grid` pixels
+/// across of the render's shape, or anywhere in the frame.
+fn samplesRequest(options: RenderArguments, seed: u32) render.CloudBench.LightNetwork.Request {
+    if (options.samples_grid == 0) return .{ .samples = options.network_samples, .seed = seed, .collide = options.samples_collide };
+    const down = @max(options.samples_grid * options.size[1] / options.size[0], 1);
+    return .{ .samples = @min(options.samples_grid * down, render.CloudBench.samples_max), .seed = seed, .grid = .{ options.samples_grid, down } };
+}
+
 fn applyRenderOverrides(config: *viewer.Config, options: RenderArguments, bench_view: ?render.scene.CloudBench.View) void {
     if (options.mode) |mode| config.mode = mode;
     if (options.preset) |preset| config.preset = preset;
