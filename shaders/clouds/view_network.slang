@@ -63,6 +63,8 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
     float share = 1.0 - cloud_phase_mean_cosine(true);
     float full = bench.medium.x * bench.origin.w;
     bool lattice = (bench.options.z & CLOUD_BENCH_NARROW_SUN_LATTICE) != 0;
+    // Each tap's cascade is searched for from the last tap's.
+    uint near = 0;
     for (uint level = first; level < STENCIL_LEVELS; level++)
     {
         float far = stencil_reach(level);
@@ -70,12 +72,15 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
         {
             float3 tap = pos + far * mul(stencil_direction(d), axes);
             uint value = 2 * ((level - first) * STENCIL_DIRECTIONS + d);
-            uint cascade = cascade_of(tap, 0);
+            uint cascade = cascade_of(tap, near);
+            near = min(cascade, bricks.size.y - 1);
             float2 read;
-            if (cascade < bricks.size.y && far < brick_edge(cascade))
+            if (cascade >= bricks.size.y)
+                read = float2(0.0, 1.0);
+            else if (far < brick_edge(cascade))
             {
-                BrickWalk walk = BrickWalk(tap, sun, 0.0, cascade);
-                if (walk.active() && !walk.air())
+                BrickWalk walk = BrickWalk(tap, cascade);
+                if (!walk.air())
                 {
                     float depth = lattice ? walk.lattice_sun_depth(tap, STENCIL_DEPTH_MAX) : walk.sun_depth(tap, full, STENCIL_DEPTH_MAX, 0.5);
                     read = float2(walk.density(tap), exp(-share * depth));
@@ -84,7 +89,7 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
                     read = float2(0.0, sun_shadow(tap).x);
             }
             else
-                read = pyramid_reads(tap, far);
+                read = pyramid_reads_in(tap, far, cascade);
             reads[value] = read.x;
             reads[value + 1] = read.y;
         }

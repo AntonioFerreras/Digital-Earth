@@ -2445,3 +2445,63 @@ bench, both depths from the lattice, against the references:
 The fit wins back a little on the cumulus and loses a little on the large clouds:
 on average neither. The lattice's cost is the beam's detail within a quarter of a
 brick, which no fit recovers.
+
+## The view network's march, profiled
+
+`cumulus-test` at 1920x1080, both sun depths from the lattice, every frame timed
+(`--time-every-frame`), interleaved runs and their medians. The driver's statistics are
+`VK_KHR_pipeline_executable_properties`'. Headless, Nsight Graphics exports only the
+whole trace's totals, so the parts are found by ablation, each behind a branch the
+compiler cannot fold.
+
+As one kernel the march took 5.3 ms at 168 registers a thread, so a quarter of the SM's
+warps at once, with the stencil's 280 floats in local memory:
+
+| part | ms |
+| --- | --- |
+| the view's march, the single scatter, the air | 2.85 |
+| its sun depths from the lattice | 0.22 |
+| the stencil's taps | 1.76 (narrow 0.87, far reads 0.21, the rest the taps' own work) |
+| the network | 0.45 alone, overlapped with the taps |
+
+Without the network's code the same march compiles to 80 registers and takes 2.30 ms:
+the network's registers cost the march its occupancy. So the march is now three
+kernels:
+
+- `view_network_main` marches (72 registers) and lists its points. A wave sums its
+  points (`WaveActiveSum`), one lane reserves their room with one atomic, and each lane
+  writes its own from the wave's prefix sum (`WavePrefixSum`). A wave's points lie
+  together, and no pixel of sky is listed.
+- `view_network_points` lights one listed point a thread (128 registers), over groups
+  `view_network_point_groups` counts. Its waves run the tensor cores full.
+- `view_network_gather` sums each pixel's points by their shares and takes the pixel
+  through the air.
+
+The taps also search for their cascade once, from the last tap's, rather than again in
+the pyramid's read. A narrow tap finds its brick by `BrickWalk(at, cascade)`, a lookup,
+not a walk's start.
+
+| | ms | error, against the reference |
+| --- | --- | --- |
+| one kernel | 5.62 | 0.0446 |
+| three kernels | 4.61 (march 1.69, points 2.09, gather 0.81) | |
+| and the cheaper taps | 4.42 | 0.0446 (bias −0.0068 against −0.0066) |
+
+Against one kernel a frame differs by 9e-6 a pixel, which is the floor two runs of the
+same build show. Over the session the GPU also ran about 1.5 times slower throughout
+(one kernel 9.05 ms, three 6.73): the ratio held.
+
+Tried and dropped:
+
+| | points ms, against 2.65–2.74 |
+| --- | --- |
+| the stencil read a level at a time, each level's chunk to the tensor cores as it is read | 3.51 (168 registers) |
+| the same, its directions unrolled | 4.56 (890 KB of code) |
+| the first layer in dense chunks of 32 inputs (7, not 8) | 2.95 (168 registers) |
+| dense chunks of 64 | 3.71 (255 registers) |
+| the air marched in the march, the gather only summing | no change in the total |
+
+The inputs' normalisation (two uniform loads an input) and the point's own walk to the
+sun cost nothing measurable. Without the taps the network alone takes 1.45 ms, without
+the network the taps 2.26: they hide each other's latency. Building the first chunk
+before the stencil's taps, as the network does, keeps the registers lowest.

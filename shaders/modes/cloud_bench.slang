@@ -590,8 +590,27 @@ struct NetworkMarch : IViewMarch
 // scene.zig's `view_network_points_max`.
 static const uint VIEW_NETWORK_POINTS_MAX = 4;
 
+// The view network's points as the march lists them, each its position and its pixel
+// and cascade; once `view_network_points` has lit it, the light it scatters towards
+// the camera, before its share.
+RWStructuredBuffer<uint4> bench_points;
+// Per pixel, two entries: the march's single-scattered radiance and the view's
+// transmittance; then where along it the cloud lies, and where its points begin in
+// `bench_points` and how many there are.
+RWStructuredBuffer<uint4> bench_pixel_points;
+// The points listed so far; `view_network_points`' groups; their count.
+RWStructuredBuffer<uint> bench_point_count;
+static const uint POINT_GROUP_ROW = 1u << 10;
+static const uint POINT_GROUP_THREADS = 64;
+static const uint POINT_CASCADE_BITS = 3;
+
+// The march of the view network's light: the sun's single scatter, and the points
+// that the network lights, listed for `view_network_points` with a wave's points
+// together, so that its waves run the network full. Apart, the march keeps the few
+// registers it needs and the network's waves hold no pixel of sky.
 [shader("compute")]
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformBallot, spvGroupNonUniformArithmetic)]
 void view_network_main(uint3 thread: SV_DispatchThreadID)
 {
     CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
@@ -600,25 +619,81 @@ void view_network_main(uint3 thread: SV_DispatchThreadID)
     float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     NetworkMarch march = NetworkMarch(ray.dir, phases.y, ray.s.rng.next4().x);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
-    Light light = march.light;
-    float3 radiance = march.radiance;
-    // The bare sky's mean radiance, its first harmonic's share.
-    float3 mean_sky = light.sky ? bench_sun.Load(int3(1, 0, 0)).rgb / sqrt(4.0 * PI) : float3(0.0);
-    float full = bench_extinction();
+    uint wave_found = WaveActiveSum(march.found);
+    uint listed = 0;
+    if (WaveIsFirstLane())
+        InterlockedAdd(bench_point_count[0], wave_found, listed);
+    uint first = WaveReadLaneFirst(listed) + WavePrefixSum(march.found);
+    uint pixel = ray.s.pixel.y * frame.frame.y + ray.s.pixel.x;
     for (uint k = 0; k < march.found; k++)
+        bench_points[first + k] = uint4(asuint(march.points[k].xyz), pixel << POINT_CASCADE_BITS | uint(march.points[k].w));
+    bench_pixel_points[2 * pixel] = uint4(asuint(march.radiance), asuint(march.transmittance));
+    bench_pixel_points[2 * pixel + 1] = uint4(asuint(depth), first, march.found, 0);
+}
+
+// `view_network_points`' groups, for the points the march listed, whose count it
+// starts again from for the next frame's march.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void view_network_point_groups()
+{
+    uint count = bench_point_count[0];
+    uint groups = (count + POINT_GROUP_THREADS - 1) / POINT_GROUP_THREADS;
+    bench_point_count[1] = min(groups, POINT_GROUP_ROW);
+    bench_point_count[2] = (groups + POINT_GROUP_ROW - 1) / POINT_GROUP_ROW;
+    bench_point_count[3] = 1;
+    bench_point_count[4] = count;
+    bench_point_count[0] = 0;
+}
+
+// The view network's light at a point the march listed.
+[shader("compute")]
+[numthreads(POINT_GROUP_THREADS, 1, 1)]
+void view_network_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
+{
+    uint at = (group.y * POINT_GROUP_ROW + group.x) * POINT_GROUP_THREADS + index;
+    if (at >= bench_point_count[4])
+        return;
+    uint4 listed = bench_points[at];
+    float3 pos = asfloat(listed.xyz);
+    uint pixel = listed.w >> POINT_CASCADE_BITS;
+    float3 view = camera_direction(float2(pixel % frame.frame.y, pixel / frame.frame.y) + 0.5);
+    Light light = Light();
+    float3 radiance = 0.0;
+    BrickWalk walk = BrickWalk(pos, light.sun_direction, 0.0, listed.w & ((1u << POINT_CASCADE_BITS) - 1));
+    if (walk.active() && !walk.air())
     {
-        float3 pos = march.points[k].xyz;
-        BrickWalk walk = BrickWalk(pos, light.sun_direction, 0.0, uint(march.points[k].w));
-        if (!walk.active() || walk.air())
-            continue;
-        float towards = walk.sun_depth(pos, full, FLOAT_MAX, 0.5);
+        // The bare sky's mean radiance, its first harmonic's share.
+        float3 mean_sky = light.sky ? bench_sun.Load(int3(1, 0, 0)).rgb / sqrt(4.0 * PI) : float3(0.0);
+        float towards = walk.sun_depth(pos, bench_extinction(), FLOAT_MAX, 0.5);
         float past = max(sun_ray_depth(walk.cascade, pos) - towards, 0.0);
-        float4 lit = view_light(pos, ray.dir, walk.cascade, towards, past, walk.density(pos));
-        radiance += (light.sun * lit.x + mean_sky * lit.yzw) / float(march.shares);
+        float4 lit = view_light(pos, view, walk.cascade, towards, past, walk.density(pos));
+        radiance = light.sun * lit.x + mean_sky * lit.yzw;
     }
-    radiance = light.through_air(ray.dir, radiance, float3(march.transmittance), depth, phases.z);
+    bench_points[at] = uint4(asuint(radiance), 0);
+}
+
+// The view network's approximation of the pixel: the march's radiance and its points'
+// light, each point standing for its share of the view's opacity, through the air.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void view_network_gather(uint3 thread: SV_DispatchThreadID)
+{
+    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    if (!ray.s.valid)
+        return;
+    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    uint pixel = ray.s.pixel.y * frame.frame.y + ray.s.pixel.x;
+    uint4 marched = bench_pixel_points[2 * pixel];
+    uint4 points = bench_pixel_points[2 * pixel + 1];
+    float3 lit = 0.0;
+    for (uint k = 0; k < points.z; k++)
+        lit += asfloat(bench_points[points.y + k].xyz);
+    float3 radiance = asfloat(marched.xyz) + lit / float(clamp(bench.detail.w, 1, VIEW_NETWORK_POINTS_MAX));
+    float transmittance = asfloat(marched.w);
+    radiance = Light().through_air(ray.dir, radiance, float3(transmittance), asfloat(points.x), phases.z);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
-    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
+    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - transmittance);
 }
 
 // The approximation by the sphere light. The rescaled medium counts the light the

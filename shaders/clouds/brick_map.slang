@@ -289,6 +289,30 @@ public struct BrickWalk
         enter(start);
     }
 
+    // The stretch of `cascade`'s brick that holds `at`, `cascade` the finest that does,
+    // for reads at `at` alone: no walk goes on from it, though one may start from it.
+    public __init(float3 at, uint cascade)
+    {
+        pos = at;
+        dir = 0.0;
+        inverse = 0.0;
+        start = 0.0;
+        stop = 0.0;
+        left = 1;
+        stepping = false;
+        step = 0;
+        next = 0.0;
+        apart = 0.0;
+        this.cascade = cascade;
+        float edge = brick_edge(cascade);
+        float3 corner = bricks.corners[cascade].xyz;
+        brick = int3(min(uint3((at - corner) / edge), bricks.size.x - 1));
+        uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
+        bool cloudy = uint(brick.y) >= rows.x && uint(brick.y) < rows.y;
+        word = cloudy && brick_groups[group_index(cascade, uint3(brick) / GROUP_BRICKS)] != 0 ? brick_table[brick_index(cascade, uint3(brick))] : 0;
+        low = corner + float3(brick) * edge;
+    }
+
     // A walk along `dir` from `pos`, a point of the brick `from` is at and not air:
     // it starts in that brick with no search for its place.
     public __init(BrickWalk from, float3 pos, float3 dir)
@@ -758,7 +782,12 @@ float2 pyramid_level(uint cascade, uint level, float3 pos)
 // means; past the cascades the beam is whole.
 public float2 pyramid_reads(float3 pos, float size)
 {
-    uint cascade = cascade_of(pos, 0);
+    return pyramid_reads_in(pos, size, cascade_of(pos, 0));
+}
+
+// `pyramid_reads` where `cascade` is `cascade_of(pos)`.
+public float2 pyramid_reads_in(float3 pos, float size, uint cascade)
+{
     if (cascade >= bricks.size.y)
         return float2(0.0, 1.0);
     uint top = pyramid_levels() - 1;
