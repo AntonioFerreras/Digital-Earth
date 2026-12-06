@@ -38,30 +38,23 @@ RWStructuredBuffer<float4> cloud_profiles_target;
 
 // How far out of its parent a new sphere's centre lies, in the parent's radii.
 static const float ATTACHMENT = 0.95;
+// A cloud grows in one wave of this many threads: every lane draws alike and keeps
+// alike what the cloud is so far, and the loops over its spheres or a tried sphere's
+// probes are shared out among the lanes, which join their answers by the wave's own
+// operations, with no barrier between the wave's draws.
+static const uint GROW_THREADS = 32;
+// The points of a tried sphere's surface whose share outside every other sphere is
+// how much of it shows.
 static const uint PROBE_COUNT = 96;
-// The cloud so far, in recipe units, and the sphere being tried, for the group's
-// probes: how many of them lie outside every sphere so far.
+// The cloud so far, in recipe units.
 static groupshared float4 grown[CLOUD_SPHERES_MAX];
-static groupshared uint grown_count;
-static groupshared float4 tried;
-static groupshared uint tried_outside;
-static groupshared bool trying;
-// The sphere left out of what the tried one is held against: itself, where a sphere
-// of the cloud is tried for how much of it sticks out of the others, a cumulus's
-// lobe's parent, or NO_PARENT.
-static groupshared uint tried_apart;
-// Whether a cumulus's lobe is tried, which is kept where its middle lies in no sphere
-// but its parent, as its pulses stand, and how many spheres hold that middle.
-static groupshared bool lobing;
-static groupshared uint tried_held;
-// Per sphere of a cumulus, the lobes it has yet to grow, which the group's first
-// thread alone keeps: a lobe grown takes one from it, and a draw that found no room
-// its share of one, so that a crowded sphere is not drawn for long.
+// Per sphere of a cumulus, the lobes it has yet to grow: a lobe grown takes one from
+// it, and a draw that found no room its share of one, so that a crowded sphere is not
+// drawn for long.
 static groupshared float quota[CLOUD_SPHERES_MAX];
-// The spheres so far that overlap the one being tried, by their places in `grown`, in
-// no order: only they can hold a point of its surface.
+// The spheres so far that overlap the one being tried, by their places in `grown`:
+// only they can hold a point of its surface.
 static groupshared uint near[CLOUD_SPHERES_MAX];
-static groupshared uint near_count;
 // How much farther apart than their radii's sum two spheres are still listed as
 // overlapping: far more than the few units in the last place by which a probe misses
 // the tried sphere's surface, so that no sphere that holds one is left out.
@@ -416,7 +409,6 @@ struct Cluster
         cloud_parents_target[first + count] = parent;
         grown[count] = sphere;
         count++;
-        grown_count = count;
     }
 
     // A row of spheres along x from `start` to `stop`, about `z`.
@@ -714,8 +706,10 @@ struct Cluster
         uint base = count;
         // Each base sphere rises by a share of what keeps its bottom under the base's
         // plane, where the air condenses, drawn and blended with its neighbours' as the
-        // density's base draws are, so that the base's top undulates.
-        for (uint k = 0; k < base; k++)
+        // density's base draws are, so that the base's top undulates. A sphere a lane:
+        // the rise leaves every sphere's place across, which the others read, as it was.
+        GroupMemoryBarrierWithWaveSync();
+        for (uint k = WaveGetLaneIndex(); k < base; k += GROW_THREADS)
         {
             float least = FLOAT_MAX;
             float4 weighed = 0.0;
@@ -729,6 +723,7 @@ struct Cluster
             grown[k] = sphere;
             cloud_spheres_target[first + k] = sphere;
         }
+        GroupMemoryBarrierWithWaveSync();
         float radius_sum = 0.0;
         float base_top = 0.0;
         for (uint k = 0; k < base; k++)
@@ -796,9 +791,14 @@ struct Cluster
                     float radius = size * bench.cumulus_columns.x * half_width;
                     float2 from_middle = (pulse == 0 ? apexes[k] : float2(0.0)) + out * float2(cos(turn), sin(turn));
                     at = thermal.xy + from_middle / max(length(from_middle), 1.0) * max(thermal.zw - radius, 0.0);
+                    // A wave's run of the body's spheres at a time, to the first that one
+                    // of them stands too near.
                     clear = true;
-                    for (uint c = grown_body.x; c < count && clear; c++)
-                        clear = distance(at, grown[c].xz) >= max(radius, grown[c].w);
+                    for (uint from = grown_body.x; from < count && clear; from += GROW_THREADS)
+                    {
+                        uint c = from + WaveGetLaneIndex();
+                        clear = WaveActiveAllTrue(c >= count || distance(at, grown[c].xz) >= max(radius, grown[c].w));
+                    }
                 }
                 if (!clear)
                     continue;
@@ -1074,12 +1074,12 @@ struct Cluster
 };
 
 [shader("compute")]
-[numthreads(PROBE_COUNT, 1, 1)]
-void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
+[numthreads(GROW_THREADS, 1, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformVote, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot)]
+void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
 {
     if (group.x >= pool.counts.x)
         return;
-    bool leads = probe == 0;
     CloudRecord record = cloud_records[group.x];
     Cluster cluster = { CLOUD_SPHERES_MAX * group.x, 0, min(record.seed.y, sky_cumulus() ? CLOUD_SPHERES_MAX : RECIPE_SPHERES_MAX), Random(uint64_t(record.seed.x)), record.seed.x };
     bool varied = record.shape.x != 0.0;
@@ -1087,13 +1087,13 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
     // The towers' first sphere and how many they have.
     uint2 towers = 0;
     // How many spheres each step of a varied cloud grows.
-    float wanted[GROW_STEPS];
+    float wanted[GROW_STEPS] = {};
     // A cumulus's fractus: shreds as many as its width is of the widest drawn, of
     // `cumulus_fractus.x`, by a draw hashed apart from `random`; their spheres' places
     // are kept from the cloud's own growth, fewer alike where it grows fewer.
     uint shreds = 0;
     uint kept = 0;
-    if (leads && cumulus)
+    if (cumulus)
     {
         float widest = 0.0;
         for (uint k = 0; k < uint(pool.footprint.z); k++)
@@ -1104,7 +1104,7 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
         cluster.limit -= kept;
         towers = cluster.cumulus(record.place.w, uint(record.shape.y), record.shape.w, record.shape.z / record.place.w, record.turn.xy);
     }
-    else if (leads && varied)
+    else if (varied)
     {
         towers = cluster.vary(record.shape.y);
         // A row's sphere a lobe and a tower's two, as the recipe's own has them, and
@@ -1119,7 +1119,7 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
         for (uint k = 0; k < GROW_STEPS; k++)
             wanted[k] *= fit;
     }
-    else if (leads)
+    else
     {
         for (uint r = 0; r < ROWS; r++)
             cluster.row(-ROW_HALF_LENGTH + ROW_STAGGER * float(r), ROW_HALF_LENGTH, ROW_APART * (float(r) - 0.5 * float(ROWS - 1)));
@@ -1141,7 +1141,7 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
     {
         GrowStep step = grow_steps[index];
         uint2 parents = 0;
-        if (leads && index == 1 && !varied && !cumulus)
+        if (index == 1 && !varied && !cumulus)
         {
             towers.x = cluster.count;
             for (uint k = 0; k < TOWER_SPHERES; k++)
@@ -1150,7 +1150,7 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
         }
         if (index == 1)
             parents = towers;
-        if (leads && varied && !cumulus)
+        if (varied && !cumulus)
             step.wanted = uint(wanted[index]);
         uint left = cumulus ? 0 : step.wanted;
         // How many of a cumulus's step's parents have had their caps measured, one
@@ -1163,142 +1163,154 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
         while (true)
         {
             uint parent = NO_PARENT;
-            bool measuring = false;
-            if (leads)
+            // The sphere tried, and the one left out of what it is held against: itself,
+            // where a sphere of the cloud is tried for how much of it sticks out of the
+            // others, a cumulus's lobe's parent, or NO_PARENT. A cumulus's lobe is kept
+            // where its middle lies in no sphere but its parent, as its pulses stand.
+            float4 tried = 0.0;
+            uint tried_apart = NO_PARENT;
+            bool lobing = false;
+            bool measuring = cumulus && measured < lobed.y && cluster.count < cluster.limit;
+            if (measuring)
             {
-                measuring = cumulus && measured < lobed.y && cluster.count < cluster.limit;
-                lobing = false;
-                if (measuring)
-                {
-                    tried = grown[lobed.x + measured];
-                    tried_apart = lobed.x + measured;
-                    trying = true;
-                }
-                else
-                {
-                    if (cumulus && measured == lobed.y)
-                    {
-                        asked = 0.0;
-                        for (uint k = 0; k < lobed.y; k++)
-                            asked += quota[lobed.x + k];
-                        float fit = min(float(cluster.limit - min(cluster.count, cluster.limit)) / max(asked, FLOAT_MIN), 1.0);
-                        for (uint k = 0; k < lobed.y; k++)
-                            quota[lobed.x + k] *= fit;
-                        asked *= fit;
-                        measured++;
-                    }
-                    // Less than a draw's share left is the sums' rounding.
-                    if (cumulus)
-                        left = asked * float(COLUMN_TRIES) > 1.0 ? 1 : 0;
-                    trying = left > 0 && tries < TRIES_MAX && failed < failed_max && cluster.count < cluster.limit;
-                    tried_apart = NO_PARENT;
-                    if (trying && cumulus)
-                    {
-                        tried = cluster.lobe(lobed, asked, parent);
-                        tried_apart = parent;
-                        lobing = true;
-                    }
-                    else if (trying)
-                        tried = cluster.draw(step, parents, parent);
-                }
-                tried_outside = 0;
-                tried_held = 0;
-                near_count = 0;
+                tried = grown[lobed.x + measured];
+                tried_apart = lobed.x + measured;
             }
-            GroupMemoryBarrierWithGroupSync();
-            // Every thread reads `trying` before the leader, on to the next step, writes
-            // it again: one that read the next step's would stay in this one alone.
-            if (!trying)
+            else
             {
-                GroupMemoryBarrierWithGroupSync();
-                break;
-            }
-            for (uint other = probe; other < grown_count; other += PROBE_COUNT)
-            {
-                float3 apart = tried.xyz - grown[other].xyz;
-                float reach = lobing ? grown[other].w : (1.0 + NEAR_SLACK) * (tried.w + grown[other].w);
-                if (other == tried_apart || dot(apart, apart) >= reach * reach)
-                    continue;
-                if (lobing)
-                    InterlockedAdd(tried_held, 1);
-                else
+                if (cumulus && measured == lobed.y)
                 {
-                    uint at;
-                    InterlockedAdd(near_count, 1, at);
-                    near[at] = other;
+                    asked = 0.0;
+                    for (uint k = 0; k < lobed.y; k++)
+                        asked += quota[lobed.x + k];
+                    float fit = min(float(cluster.limit - min(cluster.count, cluster.limit)) / max(asked, FLOAT_MIN), 1.0);
+                    // Every lane has summed the quotas before any is changed, and each
+                    // lane changes its own.
+                    GroupMemoryBarrierWithWaveSync();
+                    for (uint k = lane; k < lobed.y; k += GROW_THREADS)
+                        quota[lobed.x + k] *= fit;
+                    GroupMemoryBarrierWithWaveSync();
+                    asked *= fit;
+                    measured++;
                 }
-            }
-            GroupMemoryBarrierWithGroupSync();
-            if (!lobing)
-            {
-                float3 out_dir = fibonacci_direction(probe, PROBE_COUNT);
-                float3 pos = tried.xyz + tried.w * out_dir;
-                // Of a sphere of the cloud's, the probes of its cap alone count.
-                bool held = tried_apart != NO_PARENT && out_dir.y < LOBE_COS_MIN;
-                for (uint k = 0; k < near_count && !held; k++)
-                {
-                    float4 other = grown[near[k]];
-                    float3 d = pos - other.xyz;
-                    held = dot(d, d) < other.w * other.w;
-                }
-                if (!held)
-                    InterlockedAdd(tried_outside, 1);
-                GroupMemoryBarrierWithGroupSync();
-            }
-            if (leads && measuring)
-            {
-                quota[lobed.x + measured] = lobes_whole * float(tried_outside) / cap_probes;
-                measured++;
-            }
-            else if (leads)
-            {
-                if (cumulus ? tried_held == 0 : float(tried_outside) / float(PROBE_COUNT) > step.exposed_min)
-                {
-                    // A cumulus's sphere is of its parent's part and tower, its billows
-                    // as large beside it as a varied tower's; `trying` held a place for
-                    // it.
-                    if (cumulus)
-                    {
-                        float4 part = sphere_parts_target[cluster.first + parent];
-                        sphere_parts_target[cluster.first + cluster.count] = float4(part.xy, bench.sky_shape.z * record.place.w * tried.w / VARIED_TOWER_RADIUS, part.w);
-                        sphere_towers_target[cluster.first + cluster.count] = sphere_towers_target[cluster.first + parent];
-                    }
-                    cluster.add(tried, parent);
-                    left--;
-                    failed = 0;
-                }
-                else
-                    failed++;
+                // Less than a draw's share left is the sums' rounding.
+                if (cumulus)
+                    left = asked * float(COLUMN_TRIES) > 1.0 ? 1 : 0;
+                if (!(left > 0 && tries < TRIES_MAX && failed < failed_max && cluster.count < cluster.limit))
+                    break;
                 if (cumulus)
                 {
-                    float taken = min(quota[parent], failed == 0 ? 1.0 : 1.0 / float(COLUMN_TRIES));
-                    quota[parent] -= taken;
-                    asked -= taken;
+                    tried = cluster.lobe(lobed, asked, parent);
+                    tried_apart = parent;
+                    lobing = true;
                 }
-                tries++;
+                else
+                    tried = cluster.draw(step, parents, parent);
             }
+            // The spheres that hold the lobe's middle, to the first run that has one,
+            // or that overlap the tried one, listed in `near` by each lane's place
+            // among those its spheres found.
+            bool held = false;
+            uint near_count = 0;
+            for (uint from = 0; from < cluster.count && !held; from += GROW_THREADS)
+            {
+                uint other = from + lane;
+                bool overlaps = false;
+                if (other < cluster.count && other != tried_apart)
+                {
+                    float3 apart = tried.xyz - grown[other].xyz;
+                    float reach = lobing ? grown[other].w : (1.0 + NEAR_SLACK) * (tried.w + grown[other].w);
+                    overlaps = dot(apart, apart) < reach * reach;
+                }
+                if (lobing)
+                    held = WaveActiveAnyTrue(overlaps);
+                else
+                {
+                    if (overlaps)
+                        near[near_count + WavePrefixCountBits(overlaps)] = other;
+                    near_count += WaveActiveCountBits(overlaps);
+                }
+            }
+            uint outside = 0;
+            if (!lobing)
+            {
+                GroupMemoryBarrierWithWaveSync();
+                for (uint probe = lane; probe < PROBE_COUNT; probe += GROW_THREADS)
+                {
+                    float3 out_dir = fibonacci_direction(probe, PROBE_COUNT);
+                    float3 pos = tried.xyz + tried.w * out_dir;
+                    // Of a sphere of the cloud's, the probes of its cap alone count.
+                    bool inside = tried_apart != NO_PARENT && out_dir.y < LOBE_COS_MIN;
+                    for (uint k = 0; k < near_count && !inside; k++)
+                    {
+                        float4 other = grown[near[k]];
+                        float3 d = pos - other.xyz;
+                        inside = dot(d, d) < other.w * other.w;
+                    }
+                    outside += inside ? 0 : 1;
+                }
+                outside = WaveActiveSum(outside);
+                // The next draw lists its own spheres in `near`.
+                GroupMemoryBarrierWithWaveSync();
+            }
+            if (measuring)
+            {
+                quota[lobed.x + measured] = lobes_whole * float(outside) / cap_probes;
+                measured++;
+                continue;
+            }
+            if (cumulus ? !held : float(outside) / float(PROBE_COUNT) > step.exposed_min)
+            {
+                // A cumulus's sphere is of its parent's part and tower, its billows as
+                // large beside it as a varied tower's.
+                if (cumulus)
+                {
+                    float4 part = sphere_parts_target[cluster.first + parent];
+                    sphere_parts_target[cluster.first + cluster.count] = float4(part.xy, bench.sky_shape.z * record.place.w * tried.w / VARIED_TOWER_RADIUS, part.w);
+                    sphere_towers_target[cluster.first + cluster.count] = sphere_towers_target[cluster.first + parent];
+                }
+                cluster.add(tried, parent);
+                left--;
+                failed = 0;
+            }
+            else
+                failed++;
+            if (cumulus)
+            {
+                float had = quota[parent];
+                float taken = min(had, failed == 0 ? 1.0 : 1.0 / float(COLUMN_TRIES));
+                // Every lane has read the quota before any writes it.
+                GroupMemoryBarrierWithWaveSync();
+                quota[parent] = had - taken;
+                asked -= taken;
+            }
+            tries++;
         }
-        if (leads && cumulus)
+        if (cumulus)
             lobed = uint2(step_first, cluster.count - step_first);
     }
-    if (!leads)
-        return;
     // The cloud's own spheres, which its box holds: its fractus lie apart from it.
     uint cloud_end = cluster.count;
     cluster.limit += kept;
     cluster.fractus(record.place.w, shreds, record.shape.z / record.place.w);
-    // No sphere grew on the last one, so the others are as they would be without it.
-    if (cluster.count == cluster.limit && cluster.count > 0)
+    // What changes the spheres in place is the first lane's alone, then a sphere a lane.
+    if (lane == 0)
     {
-        float4 last = cloud_spheres_target[cluster.first + cluster.count - 1];
-        cloud_spheres_target[cluster.first + cluster.count - 1] = float4(last.xyz, record.turn.w * last.w);
+        // No sphere grew on the last one, so the others are as they would be without it.
+        if (cluster.count == cluster.limit && cluster.count > 0)
+        {
+            float4 last = cloud_spheres_target[cluster.first + cluster.count - 1];
+            cloud_spheres_target[cluster.first + cluster.count - 1] = float4(last.xyz, record.turn.w * last.w);
+        }
+        if (record.turn.z > 0.0)
+            cluster.part(record.turn.z);
     }
-    if (record.turn.z > 0.0)
-        cluster.part(record.turn.z);
+    AllMemoryBarrierWithWaveSync();
+    cluster.count = WaveReadLaneFirst(cluster.count);
     // From the recipe's frame to where the cloud lies.
     float3 low = FLOAT_MAX;
     float3 high = -FLOAT_MAX;
-    for (uint k = 0; k < CLOUD_SPHERES_MAX; k++)
+    for (uint k = lane; k < CLOUD_SPHERES_MAX; k += GROW_THREADS)
     {
         float4 sphere = k < cluster.count ? cloud_spheres_target[cluster.first + k] : float4(0.0);
         float3 turned = float3(record.turn.x * sphere.x + record.turn.y * sphere.z, sphere.y, record.turn.x * sphere.z - record.turn.y * sphere.x);
@@ -1320,6 +1332,10 @@ void grow(uint3 group: SV_GroupID, uint probe: SV_GroupIndex)
             sphere_towers_target[cluster.first + k] = float4(record.place.y + record.place.w * tower.x, 1.0 / (record.place.w * (tower.y - tower.x)), tower.zw);
         }
     }
+    low = WaveActiveMin(low);
+    high = WaveActiveMax(high);
+    if (lane != 0)
+        return;
     cloud_sizes_target[group.x] = cluster.count;
     // A tile with no cloud has a box of no size where its cloud would lie.
     cloud_boxes_target[group.x] = cluster.count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);

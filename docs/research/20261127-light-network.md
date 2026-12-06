@@ -2505,3 +2505,58 @@ The inputs' normalisation (two uniform loads an input) and the point's own walk 
 sun cost nothing measurable. Without the taps the network alone takes 1.45 ms, without
 the network the taps 2.26: they hide each other's latency. Building the first chunk
 before the stencil's taps, as the network does, keeps the registers lowest.
+
+## The spheres' growth, profiled
+
+`spheres: grow` on `cumulus-test` at 1080p, 9,216 clouds a frame, a group to a cloud.
+It took 15–17 ms. Each cloud's time was read with the shader clock (SM cycles) and
+kept per frame as the most and the sum over clouds. The lap is the slowest cloud's own
+time: the mean cloud takes a twenty-fifth of it, and the slowest runs alone on its SM
+for most of the lap. So what counts is the serial chain of the largest clouds.
+
+The slowest cloud's chain was the body's pulses (about 1,000 column draws, 95% of
+which fail), the lobes (about 900 draws) and, less, the base's undulation, which
+weighs every pair of base spheres. Two things made them slow: the group's leader
+drew and checked alone while 95 threads waited, and every lobe draw cost the group
+two or three barriers.
+
+Now a cloud grows in one wave of 32 threads (`GROW_THREADS`). Every lane draws alike
+and keeps the cloud alike; the loops over its spheres or a sphere's 96 probes are
+shared out among the lanes and joined by the wave's operations: `WaveActiveAllTrue`
+for a column's clearance, `WaveActiveAnyTrue` for a lobe's middle,
+`WavePrefixCountBits` to list the overlapping spheres, `WaveActiveSum` for the probes
+outside. The base's undulation takes a sphere a lane. What a lane reads back from
+shared memory it writes only after every lane has read it
+(`GroupMemoryBarrierWithWaveSync`). `part`, which moves spheres in place, is the
+first lane's alone. The scans stop at the first run of 32 spheres that settles them.
+
+| | grow ms |
+| --- | --- |
+| a group of 96, the leader drawing alone | 14.8–16.6 |
+| the body's clearance and undulation shared over the leader's wave | 9.9–11.9 |
+| the whole growth in one wave | 6.7–7.1 |
+| scans stopping at the run that settles them | 6.4 |
+
+Every image matches the old growth's to the floor two runs of one build show
+(cumulus-test, the recipe sky of `billow-ball`, the varied sky of `cubey-bug`, whose
+growth went from 5.8 to 4.8 ms).
+
+Tried and dropped, the lap unchanged within its noise:
+
+- The lobe's parent found by a wave's prefix sums of the quotas, not a walk over
+  them. The draw's cycles fell by a fifth; the parent could differ from the walk's
+  by the sums' rounding.
+- The parent's part and tower read as the lobe is drawn, so that the reads wait
+  while the spheres are looked through.
+- `part`'s two arrays of 256, the kernel's only local memory (2.9 KB a thread), left
+  out.
+
+A spatial table of the spheres, so that a scan reads only those near the tried point,
+was weighed and not built. Every scan run twice over (the same answers, so the same
+clouds) lengthens the lap by what the scans cost: the lobes' 0.43 ms, the columns'
+clearance 0.29 ms, against a lap of 6.2 ms and noise of about Â±0.6 ms. A table that
+made the scans free would save under 0.7 ms, and it would cost each cloud shared
+memory (fewer clouds on an SM at once) and an insertion for every sphere grown. What
+is left is the chain's length itself: the draws, a few hundred cycles each of
+dependent arithmetic, one after another. Shortening it means growing the largest
+clouds' thermals apart, which changes the draws' order and so the clouds.
