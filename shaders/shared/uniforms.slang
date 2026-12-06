@@ -315,7 +315,8 @@ public struct CloudBenchUniforms {
     public float4 cumulus_girths;
     // x: how a cumulus's density fades about its billowed surface, scene.zig's
     // `CumulusDensityFade`; y: 1 where a base sphere's fringe is its own coarsest
-    // billows' trough to crest, not a cloud of the recipe's size's; zw: unused.
+    // billows' trough to crest, not a cloud of the recipe's size's; z: the share of
+    // tower spheres the wisps push; w: the most of their push such a sphere takes.
     public float4 cumulus_density;
 };
 

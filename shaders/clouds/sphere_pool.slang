@@ -9,6 +9,7 @@ import clouds.bench_frame;
 import clouds.cloud_record;
 import clouds.sphere_billows;
 import common.constants;
+import common.rng;
 import shared.uniforms;
 
 public ConstantBuffer<SpherePoolUniforms> pool;
@@ -136,13 +137,25 @@ public float advection_reach()
     return sky_cumulus() ? CARRY_MOST * bench.advection.x + bench.advection_edges.y : 0.0;
 }
 
+// How much of a cumulus sky's wisps' push the pool's sphere `index` takes past its
+// billows, on its own: a tower's sphere drawn among `cumulus_density.z` of them as
+// much as it draws up to `cumulus_density.w`; any other none.
+public float sphere_wisp(uint index)
+{
+    if (bench.cumulus_density.z <= 0.0 || sphere_parts[index].w != SPHERE_TOWER)
+        return 0.0;
+    uint cloud = index / CLOUD_SPHERES_MAX;
+    uint4 drawn = pcg4d(uint4(index - cloud * CLOUD_SPHERES_MAX, cloud_records[cloud].seed.x, 0, 0));
+    return hash_unit(drawn.z) < bench.cumulus_density.z ? bench.cumulus_density.w * hash_unit(drawn.w) : 0.0;
+}
+
 // The band of the pool's sphere `index` widened by as far as its cloud's wisps push
 // its edge in and out and the flow carries it, which the bricks and the spheres'
 // lists hold: the flow leaves alone what lies deeper than it reaches. The band itself
 // also holds the billows and shapes the sphere light, which the wisps leave alone.
 public float2 wisped_band(uint index)
 {
-    float pushed = sky_cumulus() ? sphere_wisps_move(index, sphere_parts[index]) : 0.0;
+    float pushed = sky_cumulus() ? max(sphere_wisps_move(index, sphere_parts[index]), wisps_move() * sphere_wisp(index)) : 0.0;
     float2 band = sphere_bands[index] + pushed * billow_scales.wisps.xy;
     float carried = advection_reach();
     return carried > 0.0 ? float2(min(band.x, -bench.advection_edges.x), band.y + carried) : band;

@@ -994,16 +994,40 @@ float4 advected(float3 point, uint reached, float voxel)
     return float4(point + carried * min(1.0, reach / max(length(carried), FLOAT_MIN)), 1.0);
 }
 
+// How much of the wisps' push the `reached` spheres in `reaching` take on their own
+// at `point` (`sphere_wisp`): the most any does, each whole within its billows' band
+// and falling to none as far out as its own push reaches, where its wisped band ends,
+// so that no edge is pushed out of the bricks.
+float spheres_wisp(float3 point, uint reached)
+{
+    float reach = wisps_move() * billow_scales.wisps.y;
+    float most = 0.0;
+    if (reach <= 0.0 || bench.cumulus_density.z <= 0.0)
+        return most;
+    for (uint k = 0; k < reached; k++)
+    {
+        uint of_pool = reaching[k];
+        float own = sphere_wisp(of_pool);
+        if (own <= most)
+            continue;
+        float4 sphere = cloud_spheres[of_pool];
+        float beyond = distance(point, sphere.xyz) - sphere.w - sphere_bands[of_pool].y;
+        most = max(most, own * saturate(1.0 - beyond / (own * reach)));
+    }
+    return most;
+}
+
 // The density at `point` of a cumulus sky's clouds, of the `reached` spheres in
 // `reaching`, as a share of the most extinction a cumulus has: the clouds' shape,
 // the two nearest of its spheres' displaced surfaces blended by the smooth minimum
 // and fading over their fringes or a voxel of `voxel`, times the extinction at the
 // point's height over where the nearest's cloud's density starts under it, its
 // updrafts' mixing lengths blended as the spheres are; the edge pushed in and out by
-// the cloud's wisps near its base, and thinned toward it as the two nearest spheres'
-// parts and towers' ages have it. A sphere whose band holds the point deeper than
-// any of that reaches settles it as cloud, and one whose band lies past the two
-// nearest so far is not read. The extinction is that of `height`, the height the
+// the cloud's wisps near its base and past the billows of the spheres that take
+// them, and thinned toward it as the two nearest spheres' parts and towers' ages
+// have it. A sphere whose band holds the point deeper than any of that reaches
+// settles it as cloud, and one whose band lies past the two nearest so far is not
+// read. The extinction is that of `height`, the height the
 // cloud is seen at where a flow carried it to there from `point`, so that a base
 // stays level. `bases` keeps the base's draws the last point read.
 float cumulus_density(float3 point, float height, uint reached, float voxel, uint scales_max, inout BaseDraws bases)
@@ -1025,7 +1049,8 @@ float cumulus_density(float3 point, float height, uint reached, float voxel, uin
     float4 nearer = cloud_spheres[reaching[two.slots.x]];
     float4 farther = cloud_spheres[reaching[two.slots.y]];
     float down = lerp(saturate((farther.y - point.y) / max(distance(point, farther.xyz), FLOAT_MIN)), saturate((nearer.y - point.y) / max(distance(point, nearer.xyz), FLOAT_MIN)), weight);
-    float pushed = wisps_move() * wisp_share(point.y - profile.x, cloud_records[cloud].shape.z) * (1.0 - pow(down, bench.edges.w));
+    float wisped = max(wisp_share(point.y - profile.x, cloud_records[cloud].shape.z), spheres_wisp(point, reached));
+    float pushed = wisps_move() * wisped * (1.0 - pow(down, bench.edges.w));
     // How far the wisps push the edge here at most: in x in, as a negative shift, in y
     // out.
     float2 swing = pushed * billow_scales.wisps.xy;

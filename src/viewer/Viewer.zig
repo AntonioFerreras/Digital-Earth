@@ -37,6 +37,8 @@ vsync: bool,
 renderer: Renderer,
 panel: Panel,
 config: Config,
+/// The cloud bench as the config was last loaded, which the panel's sections reset to.
+loaded_bench: scene.CloudBench,
 networks: InputList,
 presets: PresetList,
 controls: Controls,
@@ -192,6 +194,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .renderer = renderer,
         .panel = panel,
         .config = config,
+        .loaded_bench = config.cloud_bench,
         .networks = networks,
         .presets = presets,
         .controls = .{},
@@ -264,7 +267,7 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         // A hidden panel still needs ImGui frames, or its input capture flags go stale.
         c.en_ui_new_frame();
         const actions: Panel.Actions = if (viewer.config.gui_visible)
-            viewer.panel.draw(viewer.gpa, &viewer.config, &viewer.networks, &viewer.presets, &viewer.renderer, &viewer.editor.active)
+            viewer.panel.draw(viewer.gpa, &viewer.config, &viewer.loaded_bench, &viewer.networks, &viewer.presets, &viewer.renderer, &viewer.editor.active)
         else
             .{};
         if (editing) viewer.editClouds(input, intent.edit);
@@ -486,6 +489,7 @@ fn loadConfig(viewer: *Viewer, path: []const u8) void {
     };
     viewer.config.deinit(viewer.gpa);
     viewer.config = config;
+    viewer.loaded_bench = config.cloud_bench;
     log.info("loaded {s}", .{path});
 }
 

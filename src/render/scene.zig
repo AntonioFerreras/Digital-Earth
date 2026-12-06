@@ -278,7 +278,7 @@ pub const CloudBench = struct {
     /// column leans
     /// downwind, along x, by up to `cumulus_pulse_lean` across per length it rises,
     /// as shear carries a rising thermal.
-    cumulus_pulse_girth: f64 = 0.42,
+    cumulus_pulse_girth: f64 = 0.32,
     cumulus_pulse_balls: f64 = 0.1,
     cumulus_pulse_heads: f64 = 0.25,
     cumulus_pulse_head: f64 = 0.4,
@@ -326,7 +326,7 @@ pub const CloudBench = struct {
     /// squared way out to its thermal's rim. A half is a half ellipsoid; toward none
     /// its pulses rise as high at the rim as at the core, a flat top over steep
     /// flanks; one is a paraboloid.
-    cumulus_dome_peak: f64 = 0.2,
+    cumulus_dome_peak: f64 = 0.64,
     /// A cumulus's fractus, the scraps of cloud about and between cumulus: the widest
     /// cloud of the sky has up to `cumulus_fractus_most` shreds and a narrower one as
     /// many fewer, each a few small spheres at the level where the air condenses,
@@ -421,6 +421,11 @@ pub const CloudBench = struct {
     cumulus_wisp_falloff: f64 = 1,
     cumulus_wisp_period_m: f64 = 1000,
     cumulus_wisp_underside_power: f64 = 1,
+    /// The share of a cumulus's tower spheres, which billow, whose billowed surface the
+    /// wisps also push; each draws how much of their whole push it takes, up to
+    /// `cumulus_wisped_spheres_max_amount`, and the rest take none.
+    cumulus_wisped_spheres: f64 = 0.5,
+    cumulus_wisped_spheres_max_amount: f64 = 1,
     /// Where a cloud thins toward its edge, the wisps' noise takes up to
     /// `cumulus_erosion` of what the thinning leaves, and the rest is stretched back
     /// to the whole: the thin of a cloud, and a shred of fractus, which is all thin,
@@ -832,7 +837,7 @@ pub const CloudBench = struct {
             .erosion = .{ @floatCast(if (bench.cumulus_advection) 0 else bench.cumulus_erosion), @floatCast(bench.cumulus_erosion_period_m / metres_per_unit), @floatCast(bench.cumulus_erosion_fine_period_m / metres_per_unit), @floatCast(bench.cumulus_erosion_fine) },
             .cumulus_pulses = .{ @floatCast(bench.cumulus_pulse_heads), @floatCast(bench.cumulus_pulse_taper), @floatCast(bench.cumulus_pulse_wander), @floatCast(bench.cumulus_pulse_lean) },
             .cumulus_girths = .{ @floatCast(bench.cumulus_pulse_girth), @floatCast(bench.cumulus_pulse_balls), @floatCast(bench.cumulus_pulse_rise), 0 },
-            .cumulus_density = .{ @floatFromInt(@backingInt(bench.cumulus_density_fade)), @floatFromInt(@intFromBool(bench.cumulus_fringe == .sphere)), 0, 0 },
+            .cumulus_density = .{ @floatFromInt(@backingInt(bench.cumulus_density_fade)), @floatFromInt(@intFromBool(bench.cumulus_fringe == .sphere)), @floatCast(bench.cumulus_wisped_spheres), @floatCast(bench.cumulus_wisped_spheres_max_amount) },
             .cumulus_shreds = .{ @floatCast(bench.cumulus_fractus_lift), @floatCast(bench.cumulus_fractus_core), @floatCast(bench.cumulus_fractus_stretch), @floatCast(bench.cumulus_fractus_wisps) },
         };
     }

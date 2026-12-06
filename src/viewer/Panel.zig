@@ -73,12 +73,7 @@ pub const ranges = struct {
     pub const bench_sky_billow_distortion: Range = .{ .min = -1, .max = 1 };
     pub const bench_sky_billow_roughness: Range = .{ .min = 0.2, .max = 1 };
     pub const bench_cumulus_base_height: Range = .{ .min = 0.25, .max = 1 };
-    pub const bench_cumulus_body_height: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_column_width_least: Range = .{ .min = 0.2, .max = 1 };
-    pub const bench_cumulus_turret_width: Range = .{ .min = 0.1, .max = 1 };
-    pub const bench_cumulus_turret_reach_power: Range = .{ .min = 0.25, .max = 8 };
-    pub const bench_cumulus_turret_widening: Range = .{ .min = 0, .max = 0.25 };
-    pub const bench_cumulus_turret_height_most: Range = .{ .min = 0.5, .max = 4 };
     pub const bench_cumulus_turret_spread: Range = .{ .min = 0, .max = 0.45 };
     pub const bench_cumulus_pulse_size: Range = .{ .min = 0.2, .max = 1 };
     pub const bench_cumulus_pulse_heads: Range = .{ .min = 0, .max = 1 };
@@ -92,9 +87,6 @@ pub const ranges = struct {
     pub const bench_cumulus_lobe_size: Range = .{ .min = 0.25, .max = 0.75 };
     pub const bench_cumulus_base_spheres: Range = .{ .min = 0.1, .max = 0.8 };
     pub const bench_cumulus_lobe_spheres: Range = .{ .min = 0, .max = 0.8 };
-    pub const bench_cumulus_side_turrets: Range = .{ .min = 0, .max = 4 };
-    pub const bench_cumulus_side_turret_width: Range = .{ .min = 0.1, .max = 0.6 };
-    pub const bench_cumulus_side_turret_reach: Range = .{ .min = 0, .max = 0.9 };
     pub const bench_cumulus_depth: Range = .{ .min = 0.25, .max = 1.5 };
     pub const bench_cumulus_length_most: Range = .{ .min = 1, .max = 4 };
     pub const bench_cumulus_depth_spread: Range = .{ .min = 0, .max = 0.9 };
@@ -126,6 +118,8 @@ pub const ranges = struct {
     pub const bench_cumulus_tower_age_max: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_tower_growing_share: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_wisp_depth_m: Range = .{ .min = 0, .max = 1000 };
+    pub const bench_cumulus_wisped_spheres: Range = .{ .min = 0, .max = 1 };
+    pub const bench_cumulus_wisped_spheres_max_amount: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_wisp_height: Range = .{ .min = 0, .max = 2 };
     pub const bench_cumulus_wisp_falloff: Range = .{ .min = 0.25, .max = 4 };
     pub const bench_cumulus_wisp_period_m: Range = .{ .min = 500, .max = 2000 };
@@ -202,7 +196,8 @@ pub fn deinit(panel: *Panel, gpa: std.mem.Allocator) void {
 /// `config.camera_response` must name a loaded camera response; `gpa` owns it and the
 /// config's cloud volumes' names. The network picker edits its list's `selected`, the
 /// preset picker and save field `presets`, and the cloud bench's checkbox `editing`.
-pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *InputList, presets: *PresetList, renderer: *const Renderer, editing: *bool) Actions {
+/// `loaded` is the cloud bench as the config was loaded, which its sections reset to.
+pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, loaded: *const scene.CloudBench, networks: *InputList, presets: *PresetList, renderer: *const Renderer, editing: *bool) Actions {
     var actions: Actions = .{};
     c.ImGui_SetNextWindowPos(.{ .x = 24, .y = 24 }, c.ImGuiCond_FirstUseEver);
     defer c.ImGui_End();
@@ -219,7 +214,7 @@ pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, networks: *In
     }
     // The cloud bench has a world of its own, which uses none of the Earth's settings.
     if (config.mode == .cloud_bench) {
-        drawCloudBench(gpa, config, renderer, editing, &text);
+        drawCloudBench(gpa, config, loaded, renderer, editing, &text);
     } else {
         drawEarth(config, networks, renderer, &text, &actions);
     }
@@ -343,7 +338,7 @@ fn inputCombo(label: [*:0]const u8, list: *InputList) bool {
     return c.ImGui_Button("rescan");
 }
 
-fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Renderer, editing: *bool, text: *[96]u8) void {
+fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.CloudBench, renderer: *const Renderer, editing: *bool, text: *[96]u8) void {
     if (!c.ImGui_CollapsingHeader("cloud bench", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
     const bench = &config.cloud_bench;
     _ = c.ImGui_Checkbox("edit clouds (Tab)", editing);
@@ -420,95 +415,21 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, renderer: *const Rend
     logSlider("sky size most", &bench.sky_size_max, ranges.bench_sky_size);
     slider("sky size power", &bench.sky_size_power, ranges.bench_sky_size_power);
     enumCombo(scene.CloudBench.SkyShapes, "sky shapes", &bench.sky_shapes);
-    slider("sky billow cells", &bench.sky_billow_cells, ranges.bench_sky_billow_cells);
-    slider("sky billow falloff", &bench.sky_billow_falloff, ranges.bench_sky_billow_falloff);
-    slider("sky billow depth", &bench.sky_billow_depth, ranges.bench_sky_billow_depth);
-    logSlider("sky billow depth size m", &bench.sky_billow_depth_size_m, ranges.bench_sky_billow_depth_size_m);
-    slider("sky billow depth falloff", &bench.sky_billow_depth_falloff, ranges.bench_sky_billow_depth_falloff);
-    slider("sky billow detail", &bench.sky_billow_detail, ranges.bench_sky_billow_detail);
-    slider("sky billow variety", &bench.sky_billow_variety, ranges.bench_sky_billow_variety);
-    slider("sky billow valleys", &bench.sky_billow_valleys, ranges.bench_sky_billow_valleys);
-    slider("sky billow underside", &bench.sky_billow_underside, ranges.bench_sky_billow_underside);
-    _ = c.ImGui_Checkbox("sky billow fractal", &bench.sky_billow_fractal);
-    slider("sky billow distortion", &bench.sky_billow_distortion, ranges.bench_sky_billow_distortion);
-    slider("sky billow roughness", &bench.sky_billow_roughness, ranges.bench_sky_billow_roughness);
-    if (bench.sky_shapes == .cumulus) {
-        logSlider("sky cumulus tile m", &bench.sky_cumulus_tile_m, ranges.bench_sky_cumulus_tile_m);
-        slider("sky smoothing", &bench.sky_smoothing, ranges.bench_sky_smoothing);
-        slider("sky billow lean", &bench.sky_billow_lean, ranges.bench_sky_billow_lean);
-        slider("cumulus base height", &bench.cumulus_base_height, ranges.bench_cumulus_base_height);
-        slider("cumulus body height", &bench.cumulus_body_height, ranges.bench_cumulus_body_height);
-        slider("cumulus column width least", &bench.cumulus_column_width_least, ranges.bench_cumulus_column_width_least);
-        slider("cumulus turret width", &bench.cumulus_turret_width, ranges.bench_cumulus_turret_width);
-        logSlider("cumulus turret reach power", &bench.cumulus_turret_reach_power, ranges.bench_cumulus_turret_reach_power);
-        slider("cumulus turret widening", &bench.cumulus_turret_widening, ranges.bench_cumulus_turret_widening);
-        slider("cumulus turret height most", &bench.cumulus_turret_height_most, ranges.bench_cumulus_turret_height_most);
-        slider("cumulus turret spread", &bench.cumulus_turret_spread, ranges.bench_cumulus_turret_spread);
-        slider("cumulus pulse size", &bench.cumulus_pulse_size, ranges.bench_cumulus_pulse_size);
-        slider("cumulus pulse girth", &bench.cumulus_pulse_girth, ranges.bench_cumulus_pulse_girth);
-        slider("cumulus pulse balls", &bench.cumulus_pulse_balls, ranges.bench_cumulus_pulse_balls);
-        slider("cumulus pulse heads", &bench.cumulus_pulse_heads, ranges.bench_cumulus_pulse_heads);
-        slider("cumulus pulse head", &bench.cumulus_pulse_head, ranges.bench_cumulus_pulse_head);
-        slider("cumulus pulse taper", &bench.cumulus_pulse_taper, ranges.bench_cumulus_pulse_taper);
-        slider("cumulus pulse wander", &bench.cumulus_pulse_wander, ranges.bench_cumulus_pulse_wander);
-        slider("cumulus pulse rise", &bench.cumulus_pulse_rise, ranges.bench_cumulus_pulse_rise);
-        slider("cumulus pulse lean", &bench.cumulus_pulse_lean, ranges.bench_cumulus_pulse_lean);
-        slider("cumulus lobe size", &bench.cumulus_lobe_size, ranges.bench_cumulus_lobe_size);
-        slider("cumulus base spheres", &bench.cumulus_base_spheres, ranges.bench_cumulus_base_spheres);
-        slider("cumulus lobe spheres", &bench.cumulus_lobe_spheres, ranges.bench_cumulus_lobe_spheres);
-        slider("cumulus depth", &bench.cumulus_depth, ranges.bench_cumulus_depth);
-        slider("cumulus length most", &bench.cumulus_length_most, ranges.bench_cumulus_length_most);
-        slider("cumulus depth spread", &bench.cumulus_depth_spread, ranges.bench_cumulus_depth_spread);
-        slider("cumulus thermals most", &bench.cumulus_thermals_most, ranges.bench_cumulus_thermals_most);
-        slider("cumulus thermal spacing least", &bench.cumulus_thermal_spacing_least, ranges.bench_cumulus_thermal_spacing_least);
-        slider("cumulus thermal spacing most", &bench.cumulus_thermal_spacing_most, ranges.bench_cumulus_thermal_spacing_most);
-        slider("cumulus thermal chaining", &bench.cumulus_thermal_chaining, ranges.bench_cumulus_thermal_chaining);
-        slider("cumulus thermal stretch", &bench.cumulus_thermal_stretch, ranges.bench_cumulus_thermal_stretch);
-        slider("cumulus thermal evenness", &bench.cumulus_thermal_evenness, ranges.bench_cumulus_thermal_evenness);
-        slider("cumulus updraft unevenness", &bench.cumulus_updraft_unevenness, ranges.bench_cumulus_updraft_unevenness);
-        slider("cumulus dome skew", &bench.cumulus_dome_skew, ranges.bench_cumulus_dome_skew);
-        slider("cumulus dome peak", &bench.cumulus_dome_peak, ranges.bench_cumulus_dome_peak);
-        slider("cumulus fractus most", &bench.cumulus_fractus_most, ranges.bench_cumulus_fractus_most);
-        slider("cumulus fractus reach", &bench.cumulus_fractus_reach, ranges.bench_cumulus_fractus_reach);
-        slider("cumulus fractus radius m", &bench.cumulus_fractus_radius_m, ranges.bench_cumulus_fractus_radius_m);
-        logSlider("cumulus fractus mixing m", &bench.cumulus_fractus_mixing_m, ranges.bench_cumulus_fractus_mixing_m);
-        logSlider("cumulus fractus core", &bench.cumulus_fractus_core, ranges.bench_cumulus_fractus_core);
-        slider("cumulus fractus stretch", &bench.cumulus_fractus_stretch, ranges.bench_cumulus_fractus_stretch);
-        slider("cumulus fractus lift", &bench.cumulus_fractus_lift, ranges.bench_cumulus_fractus_lift);
-        slider("cumulus fractus wisps", &bench.cumulus_fractus_wisps, ranges.bench_cumulus_fractus_wisps);
-        slider("cumulus billow size", &bench.cumulus_billow_size, ranges.bench_cumulus_billow_size);
-        slider("cumulus dilution radii", &bench.cumulus_dilution_radii, ranges.bench_cumulus_dilution_radii);
-        slider("cumulus side turrets", &bench.cumulus_side_turrets, ranges.bench_cumulus_side_turrets);
-        slider("cumulus side turret width", &bench.cumulus_side_turret_width, ranges.bench_cumulus_side_turret_width);
-        slider("cumulus side turret reach", &bench.cumulus_side_turret_reach, ranges.bench_cumulus_side_turret_reach);
-        slider("cumulus profile drop m", &bench.cumulus_profile_drop_m, ranges.bench_cumulus_profile_drop_m);
-        slider("cumulus base spread m", &bench.cumulus_base_spread_m, ranges.bench_cumulus_base_spread_m);
-        logSlider("cumulus base blend", &bench.cumulus_base_blend, ranges.bench_cumulus_base_blend);
-        slider("cumulus base softness m", &bench.cumulus_base_softness_m, ranges.bench_cumulus_base_softness_m);
-        slider("cumulus edge thinning m", &bench.cumulus_edge_thinning_m, ranges.bench_cumulus_edge_thinning_m);
-        enumCombo(scene.CloudBench.CumulusDensityFade, "cumulus density fade", &bench.cumulus_density_fade);
-        enumCombo(scene.CloudBench.CumulusFringe, "cumulus fringe", &bench.cumulus_fringe);
-        slider("cumulus tower age max", &bench.cumulus_tower_age_max, ranges.bench_cumulus_tower_age_max);
-        slider("cumulus tower growing share", &bench.cumulus_tower_growing_share, ranges.bench_cumulus_tower_growing_share);
-        slider("cumulus wisp depth m", &bench.cumulus_wisp_depth_m, ranges.bench_cumulus_wisp_depth_m);
-        slider("cumulus wisp height", &bench.cumulus_wisp_height, ranges.bench_cumulus_wisp_height);
-        logSlider("cumulus wisp falloff", &bench.cumulus_wisp_falloff, ranges.bench_cumulus_wisp_falloff);
-        logSlider("cumulus wisp period m", &bench.cumulus_wisp_period_m, ranges.bench_cumulus_wisp_period_m);
-        logSlider("cumulus wisp underside power", &bench.cumulus_wisp_underside_power, ranges.bench_cumulus_wisp_underside_power);
-        slider("cumulus erosion", &bench.cumulus_erosion, ranges.bench_cumulus_erosion);
-        logSlider("cumulus erosion period m", &bench.cumulus_erosion_period_m, ranges.bench_cumulus_erosion_period_m);
-        logSlider("cumulus erosion fine period m", &bench.cumulus_erosion_fine_period_m, ranges.bench_cumulus_erosion_period_m);
-        slider("cumulus erosion fine", &bench.cumulus_erosion_fine, ranges.bench_cumulus_erosion_fine);
-        _ = c.ImGui_Checkbox("cumulus advection", &bench.cumulus_advection);
-        slider("cumulus advection m", &bench.cumulus_advection_m, ranges.bench_cumulus_advection_m);
-        logSlider("cumulus advection eddy size m", &bench.cumulus_advection_eddy_size_m, ranges.bench_cumulus_advection_eddy_size_m);
-        slider("cumulus advection octaves", &bench.cumulus_advection_octaves, ranges.bench_cumulus_advection_octaves);
-        slider("cumulus advection roughness", &bench.cumulus_advection_roughness, ranges.bench_cumulus_advection_roughness);
-        logSlider("cumulus advection stretch", &bench.cumulus_advection_stretch, ranges.bench_cumulus_advection_stretch);
-        slider("cumulus advection steps", &bench.cumulus_advection_steps, ranges.bench_cumulus_advection_steps);
-        logSlider("cumulus advection depth m", &bench.cumulus_advection_depth_m, ranges.bench_cumulus_advection_depth_m);
-        slider("cumulus advection wind m", &bench.cumulus_advection_wind_m, ranges.bench_cumulus_advection_wind_m);
-        logSlider("cumulus advection wind distance m", &bench.cumulus_advection_wind_distance_m, ranges.bench_cumulus_advection_wind_distance_m);
+    const cumulus = bench.sky_shapes == .cumulus;
+    if (cumulus) logSlider("sky cumulus tile m", &bench.sky_cumulus_tile_m, ranges.bench_sky_cumulus_tile_m);
+    section("billows", bench, loaded, &billows_fields);
+    if (cumulus) {
+        // A cumulus's spheres: where they stand, then how its density fills them.
+        section("footprint", bench, loaded, &footprint_fields);
+        section("base", bench, loaded, &base_fields);
+        section("pulses", bench, loaded, &pulses_fields);
+        section("domes", bench, loaded, &domes_fields);
+        section("lobes", bench, loaded, &lobes_fields);
+        section("fractus", bench, loaded, &fractus_fields);
+        section("density and edges", bench, loaded, &density_edges_fields);
+        section("wisps", bench, loaded, &wisps_fields);
+        section("erosion", bench, loaded, &erosion_fields);
+        section("advection", bench, loaded, &advection_fields);
     }
     _ = c.ImGui_Checkbox("cap sphere growth", &bench.growth_capped);
     // To the corners of the sky's square.
@@ -583,6 +504,168 @@ fn sunSliders(sun: *View.Sun) void {
     slider("sun angle", &sun.angle_degrees, ranges.sun_angle_degrees);
     slider("sun path rotation", &sun.path_rotation_degrees, ranges.sun_path_rotation_degrees);
 }
+
+/// A setting of the cloud bench that a section draws: a checkbox for a bool, a combo
+/// for an enum, else a slider over `ranges`' `bench_` and its name, or `range`. A
+/// `cumulus` one shows for a cumulus sky alone, and one `when` names a bool only while
+/// that is set.
+const Field = struct {
+    name: []const u8,
+    log: bool = false,
+    range: ?[]const u8 = null,
+    cumulus: bool = false,
+    when: ?[]const u8 = null,
+};
+
+/// The cloud bench's `fields` in a section closed until opened, labelled by their names,
+/// with a button that sets them as `loaded`, the preset last loaded, has them.
+fn section(label: [*:0]const u8, bench: *scene.CloudBench, loaded: *const scene.CloudBench, comptime fields: []const Field) void {
+    if (!c.ImGui_TreeNode(label)) return;
+    defer c.ImGui_TreePop();
+    if (c.ImGui_SmallButton("reset to preset")) {
+        inline for (fields) |field| @field(bench, field.name) = @field(loaded, field.name);
+    }
+    inline for (fields) |field| {
+        const shown = (!field.cumulus or bench.sky_shapes == .cumulus) and if (field.when) |name| @field(bench, name) else true;
+        if (shown) {
+            const label_z = comptime fieldLabel(field.name);
+            const value = &@field(bench, field.name);
+            switch (@typeInfo(@TypeOf(value.*))) {
+                .bool => _ = c.ImGui_Checkbox(label_z, value),
+                .@"enum" => enumCombo(@TypeOf(value.*), label_z, value),
+                else => {
+                    const range = @field(ranges, "bench_" ++ (field.range orelse field.name));
+                    if (field.log) logSlider(label_z, value, range) else slider(label_z, value, range);
+                },
+            }
+        }
+    }
+}
+
+/// `name` with spaces for its underscores.
+fn fieldLabel(comptime name: []const u8) [*:0]const u8 {
+    comptime {
+        var label: [name.len:0]u8 = undefined;
+        for (&label, name) |*to, from| to.* = if (from == '_') ' ' else from;
+        label[name.len] = 0;
+        const final = label;
+        return &final;
+    }
+}
+
+const billows_fields = [_]Field{
+    .{ .name = "sky_billow_cells" },
+    .{ .name = "sky_billow_falloff" },
+    .{ .name = "sky_billow_depth" },
+    .{ .name = "sky_billow_depth_size_m", .log = true },
+    .{ .name = "sky_billow_depth_falloff" },
+    .{ .name = "sky_billow_detail" },
+    .{ .name = "sky_billow_variety" },
+    .{ .name = "sky_billow_valleys" },
+    .{ .name = "sky_billow_underside" },
+    .{ .name = "sky_billow_fractal" },
+    .{ .name = "sky_billow_distortion" },
+    .{ .name = "sky_billow_roughness" },
+    .{ .name = "sky_billow_lean", .cumulus = true },
+    .{ .name = "cumulus_billow_size", .cumulus = true },
+};
+
+const footprint_fields = [_]Field{
+    .{ .name = "cumulus_length_most" },
+    .{ .name = "cumulus_thermals_most" },
+    .{ .name = "cumulus_thermal_spacing_least" },
+    .{ .name = "cumulus_thermal_spacing_most" },
+    .{ .name = "cumulus_thermal_chaining" },
+    .{ .name = "cumulus_thermal_stretch" },
+    .{ .name = "cumulus_thermal_evenness" },
+};
+
+const base_fields = [_]Field{
+    .{ .name = "cumulus_base_height" },
+    .{ .name = "cumulus_base_spheres" },
+    .{ .name = "sky_smoothing" },
+    .{ .name = "cumulus_profile_drop_m" },
+    .{ .name = "cumulus_base_spread_m" },
+    .{ .name = "cumulus_base_blend", .log = true },
+    .{ .name = "cumulus_base_softness_m" },
+};
+
+const pulses_fields = [_]Field{
+    .{ .name = "cumulus_pulse_size" },
+    .{ .name = "cumulus_column_width_least" },
+    .{ .name = "cumulus_turret_spread" },
+    .{ .name = "cumulus_pulse_girth" },
+    .{ .name = "cumulus_pulse_balls" },
+    .{ .name = "cumulus_pulse_heads" },
+    .{ .name = "cumulus_pulse_head" },
+    .{ .name = "cumulus_pulse_taper" },
+    .{ .name = "cumulus_pulse_wander" },
+    .{ .name = "cumulus_pulse_rise" },
+    .{ .name = "cumulus_pulse_lean" },
+    .{ .name = "cumulus_updraft_unevenness" },
+};
+
+const domes_fields = [_]Field{
+    .{ .name = "cumulus_depth" },
+    .{ .name = "cumulus_depth_spread" },
+    .{ .name = "cumulus_dome_skew" },
+    .{ .name = "cumulus_dome_peak" },
+};
+
+const lobes_fields = [_]Field{
+    .{ .name = "cumulus_lobe_size" },
+    .{ .name = "cumulus_lobe_spheres" },
+};
+
+const fractus_fields = [_]Field{
+    .{ .name = "cumulus_fractus_most" },
+    .{ .name = "cumulus_fractus_reach" },
+    .{ .name = "cumulus_fractus_radius_m" },
+    .{ .name = "cumulus_fractus_mixing_m", .log = true },
+    .{ .name = "cumulus_fractus_core", .log = true },
+    .{ .name = "cumulus_fractus_stretch" },
+    .{ .name = "cumulus_fractus_lift" },
+    .{ .name = "cumulus_fractus_wisps" },
+};
+
+const density_edges_fields = [_]Field{
+    .{ .name = "cumulus_dilution_radii" },
+    .{ .name = "cumulus_edge_thinning_m" },
+    .{ .name = "cumulus_density_fade" },
+    .{ .name = "cumulus_fringe" },
+    .{ .name = "cumulus_tower_age_max" },
+    .{ .name = "cumulus_tower_growing_share" },
+};
+
+const wisps_fields = [_]Field{
+    .{ .name = "cumulus_wisp_depth_m" },
+    .{ .name = "cumulus_wisp_height" },
+    .{ .name = "cumulus_wisp_falloff", .log = true },
+    .{ .name = "cumulus_wisp_period_m", .log = true },
+    .{ .name = "cumulus_wisp_underside_power", .log = true },
+    .{ .name = "cumulus_wisped_spheres" },
+    .{ .name = "cumulus_wisped_spheres_max_amount" },
+};
+
+const erosion_fields = [_]Field{
+    .{ .name = "cumulus_erosion" },
+    .{ .name = "cumulus_erosion_period_m", .log = true },
+    .{ .name = "cumulus_erosion_fine_period_m", .log = true, .range = "cumulus_erosion_period_m" },
+    .{ .name = "cumulus_erosion_fine" },
+};
+
+const advection_fields = [_]Field{
+    .{ .name = "cumulus_advection" },
+    .{ .name = "cumulus_advection_m", .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_eddy_size_m", .log = true, .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_octaves", .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_roughness", .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_stretch", .log = true, .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_steps", .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_depth_m", .log = true, .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_wind_m", .when = "cumulus_advection" },
+    .{ .name = "cumulus_advection_wind_distance_m", .log = true, .when = "cumulus_advection" },
+};
 
 fn slider(label: [*:0]const u8, value: *f64, range: Range) void {
     _ = c.ImGui_SliderScalarEx(label, c.ImGuiDataType_Double, value, &range.min, &range.max, "%.3f", c.ImGuiSliderFlags_AlwaysClamp);
