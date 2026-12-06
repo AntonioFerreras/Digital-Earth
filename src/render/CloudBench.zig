@@ -742,7 +742,7 @@ pub fn saveSamples(mode: *const CloudBench, gpa: std.mem.Allocator, io: std.Io, 
 
 /// What the last frame's bricks and lists took of their pools, and the pools' sizes.
 pub fn brickUsage(mode: *const CloudBench) gpu.Error![2]BrickMap.Usage {
-    return .{ try mode.bricks.usage(mode.device), .{ .slots = mode.bricks.shared.size[2], .list_words = brick_settings.list_words, .brick_spheres = BrickMap.brick_spheres_max, .list_cells = mode.bricks.shared.lists[1], .free = 0, .popped = 0, .fresh = 0 } };
+    return .{ try mode.bricks.usage(mode.device), .{ .slots = mode.bricks.shared.size[2], .list_words = brick_settings.list_words, .brick_spheres = BrickMap.brick_spheres_max, .list_cells = mode.bricks.shared.lists[1], .free = 0, .popped = 0, .fresh = 0, .marked_groups = @intCast(mode.bricks.marked_groups.size / @sizeOf(u32)) } };
 }
 
 /// The accumulations restart on their own keys.

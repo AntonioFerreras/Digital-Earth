@@ -65,6 +65,10 @@ RWStructuredBuffer<uint> list_spheres_target;
 // The group counts of the kernels a group to a slot handed out, and of `fill_bricks`.
 RWStructuredBuffer<uint> brick_arguments;
 RWStructuredBuffer<uint> brick_fill_arguments;
+// The groups the frame's spheres mark, which `claim_bricks` claims the marked bricks
+// of, `brick_cursor[7]` of them, and its groups.
+RWStructuredBuffer<uint> brick_marked_groups;
+RWStructuredBuffer<uint> brick_claim_arguments;
 [format("r8")]
 RWTexture3D<float> brick_voxels_target;
 // clouds/brick_map.slang's `brick_means` and `brick_pyramid`.
@@ -78,7 +82,6 @@ RWStructuredBuffer<float> brick_bounds_target;
 static const uint GROUP_ROW = 1u << 10;
 // A sphere's bricks are shared out among this many threads: one alone runs long over
 // the thousands a sphere near the camera reaches.
-static const uint SPHERE_THREADS = 64;
 
 uint3 brick_place(uint index)
 {
@@ -199,6 +202,7 @@ void clear_bricks(uint3 thread: SV_DispatchThreadID)
         brick_cursor[3] = 0;
         brick_cursor[5] = 0;
         brick_cursor[6] = 0;
+        brick_cursor[7] = 0;
         list_spheres_target[0] = 0;
     }
     if (index < list_cells())
@@ -232,16 +236,6 @@ void left_out(uint cascade, out int3 low, out int3 high)
         high = low;
     }
 }
-
-// What a pass does with one of a sphere's bricks.
-interface IBrickPass
-{
-    // The brick at `index` of the table, in the group at `group` of the groups: the
-    // sphere holds it whole where `solid`, and may cross it otherwise.
-    static void brick(uint index, uint group, bool solid);
-    // The sphere's bricks in `cascade` lie in the rows from `low` up to `high`.
-    static void rows(uint cascade, uint low, uint high);
-};
 
 // What a pass does with one of the cells that list a sphere.
 interface ICellPass
@@ -352,38 +346,40 @@ void fill_lists(uint3 thread: SV_DispatchThreadID)
     sphere_cells<ListCell>(thread_index(thread));
 }
 
-// Hands `P` the bricks that the sphere of group `group` reaches that the frame makes
-// and that are not `left_out`: every SPHERE_THREADS-th of them, from the
-// `thread`-th.
-void sphere_bricks<P : IBrickPass>(uint3 group, uint thread)
+// A sphere's bricks in a cascade that the frame makes: a box from `low`, `extent`
+// across in x and y, along z the runs of it the frame makes, which the sphere reaches
+// where a brick lies within `outer` of `centre`, from the cascade's corner, and holds
+// whole within `inner`.
+struct SphereBox
 {
-    uint index = group.y * GROUP_ROW + group.x;
-    if (!sphere_grown(index))
-        return;
-    float4 sphere = cloud_spheres[index];
-    float2 band = wisped_band(index);
-    int side = int(bricks.size.x);
-    for (uint cascade = 0; cascade < bricks.size.y; cascade++)
+    int3 low;
+    int2 extent;
+    int2 runs[2];
+    float3 centre;
+    float outer;
+    float inner;
+
+    __init(float4 sphere, float2 band, uint cascade, int3 covered_low, int3 covered_high)
     {
+        int side = int(bricks.size.x);
         float edge = brick_edge(cascade);
-        float outer = sphere_reach(sphere, band, edge);
+        outer = sphere_reach(sphere, band, edge);
         // None but cloud lies within `inner` of the sphere's centre.
-        float inner = sphere.w + band.x - FADE_HALF * edge;
+        inner = sphere.w + band.x - FADE_HALF * edge;
         float3 corner = bricks.corners[cascade].xyz;
-        float3 centre = sphere.xyz - corner;
-        int3 low = max(int3(floor((centre - outer) / edge)), 0);
+        centre = sphere.xyz - corner;
+        low = max(int3(floor((centre - outer) / edge)), 0);
         int3 high = min(int3(floor((centre + outer) / edge)) + 1, side);
-        if (any(high <= low))
-            continue;
-        int3 covered_low;
-        int3 covered_high;
-        left_out(cascade, covered_low, covered_high);
-        if (all(low >= covered_low && high <= covered_high))
-            continue;
-        // Of a cascade whose box stayed, only its slab is made: the bricks along z from
-        // where its place in the bench frame starts the slab, wrapping past the box's
-        // side to its start.
-        int2 runs[2] = { int2(low.z, high.z), int2(0, 0) };
+        extent = high.xy - low.xy;
+        runs = { int2(low.z, high.z), int2(0, 0) };
+        if (any(high <= low) || all(low >= covered_low && high <= covered_high))
+        {
+            runs[0] = 0;
+            return;
+        }
+        // Of a cascade whose box stayed, only its slab is made: the bricks along z
+        // from where its place in the bench frame starts the slab, wrapping past the
+        // box's side to its start.
         int4 shift = bricks.shifts[cascade];
         if (shift.w == 0 && all(shift.xyz == 0))
         {
@@ -393,105 +389,185 @@ void sphere_bricks<P : IBrickPass>(uint3 group, uint thread)
             runs[0] = int2(max(low.z, first), min(high.z, last));
             runs[1] = int2(max(low.z, first - side), min(high.z, last - side));
         }
-        int2 rows = int2(side, 0);
-        for (uint run = 0; run < 2; run++)
+    }
+
+    uint run_bricks(uint run)
+    {
+        return uint(extent.x * extent.y * max(runs[run].y - runs[run].x, 0));
+    }
+
+    // The box as lane `lane` of the wave holds it.
+    SphereBox of_lane(uint lane)
+    {
+        SphereBox box = this;
+        box.low = WaveReadLaneAt(low, lane);
+        box.extent = WaveReadLaneAt(extent, lane);
+        box.runs[0] = WaveReadLaneAt(runs[0], lane);
+        box.runs[1] = WaveReadLaneAt(runs[1], lane);
+        box.centre = WaveReadLaneAt(centre, lane);
+        box.outer = WaveReadLaneAt(outer, lane);
+        box.inner = WaveReadLaneAt(inner, lane);
+        return box;
+    }
+
+    // Marks every `stride`-th of the bricks of `cascade` the sphere reaches from the
+    // `first`-th, but those `covered`, and widens `rows` to theirs.
+    void mark(uint cascade, uint first, uint stride, int3 covered_low, int3 covered_high, inout int2 rows)
+    {
+        float edge = brick_edge(cascade);
+        uint before = run_bricks(0);
+        for (uint k = first; k < before + run_bricks(1); k += stride)
         {
-            if (runs[run].y <= runs[run].x)
+            uint run = k < before ? 0 : 1;
+            uint at = k - (k < before ? 0 : before);
+            int3 brick = int3(low.xy, runs[run].x) + int3(at % uint(extent.x), at / uint(extent.x) % uint(extent.y), at / uint(extent.x * extent.y));
+            if (all(brick >= covered_low && brick < covered_high) || !brick_made(cascade, brick))
                 continue;
-            uint3 span = uint3(int3(high.xy, runs[run].y) - int3(low.xy, runs[run].x));
-            for (uint k = thread; k < span.x * span.y * span.z; k += SPHERE_THREADS)
-            {
-                int3 brick = int3(low.xy, runs[run].x) + int3(uint3(k % span.x, k / span.x % span.y, k / (span.x * span.y)));
-                if (all(brick >= covered_low && brick < covered_high) || !brick_made(cascade, brick))
-                    continue;
-                // The brick's corners from the sphere's centre.
-                float3 from = float3(brick) * edge - centre;
-                float3 to = from + edge;
-                if (length(clamp(float3(0.0), from, to)) > outer)
-                    continue;
-                // A cumulus's density varies within its spheres, so its bricks all have voxels.
-                bool solid = !sky_cumulus() && length(max(abs(from), abs(to))) < inner;
-                P.brick(brick_index(cascade, uint3(brick)), group_index(cascade, uint3(brick) / GROUP_BRICKS), solid);
-                rows = int2(min(rows.x, brick.y), max(rows.y, brick.y + 1));
-            }
+            // The brick's corners from the sphere's centre.
+            float3 from = float3(brick) * edge - centre;
+            float3 to = from + edge;
+            if (length(clamp(float3(0.0), from, to)) > outer)
+                continue;
+            // A cumulus's density varies within its spheres, so its bricks all have voxels.
+            bool solid = !sky_cumulus() && length(max(abs(from), abs(to))) < inner;
+            mark_brick(brick_index(cascade, uint3(brick)), group_index(cascade, uint3(brick) / GROUP_BRICKS), solid);
+            rows = int2(min(rows.x, brick.y), max(rows.y, brick.y + 1));
         }
-        if (rows.x < rows.y)
-            P.rows(cascade, uint(rows.x), uint(rows.y));
+    }
+};
+// A box of more bricks than this is marked by the whole wave, so that the wave does
+// not wait on one lane's large sphere.
+static const uint BOX_SHARED = 32;
+
+// Marks the bricks of the sphere at `index` of the pool in every cascade that it
+// reaches, that the frame makes and that are not `left_out`, a thread to a sphere:
+// most reach none, and few reach many, whose boxes the wave shares out. Each cascade's
+// rows are the wave's together, which one lane widens the cascade's by.
+void sphere_bricks(uint index)
+{
+    bool grown = sphere_grown(index);
+    float4 sphere = grown ? cloud_spheres[index] : float4(0.0);
+    float2 band = grown ? wisped_band(index) : float2(0.0);
+    for (uint cascade = 0; cascade < bricks.size.y; cascade++)
+    {
+        int3 covered_low;
+        int3 covered_high;
+        left_out(cascade, covered_low, covered_high);
+        SphereBox box = SphereBox(sphere, band, cascade, covered_low, covered_high);
+        if (!grown)
+            box.runs = { int2(0, 0), int2(0, 0) };
+        int2 rows = int2(int(bricks.size.x), 0);
+        bool shared = box.run_bricks(0) + box.run_bricks(1) > BOX_SHARED;
+        if (!shared)
+            box.mark(cascade, 0, 1, covered_low, covered_high, rows);
+        uint4 sharing = WaveActiveBallot(shared);
+        for (uint word = 0; word < 4; word++)
+        {
+            for (uint bits = sharing[word]; bits != 0; bits &= bits - 1)
+                box.of_lane(32 * word + firstbitlow(bits)).mark(cascade, WaveGetLaneIndex(), WaveGetLaneCount(), covered_low, covered_high, rows);
+        }
+        rows = int2(WaveActiveMin(rows.x), WaveActiveMax(rows.y));
+        if (WaveIsFirstLane() && rows.x < rows.y)
+        {
+            InterlockedMin(brick_rows_target[2 * cascade], uint(rows.x));
+            InterlockedMax(brick_rows_target[2 * cascade + 1], uint(rows.y));
+        }
     }
 }
 
-struct Mark : IBrickPass
+// Marks the brick at `index` of the table, in the group at `group` of the groups, as
+// a sphere holds it whole where `solid` and may cross it otherwise. The frame clears
+// the groups it makes, so the first sphere to mark one lists it.
+void mark_brick(uint index, uint group, bool solid)
 {
-    static void brick(uint index, uint group, bool solid)
-    {
-        InterlockedOr(brick_table_target[index], solid ? BRICK_SOLID : BRICK_SURFACE);
-        brick_groups_target[group] = 1;
-    }
+    InterlockedOr(brick_table_target[index], solid ? BRICK_SOLID : BRICK_SURFACE);
+    if (brick_groups_target[group] != 0)
+        return;
+    uint was;
+    InterlockedExchange(brick_groups_target[group], 1, was);
+    if (was != 0)
+        return;
+    uint listed;
+    InterlockedAdd(brick_cursor[7], 1, listed);
+    brick_marked_groups[listed] = group;
+}
 
-    static void rows(uint cascade, uint low, uint high)
-    {
-        InterlockedMin(brick_rows_target[2 * cascade], low);
-        InterlockedMax(brick_rows_target[2 * cascade + 1], high);
-    }
-};
-
-// Takes a slot for a claim: the last given up of those the frame's claims have not
-// taken, else one no brick has held; false where the pool is full.
-bool take_slot(out uint slot)
+// Takes a slot for each lane that `wants` one, the wave's in a run so that bricks
+// near each other fill near each other: the last given up of those the frame's claims
+// have not taken, else one no brick has held; false where the pool is full.
+bool take_slots(bool wants, out uint slot)
 {
-    uint popped;
-    InterlockedAdd(brick_cursor[5], 1, popped);
+    uint wanted = WaveActiveCountBits(wants);
+    uint popped = 0;
+    if (WaveIsFirstLane() && wanted > 0)
+        InterlockedAdd(brick_cursor[5], wanted, popped);
+    popped = WaveReadLaneFirst(popped) + WavePrefixCountBits(wants);
     uint free = brick_cursor[4];
-    if (popped < free)
-    {
-        slot = brick_free[free - 1 - popped];
-        return true;
-    }
-    InterlockedAdd(brick_cursor[0], 1, slot);
-    return slot < bricks.size.z;
-}
-
-// The first sphere to claim a brick takes its slot.
-struct Claim : IBrickPass
-{
-    static void brick(uint index, uint group, bool solid)
-    {
-        // Most bricks are claimed by the time a sphere comes to them. One that is all
-        // cloud needs a slot only for the sphere light.
-        uint word = brick_table_target[index];
-        if ((word & BRICK_CLAIMED) != 0 || ((word & BRICK_SOLID) != 0 && (bench.options.z & CLOUD_BENCH_SPHERE_LIGHT) == 0))
-            return;
-        uint before;
-        InterlockedOr(brick_table_target[index], BRICK_CLAIMED, before);
-        if ((before & BRICK_CLAIMED) != 0)
-            return;
-        uint slot;
-        // With the pool full the brick shows as air.
-        if (!take_slot(slot))
-            return;
-        brick_slots[slot] = index;
-        InterlockedOr(brick_table_target[index], (slot + 1) << BRICK_SLOT_SHIFT);
-        uint fresh;
-        InterlockedAdd(brick_cursor[6], 1, fresh);
-        brick_fresh[fresh] = slot;
-    }
-
-    static void rows(uint cascade, uint low, uint high) {}
-};
-
-[shader("compute")]
-[numthreads(SPHERE_THREADS, 1, 1)]
-void mark_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
-{
-    sphere_bricks<Mark>(group, thread);
+    bool unheld = wants && popped >= free;
+    uint unheld_count = WaveActiveCountBits(unheld);
+    uint handed = 0;
+    if (WaveIsFirstLane() && unheld_count > 0)
+        InterlockedAdd(brick_cursor[0], unheld_count, handed);
+    handed = WaveReadLaneFirst(handed) + WavePrefixCountBits(unheld);
+    slot = unheld ? handed : wants ? brick_free[free - 1 - popped] : 0;
+    return wants && (!unheld || handed < bricks.size.z);
 }
 
 [shader("compute")]
-[numthreads(SPHERE_THREADS, 1, 1)]
+[numthreads(64, 1, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot, spvGroupNonUniformShuffle)]
+void mark_bricks(uint3 thread: SV_DispatchThreadID)
+{
+    sphere_bricks(thread_index(thread));
+}
+
+// `claim_bricks`' groups: one to each group the frame's spheres marked.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void count_claims()
+{
+    write_groups(brick_claim_arguments, brick_cursor[7]);
+}
+
+// A group to a group of bricks the frame's spheres marked, a thread to every
+// CLAIM_THREADS-th of its bricks: each brick a sphere marked takes a slot, but one all
+// cloud, which needs one only for the sphere light.
+[shader("compute")]
+[numthreads(CLAIM_THREADS, 1, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformBallot)]
 void claim_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
 {
-    sphere_bricks<Claim>(group, thread);
+    uint listed = group.y * GROUP_ROW + group.x;
+    if (listed >= brick_cursor[7])
+        return;
+    uint at = brick_marked_groups[listed];
+    uint groups = bricks.size.x / GROUP_BRICKS;
+    uint cascade = at / (groups * groups * groups);
+    uint3 first = GROUP_BRICKS * uint3(at % groups, at / groups % groups, at / (groups * groups) % groups);
+    for (uint k = thread; k < GROUP_BRICKS * GROUP_BRICKS * GROUP_BRICKS; k += CLAIM_THREADS)
+    {
+        uint index = brick_index(cascade, first + uint3(k % GROUP_BRICKS, k / GROUP_BRICKS % GROUP_BRICKS, k / (GROUP_BRICKS * GROUP_BRICKS)));
+        uint word = brick_table_target[index];
+        bool marked = (word & (BRICK_SURFACE | BRICK_SOLID)) != 0;
+        bool solid = (word & BRICK_SOLID) != 0 && (bench.options.z & CLOUD_BENCH_SPHERE_LIGHT) == 0;
+        bool wants = marked && !solid && (word & BRICK_CLAIMED) == 0;
+        // With the pool full the brick shows as air.
+        uint slot;
+        bool taken = take_slots(wants, slot);
+        if (wants)
+            brick_table_target[index] = word | BRICK_CLAIMED | (taken ? (slot + 1) << BRICK_SLOT_SHIFT : 0);
+        uint filled = WaveActiveCountBits(taken);
+        uint fresh = 0;
+        if (WaveIsFirstLane() && filled > 0)
+            InterlockedAdd(brick_cursor[6], filled, fresh);
+        fresh = WaveReadLaneFirst(fresh) + WavePrefixCountBits(taken);
+        if (!taken)
+            continue;
+        brick_slots[slot] = index;
+        brick_fresh[fresh] = slot;
+    }
 }
+static const uint CLAIM_THREADS = 64;
 
 // How many scales of billows the fill reads at the brick of `cascade` at `low`, of
 // edge `edge`: all where a ray from the camera may read the brick, which it may only

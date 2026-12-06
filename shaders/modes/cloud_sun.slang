@@ -51,6 +51,10 @@ RWTexture2DArray<float> sun_rays_target;
 // clouds/brick_map.slang's `sun_ray_depths`.
 [format("r16f")]
 RWTexture2DArray<float> sun_ray_depths_target;
+// Laid out as `sun_rays_target`: how far along the ray from the sun, from its point
+// `sun_ray_point` gives, it first meets cloud within its cascade's box, or FLOAT_MAX.
+[format("r32f")]
+RWTexture2DArray<float> sun_ray_clouds_target;
 // clouds/brick_map.slang's `sun_shadows` and `sun_shadow_band`.
 [format("r16f")]
 RWTexture3D<float> sun_shadows_target;
@@ -134,12 +138,15 @@ void trace_sun_rays(uint3 ray: SV_DispatchThreadID)
     {
         sun_rays_target[ray] = 1.0;
         sun_ray_depths_target[ray] = 0.0;
+        sun_ray_clouds_target[ray] = FLOAT_MAX;
         return;
     }
     float extinction = bench.medium.x * bench.origin.w;
     float depth = 0.0;
-    // The depth where the ray enters its cascade, negative before it does.
+    // The depth where the ray enters its cascade, negative before it does, and how far
+    // along it then first meets cloud.
     float entered = -1.0;
+    float clouds = FLOAT_MAX;
     // The ray is walked through every cascade, for its whole depth.
     for (BrickWalk walk = BrickWalk(origin + entry * away, away, 0.0, last); walk.active(); walk.advance())
     {
@@ -147,6 +154,8 @@ void trace_sun_rays(uint3 ray: SV_DispatchThreadID)
             entered = depth;
         if (walk.air())
             continue;
+        if (entered >= 0.0)
+            clouds = min(clouds, entry + walk.start);
         uint slot = walk.word >> BRICK_SLOT_SHIFT;
         if (walk.cascade == ray.z && slot != 0)
         {
@@ -160,6 +169,7 @@ void trace_sun_rays(uint3 ray: SV_DispatchThreadID)
     // A ray beside the cascade's box never enters it.
     sun_rays_target[ray] = 1.0 + (entered < 0.0 ? depth : entered);
     sun_ray_depths_target[ray] = depth;
+    sun_ray_clouds_target[ray] = clouds;
 }
 
 // A group to a slot, a thread to a ray of its brick that is read.
@@ -188,6 +198,13 @@ void plane_sun_depths(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
     if (leave <= 0.0)
     {
         brick_sun_target[texel] = max(beyond - brick_optical_depth(from + leave * sun, sun, brick.cascade, extinction, -leave, SERIES_DEPTH_MAX, 0.5), 0.0);
+        return;
+    }
+    // Where the ray meets no cloud from the plane to where it leaves the cascade, the
+    // walk would find only air.
+    if (dot(from - origin, -sun) <= sun_ray_clouds_target[uint3(ray, brick.cascade)])
+    {
+        brick_sun_target[texel] = beyond;
         return;
     }
     float depth = 0.0;

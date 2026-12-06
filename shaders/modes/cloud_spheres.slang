@@ -1341,12 +1341,9 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
     cloud_boxes_target[group.x] = cluster.count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);
 }
 
-// The points of a sphere's surface that its band is measured over: Spheres.zig's
-// `band_probes`.
+// The points of a sphere's surface that its band is measured over, a wave's threads:
+// Spheres.zig's `band_probes`.
 static const uint BAND_PROBES = 32;
-// A group's probes' least and most shift, halved in count each step.
-static groupshared float2 band_parts[BAND_PROBES];
-
 // A group to a sphere, a thread to a probe of it, so that neighbouring threads read
 // the billows' tables at neighbouring points: the least and the most the coarsest scale of its cloud's
 // billows moves its surface, over points spread evenly on it, which every reading of
@@ -1355,6 +1352,7 @@ static groupshared float2 band_parts[BAND_PROBES];
 // billows sees little of them, and so its band is narrow.
 [shader("compute")]
 [numthreads(BAND_PROBES, 1, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformArithmetic)]
 void measure_bands(uint3 thread: SV_DispatchThreadID, uint probe: SV_GroupIndex)
 {
     // THREAD_ROW is a whole number of groups, so a group's threads share their sphere.
@@ -1376,18 +1374,11 @@ void measure_bands(uint3 thread: SV_DispatchThreadID, uint probe: SV_GroupIndex)
     // In the sphere's billows' own units.
     float deep = billow_deepening(part.z);
     float shift = billow_shift(0, cloud.seed.x, (cloud.to_recipe(sphere.xyz) * cloud.place.w + sphere.w * fibonacci_direction(probe, BAND_PROBES)) / part.z, UNHELD, billow_scales.stretch.w, 0.0, deep).w;
-    band_parts[probe] = float2(shift);
-    GroupMemoryBarrierWithGroupSync();
-    for (uint half = BAND_PROBES / 2; half > 0; half /= 2)
-    {
-        if (probe < half)
-            band_parts[probe] = float2(min(band_parts[probe].x, band_parts[probe + half].x), max(band_parts[probe].y, band_parts[probe + half].y));
-        GroupMemoryBarrierWithGroupSync();
-    }
+    float2 shifted = float2(WaveActiveMin(shift), WaveActiveMax(shift));
     if (probe > 0)
         return;
     float2 rest = billow_reach(1, cloud.seed.z, billow_scales.stretch.w, deep);
-    float2 band = part.z * float2(band_parts[0].x - rest.x, band_parts[0].y + rest.y);
+    float2 band = part.z * float2(shifted.x - rest.x, shifted.y + rest.y);
     // A base's bottom moves by its wisps either way, and its upper flanks billow. A
     // cumulus's tower's billows lean out less where it is aged, down to not at all,
     // which moves its surface in by as much as the lean moved it out.

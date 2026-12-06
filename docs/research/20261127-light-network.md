@@ -2560,3 +2560,60 @@ memory (fewer clouds on an SM at once) and an insertion for every sphere grown. 
 is left is the chain's length itself: the draws, a few hundred cycles each of
 dependent arithmetic, one after another. Shortening it means growing the largest
 clouds' thermals apart, which changes the draws' order and so the clouds.
+
+## Marking and claiming the bricks, the bands and the sun's planes, profiled
+
+`cumulus-test` at 1080p, medians of interleaved runs. The pool has 2,359,296 places of
+spheres (9,216 clouds of 256), of which 1,045,979 grew; a frame's mark visits 471,342
+pairs of a sphere and a brick it makes, fewer than one a sphere.
+
+**Mark and claim** each ran a group of 64 threads to every place, every thread
+working out the sphere's box in each cascade alike, and claim walked the boxes again
+to give the marked bricks their slots. Now:
+
+- `mark_bricks` runs a thread to a sphere (`SphereBox`). A sphere whose box holds more
+  than 32 bricks (`BOX_SHARED`) has them marked by the whole wave, its box read from its
+  lane (`WaveReadLaneAt`), so that a lone large sphere does not hold the wave: before
+  that, `billow-ball`'s one sphere took 1.08 ms where it had taken 0.03. Each cascade's
+  rows are the wave's together, one lane's atomics widening them.
+- The frame clears the groups of bricks it makes, so the first sphere to mark a group
+  lists it (`brick_marked_groups`). `claim_bricks` then runs a group to each listed
+  group and a thread to each of its 512 bricks: a marked brick is claimed once, with
+  no atomic on its word, where before every sphere that reached it read it and raced
+  for it. A wave takes its slots in a run (`take_slots`): the fill reads its bricks in
+  the order they were claimed, and slots taken one lane at a time made it 0.3 ms
+  slower again.
+
+| | mark | claim | fill |
+| --- | --- | --- | --- |
+| a group to a place | 2.42 | 2.07 | 8.76 |
+| now | 1.02 | 0.03 | 9.24 |
+
+The fill is still about 0.5 ms slower than with the bricks claimed in the spheres'
+order. Other skies: `cubey-bug` (varied, sphere light) mark and claim 2.66 → 0.91 ms,
+`billow-ball` 0.13 → 0.12, `sky-clouds` (large recipe spheres) 0.57 → 0.69. Every one
+makes the same bricks and its image matches the old to the floor two runs of one build
+show.
+
+**The bands** (2.2 ms) are 32 readings of the coarsest billows on each grown sphere.
+Their least and most are now the wave's (`WaveActiveMin`, `WaveActiveMax`), not a
+shared reduction over six barriers: no faster, but simpler. A group to a cloud looping
+over its spheres, so that no group runs for an empty place, was slower (2.47 against
+2.28): the clouds of 256 spheres run on alone. What costs is the 33 million billow
+readings; fewer probes, or bands kept from a frame where the spheres did not change,
+would cut them, and both are choices about the bands themselves.
+
+**The sun's planes** (2.35 ms): 13.8 million rays a frame walk from their brick's sun
+plane towards the sun. Without the voxel steps they take 1.88 ms, without the walk
+0.40. 7.9 million rays meet a brick that a sun ray recorded within 1.2 steps; the other
+5.9 million meet none and step through about 18 empty bricks each, out to the edge of
+the cascade, to add nothing to the depth past it. The sun rays are walked whole, so
+each now also keeps how far along it first meets cloud within its cascade's box
+(`sun_ray_clouds`); a plane nearer the sun than that is the depth past the cascade,
+`beyond`, with no walk. The depths are the walk's own: 2.30 → 1.61 ms, the image the
+same to the floor (`cubey-bug` 2.77 → 2.13, `sky-clouds` and `billow-ball` unchanged).
+
+Tried and dropped: a ray through its brick taking the depth where the sun ray entered
+the brick, less a march from the plane down to there. Only 6.2 million rays pass
+through their brick; the 7.6 million beside it walked as before, and the planes took
+2.64 ms. It also placed the steps elsewhere, so it changed the depths.
