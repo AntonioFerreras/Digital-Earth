@@ -1,11 +1,15 @@
 """Fits the view network (shaders/clouds/view_network.slang) to samples drawn where the view first collides
 (`earth render --out-samples ... --samples-collide`): from a point's own reads, the view's angle to the sun and its
-height, the stencil as the bench reads it and the stencil's phases, the light the point scatters towards the camera
-past the sun's single scatter, per unit irradiance, and the sky's over the bare sky's mean radiance. Writes the
-network as the bench reads it: the inputs' means and scales, then every layer's weights by rows and its biases.
+height, the stencil as the bench reads it, the stencil's phases and the vertical in its frame, the light the point
+scatters towards the camera past the sun's single scatter, per unit irradiance, and per node of the sky the light a
+unit radiance there gives, so that any sky lights it. Writes the network as the bench reads it: the inputs' means and
+scales, then every layer's weights by rows and its biases.
 
-The loss is train.py's, the squared error over the network's own value squared. The errors printed are the absolute
-error over the truth's sum, the sun's beside what the paths' noise alone would leave, per held-out set.
+The loss is train.py's, the squared error over the network's own value squared: of the sun's light, and of the sky's
+under each scene's own sky in each colour and under a sky drawn afresh for each point, every node's radiance uniform in
+[0, 1). The scene's sky weighs the nodes as the bench will; the drawn one keeps every node right whatever lights it.
+The errors printed are the absolute error over the truth's sum, the sun's beside what the paths' noise alone would
+leave, and the sky's under each scene's own sky against its traced light, per held-out set.
 
 Run: python train_view.py --train 'samples/cu5_train_*.npz' --hold 'samples/cu5_held_*.npz' 'samples/cu5L_held_*.npz'
      --out ../../../src/render/clouds/view_network.f32
@@ -38,12 +42,12 @@ class Points:
     def __init__(self, patterns, device, per_scene=None, first_level=0, stencils=None):
         self.first_level = first_level
         paths = sorted(p for pattern in patterns for p in glob.glob(pattern))
-        parts = {name: [] for name in ("reads", "sun", "view_sun", "view_noise", "view_sky", "mean_sky")}
+        parts = {name: [] for name in ("reads", "sun", "view_sun", "view_noise", "view_sky", "view_transfer", "scene")}
+        nodes = []
         for index, path in enumerate(paths):
             f = np.load(path)
             count = len(f["head"])
             keep = np.sort(np.random.default_rng(index).permutation(count)[:per_scene]) if per_scene else np.arange(count)
-            mean = f["sky_harmonics"][0] / math.sqrt(4.0 * math.pi)
             if stencils:
                 # The same points' stencil read anew, as `earth render --samples-collide` at one frame writes it;
                 # a point it did not find again is NaN, and left out.
@@ -58,9 +62,13 @@ class Points:
             parts["view_sun"].append(torch.tensor(f["view_sun"][keep]))
             parts["view_noise"].append(torch.tensor(f["view_sun_noise"][keep]))
             parts["view_sky"].append(torch.tensor(f["view_sky"][keep]))
-            parts["mean_sky"].append(torch.tensor(mean, dtype=torch.float32).expand(len(keep), 3))
+            parts["view_transfer"].append(torch.tensor(f["view_transfer"][keep]))
+            parts["scene"].append(torch.full((len(keep),), index, dtype=torch.long))
+            nodes.append(torch.tensor(f["sky_nodes"], dtype=torch.float32))
         for name, values in parts.items():
             setattr(self, name, torch.cat(values).to(device))
+        # Per scene, its sky's radiance at each node, (scenes, SKY_NODES, 3).
+        self.sky_nodes = torch.stack(nodes).to(device)
         self.count = len(self.reads)
         self.scenes = len(paths)
 
@@ -75,10 +83,23 @@ class Points:
         seen = torch.cat([(1.0 - cos_view**2).clamp_min(0.0).sqrt(), cos_view, torch.zeros_like(cos_view)], 1)
         directions = STENCIL_DIRECTIONS.to(reads.device)
         phase = torch.log1p(hg(directions[:, 1])[None, :] * hg(seen @ directions.T))
-        return torch.cat([own, cos_view, view[:, 1:2], stencil, phase], 1)
+        axes = stencil_frame(self.sun[rows], view)
+        return torch.cat([own, cos_view, view[:, 1:2], stencil, phase, axes[:, 0, 1:2], axes[:, 2, 1:2]], 1)
 
     def truth(self, rows):
-        return torch.cat([self.view_sun[rows, None], self.view_sky[rows] / self.mean_sky[rows]], 1)
+        return torch.cat([self.view_sun[rows, None], self.view_transfer[rows]], 1)
+
+
+def stencil_frame(sun, view):
+    """shaders/clouds/view_network.slang's `stencil_frame` per row: (rows, 3 axes, 3), the axes x, the sun, and z."""
+    across = view - (view * sun).sum(1, keepdim=True) * sun
+    # A view along the sun's line leaves the turn about it free.
+    along = (across * across).sum(1, keepdim=True) < 1e-8
+    first = torch.tensor([1.0, 0.0, 0.0], device=sun.device) - sun[:, 0:1] * sun
+    second = torch.tensor([0.0, 0.0, 1.0], device=sun.device) - sun[:, 2:3] * sun
+    across = torch.where(along, torch.where(sun[:, 0:1].abs() < 0.9, first, second), across)
+    x = across / across.norm(dim=1, keepdim=True)
+    return torch.stack([x, sun, torch.cross(x, sun, dim=1)], 1)
 
 
 def hg(c):
@@ -93,7 +114,8 @@ def scores(network, points):
     truth = points.truth(rows)
     luminance = LUMINANCE.to(truth.device)
     sun, true_sun = prediction[:, 0], truth[:, 0]
-    sky, true_sky = (prediction[:, 1:] * points.mean_sky) @ luminance, (truth[:, 1:] * points.mean_sky) @ luminance
+    nodes = points.sky_nodes @ luminance
+    sky, true_sky = (prediction[:, 1:] * nodes[points.scene]).sum(1), points.view_sky @ luminance
     floor = math.sqrt(2.0 / math.pi) * points.view_noise.sum() / true_sun.sum()
     return [float(v) for v in ((sun - true_sun).abs().sum() / true_sun.sum(), floor, torch.log2(sun.sum() / true_sun.sum()), (sky - true_sky).abs().sum() / true_sky.sum(), torch.log2(sky.sum() / true_sky.sum()))]
 
@@ -118,7 +140,7 @@ def main():
     train = Points(args.train, device, args.per_scene, args.first_level, args.stencils)
     helds = [Points([pattern], device, first_level=args.first_level, stencils=args.stencils) for pattern in args.hold]
     probe = train.inputs(torch.arange(0, train.count, max(train.count // 200_000, 1), device=device))
-    network = Network(probe.shape[1], args.width, args.layers, 4).to(device)
+    network = Network(probe.shape[1], args.width, args.layers, 1 + S.SKY_NODES).to(device)
     network.mean.copy_(probe.mean(0))
     network.scale.copy_(1.0 / probe.std(0).clamp_min(1e-3))
     optimizer = torch.optim.AdamW(network.parameters(), 2e-3)
@@ -127,7 +149,15 @@ def main():
     for _ in range(args.steps):
         rows = torch.randint(0, train.count, (args.batch,), device=device)
         prediction = torch.exp(network(train.inputs(rows)).clamp(-14.0, 6.0))
-        loss = ((prediction - train.truth(rows)) ** 2 / (prediction.detach() ** 2 + 1e-4)).mean()
+        truth = train.truth(rows)
+        sun = (prediction[:, 0] - truth[:, 0]) ** 2 / (prediction[:, 0].detach() ** 2 + 1e-4)
+        own = train.sky_nodes[train.scene[rows]]
+        light, true_light = (prediction[:, 1:, None] * own).sum(1), (truth[:, 1:, None] * own).sum(1)
+        sky = ((light - true_light) ** 2 / (light.detach() ** 2 + 1e-4)).mean(1)
+        drawn = torch.rand_like(prediction[:, 1:])
+        light, true_light = (prediction[:, 1:] * drawn).sum(1), (truth[:, 1:] * drawn).sum(1)
+        sky = sky + (light - true_light) ** 2 / (light.detach() ** 2 + 1e-4)
+        loss = (sun + sky).mean()
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()

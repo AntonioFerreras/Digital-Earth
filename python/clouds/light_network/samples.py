@@ -29,13 +29,13 @@ NETWORK_INPUTS = NETWORK_OWN + 2 * DIRECTIONS
 INPUTS = slice(SPHERES.stop, SPHERES.stop + NETWORK_INPUTS)
 WALKED = slice(INPUTS.stop, INPUTS.stop + NETWORK_INPUTS)
 # The view the point was drawn along, then per stencil level and direction (`stencil_directions`) the mean density and
-# the mean transmittance towards the sun through the rescaled medium over a box about the tap.
+# the mean density times the transmittance towards the sun through the rescaled medium over a box about the tap.
 VIEW = slice(WALKED.stop, WALKED.stop + 3)
 STENCIL_LEVELS = 10
 STENCIL_NEAREST = 0.5
 STENCIL_DIRECTIONS = 14
 STENCIL = slice(VIEW.stop, VIEW.stop + 2 * STENCIL_LEVELS * STENCIL_DIRECTIONS)
-# The same as the view network reads them in the bench: from the density pyramid and the shadows on the air.
+# The same as the view network reads them in the bench: from the density pyramid.
 PYRAMID = slice(STENCIL.stop, STENCIL.stop + 2 * STENCIL_LEVELS * STENCIL_DIRECTIONS)
 SH_COUNT = 16
 TALLY_SKY = slice(2, 5)
@@ -45,8 +45,11 @@ TALLY_HARMONICS = slice(7, 7 + SH_COUNT)
 SKY_BAND_TOP = (-0.25, 0.0, 0.1, 0.3, 0.6, 1.0)
 SKY_QUARTERS = 4
 TALLY_PARTS = slice(TALLY_HARMONICS.stop, TALLY_HARMONICS.stop + len(SKY_BAND_TOP) * SKY_QUARTERS)
-# The view's sun past the point's single scatter, its square, and the view's sky.
+# The view's sun past the point's single scatter, its square, the view's sky, and per node of the sky what a unit
+# radiance there gives the view (clouds/bench_frame.slang's `sky_node_weights`).
 TALLY_VIEW = TALLY_PARTS.stop
+SKY_NODES = 42
+TALLY_VIEW_NODES = slice(TALLY_VIEW + 5, TALLY_VIEW + 5 + SKY_NODES)
 # clouds/bench_frame.slang's BENCH_SKY_SIZE.
 SKY_SIZE = (256, 128)
 
@@ -115,15 +118,18 @@ def symmetries():
 class Samples:
     """A file's samples that found cloud. `sun` is the sun's fluence past the beam through the rescaled medium, per
     unit irradiance, which the sphere light's march adds that beam to; `sky` the sky's fluence in each colour, and
-    `transfer` the same per harmonic of any sky's radiance."""
+    `transfer` the same per harmonic of any sky's radiance. Files of format 2 also hold the sky's nodes' radiances and
+    the view's light per unit radiance at each."""
 
     def __init__(self, path):
         raw = np.fromfile(path, np.uint8)
-        assert raw[:8].tobytes() == b"ELNS0001", path
+        magic = raw[:8].tobytes()
+        assert magic in (b"ELNS0001", b"ELNS0002"), path
+        texels = 1 + SH_COUNT + (SKY_NODES if magic == b"ELNS0002" else 0)
         count, sample_values, tally_values, paths = np.frombuffer(raw[8:24], "<u4")
         vectors = np.frombuffer(raw[24:88], "<f4").reshape(4, 4)
-        light = np.frombuffer(raw[88 : 88 + 17 * 16], "<f4").reshape(17, 4)
-        start = 88 + 17 * 16
+        light = np.frombuffer(raw[88 : 88 + texels * 16], "<f4").reshape(texels, 4)
+        start = 88 + texels * 16
         table = np.frombuffer(raw[start : start + SKY_SIZE[0] * SKY_SIZE[1] * 8], "<f2").reshape(SKY_SIZE[1], SKY_SIZE[0], 4)[..., :3].astype(np.float64)
         body = np.frombuffer(raw[start + SKY_SIZE[0] * SKY_SIZE[1] * 8 :], "<f4")
         samples = body[: count * sample_values].reshape(count, sample_values)
@@ -136,7 +142,8 @@ class Samples:
         self.extinction_per_metre = float(vectors[1, 0])
         self.metres_per_unit = float(vectors[2, 3])
         self.irradiance = light[0, :3].astype(np.float64)
-        self.sky_harmonics = light[1:, :3].astype(np.float64)
+        self.sky_harmonics = light[1 : 1 + SH_COUNT, :3].astype(np.float64)
+        self.sky_nodes = light[1 + SH_COUNT :, :3].astype(np.float64) if texels > 1 + SH_COUNT else None
         self.sky_parts = sky_parts(table, self.sun_direction)
         self.share = 1.0 - common.droplet_mean_cosine()
         self.position = self.values[:, :3]
@@ -162,6 +169,7 @@ class Samples:
         self.view_sun = tally[:, TALLY_VIEW] if viewed else None
         self.view_sun_noise = np.sqrt(np.maximum(tally[:, TALLY_VIEW + 1] - tally[:, TALLY_VIEW] ** 2, 0.0) / paths) if viewed else None
         self.view_sky = tally[:, TALLY_VIEW + 2 : TALLY_VIEW + 5] if viewed else None
+        self.view_transfer = tally[:, TALLY_VIEW_NODES] if self.sky_nodes is not None else None
 
 
 if __name__ == "__main__":
@@ -179,4 +187,7 @@ if __name__ == "__main__":
         by = (s.transfer @ s.sky_harmonics) @ [0.2126, 0.7152, 0.0722]
         parts = (s.parts @ s.sky_parts) @ [0.2126, 0.7152, 0.0722]
         print(f"    by the sky's parts: mean {(s.parts @ s.sky_parts).mean(0).round(3)}, relative abs {np.abs(parts - sky).sum() / sky.sum():.3f}")
+        if s.view_transfer is not None:
+            view, nodes = s.view_sky @ [0.2126, 0.7152, 0.0722], (s.view_transfer @ s.sky_nodes) @ [0.2126, 0.7152, 0.0722]
+            print(f"    the view's sky by the sky's nodes: relative abs {np.abs(nodes - view).sum() / view.sum():.3f}, log2 {np.log2(nodes.sum() / view.sum()):+.3f}")
         print(f"    sphere light relative abs {np.abs(own - sky).sum() / sky.sum():.3f}; harmonics to order 3 {np.abs(by - sky).sum() / sky.sum():.3f}, to order 2 {np.abs((s.transfer[:, :9] @ s.sky_harmonics[:9]) @ [0.2126, 0.7152, 0.0722] - sky).sum() / sky.sum():.3f}; unscattered share {s.unscattered.mean():.3f}")

@@ -51,11 +51,11 @@ public float stencil_reach(uint level)
 }
 
 // The stencil about `pos` for a view along `view`: per level and direction, the density
-// and the sun's beam through the rescaled medium. A box as wide as a brick of the
-// tap's cascade or wider reads the pyramid; a narrower one, which it would blur past
-// its width, the tap itself, its beam to the sun walked or read from its brick's
-// lattice (CLOUD_BENCH_NARROW_SUN_LATTICE), or none of the cloud and the
-// shadows on the air's beam where the tap is air.
+// and the density times the sun's beam through the rescaled medium. A box as wide as a
+// brick of the tap's cascade or wider reads the pyramid; a narrower one, which it would
+// blur past its width, the tap itself, its beam to the sun walked or read from its
+// brick's lattice (CLOUD_BENCH_NARROW_SUN_LATTICE), or none of the cloud where the tap
+// is air.
 public void stencil_reads(float3 pos, float3 view, uint first, out float reads[STENCIL_VALUES])
 {
     float3 sun = frame.sun_direction.xyz;
@@ -74,22 +74,19 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
             uint value = 2 * ((level - first) * STENCIL_DIRECTIONS + d);
             uint cascade = cascade_of(tap, near);
             near = min(cascade, bricks.size.y - 1);
-            float2 read;
-            if (cascade >= bricks.size.y)
-                read = float2(0.0, 1.0);
-            else if (far < brick_edge(cascade))
+            float2 read = 0.0;
+            if (cascade < bricks.size.y && far >= brick_edge(cascade))
+                read = pyramid_reads_in(tap, far, cascade);
+            else if (cascade < bricks.size.y)
             {
                 BrickWalk walk = BrickWalk(tap, cascade);
                 if (!walk.air())
                 {
                     float depth = lattice ? walk.lattice_sun_depth(tap, STENCIL_DEPTH_MAX) : walk.sun_depth(tap, full, STENCIL_DEPTH_MAX, 0.5);
-                    read = float2(walk.density(tap), exp(-share * depth));
+                    float density = walk.density(tap);
+                    read = float2(density, density * exp(-share * depth));
                 }
-                else
-                    read = float2(0.0, sun_shadow(tap).x);
             }
-            else
-                read = pyramid_reads_in(tap, far, cascade);
             reads[value] = read.x;
             reads[value + 1] = read.y;
         }
@@ -111,22 +108,25 @@ public static const uint VIEW_FIRST_LEVEL = 3;
 static const uint VIEW_LEVELS = STENCIL_LEVELS - VIEW_FIRST_LEVEL;
 static const uint VIEW_STENCIL_VALUES = 2 * VIEW_LEVELS * STENCIL_DIRECTIONS;
 // A point's own reads as the light network's (`own_reads`), the cosine between the view
-// and the sun and the view's height, the stencil from VIEW_FIRST_LEVEL, and per direction of the stencil the
-// phase of the sun's light turned at its tap towards the point and there towards the
-// view, in the rescaled medium.
-public static const uint VIEW_INPUTS = NETWORK_OWN + 2 + VIEW_STENCIL_VALUES + STENCIL_DIRECTIONS;
+// and the sun and the view's height, the stencil from VIEW_FIRST_LEVEL, per direction of
+// the stencil the phase of the sun's light turned at its tap towards the point and there
+// towards the view, in the rescaled medium, and the vertical along the stencil's x and z.
+// The stencil turns with the sun, and with a low sun only those tell which of its taps lie
+// above the point, under the bright sky, and which below.
+public static const uint VIEW_INPUTS = NETWORK_OWN + 2 + VIEW_STENCIL_VALUES + STENCIL_DIRECTIONS + 2;
 public static const uint VIEW_WIDTH = 64;
 public static const uint VIEW_LAYERS = 3;
-// The log of the sun's light past its single scatter per unit irradiance, and of the
-// sky's in each colour over the bare sky's mean radiance.
-public static const uint VIEW_OUTPUTS = 4;
+// The log of the sun's light past its single scatter per unit irradiance, then per node
+// of the sky (clouds/bench_frame.slang's SKY_NODES) the log of the light a unit radiance
+// there gives: the sky's light whatever its radiance.
+public static const uint VIEW_OUTPUTS = 1 + SKY_NODES;
 // python/clouds/light_network's clamp of the outputs.
 static const float VIEW_OUTPUT_MIN = -14.0;
 static const float VIEW_OUTPUT_MAX = 6.0;
 static const uint VIEW_CHUNK = 32;
 static const uint VIEW_LEVEL_INPUTS = 2 * STENCIL_DIRECTIONS;
 // The last layer's rows, its outputs padded to what the tensor cores take.
-static const uint VIEW_LAST_ROWS = 16;
+static const uint VIEW_LAST_ROWS = (VIEW_OUTPUTS + 15) / 16 * 16;
 static const uint VIEW_MATRIX_ALIGN = 64;
 static const uint VIEW_NORM_BYTES = (2 * VIEW_INPUTS * 4 + VIEW_MATRIX_ALIGN - 1) / VIEW_MATRIX_ALIGN * VIEW_MATRIX_ALIGN;
 static const uint VIEW_CHUNK_BYTES = VIEW_WIDTH * VIEW_CHUNK * 2;
@@ -142,11 +142,11 @@ half view_input(uint input, float value)
 }
 
 // The light a point of `cascade` scatters towards the camera along `view` past the sun's
-// single scatter, per unit scattering coefficient: x the sun's per unit irradiance, yzw
-// the sky's over the bare sky's mean radiance. `towards` and `past` are the optical
-// depths from the point to the sun and on past it from the sun, `density` the cloud's
-// there.
-public float4 view_light(float3 pos, float3 view, uint cascade, float towards, float past, float density)
+// single scatter, per unit scattering coefficient: the sun's per unit irradiance, and
+// in `sky` the sky's per unit radiance at each of its nodes. `towards` and `past` are
+// the optical depths from the point to the sun and on past it from the sun, `density`
+// the cloud's there.
+public float view_light(float3 pos, float3 view, uint cascade, float towards, float past, float density, out float sky[SKY_NODES])
 {
     CoopVec<half, VIEW_CHUNK> chunk = CoopVec<half, VIEW_CHUNK>(half(0.0));
     float own[NETWORK_INPUTS];
@@ -166,6 +166,9 @@ public float4 view_light(float3 pos, float3 view, uint cascade, float towards, f
         float3 tap = stencil_direction(d);
         chunk[NETWORK_OWN + 2 + d] = view_input(NETWORK_OWN + 2 + VIEW_STENCIL_VALUES + d, log(1.0 + hg_phase(tap.y, g) * hg_phase(dot(seen, tap), g)));
     }
+    float3x3 axes = stencil_frame(frame.sun_direction.xyz, view);
+    chunk[NETWORK_OWN + 2 + STENCIL_DIRECTIONS] = view_input(VIEW_INPUTS - 2, axes[0].y);
+    chunk[NETWORK_OWN + 3 + STENCIL_DIRECTIONS] = view_input(VIEW_INPUTS - 1, axes[2].y);
     // The tensor cores give half floats, so the first layer's chunks are summed as floats.
     CoopVec<float, VIEW_WIDTH> sums = CoopVec<float, VIEW_WIDTH>(coopVecMatMulAdd<half, VIEW_WIDTH, VIEW_CHUNK>(chunk, CoopVecComponentType.Float16, view_weights, VIEW_NORM_BYTES, CoopVecComponentType.Float16, view_weights, VIEW_FIRST_BIAS_AT, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, VIEW_CHUNK * 2));
     // The stencil is read whole before the tensor cores take it, as they run the
@@ -190,6 +193,8 @@ public float4 view_light(float3 pos, float3 view, uint cascade, float towards, f
         layer = max(next, CoopVec<half, VIEW_WIDTH>(half(0.0)));
     }
     CoopVec<half, VIEW_LAST_ROWS> last = coopVecMatMulAdd<half, VIEW_LAST_ROWS, VIEW_WIDTH>(layer, CoopVecComponentType.Float16, view_weights, VIEW_LAST_AT, CoopVecComponentType.Float16, view_weights, VIEW_LAST_AT + VIEW_LAST_ROWS * VIEW_WIDTH * 2, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, VIEW_WIDTH * 2);
-    float4 outputs = float4(last[0], last[1], last[2], last[3]);
-    return exp(clamp(outputs, VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX));
+    [ForceUnroll]
+    for (uint node = 0; node < SKY_NODES; node++)
+        sky[node] = exp(clamp(float(last[1 + node]), VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX));
+    return exp(clamp(float(last[0]), VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX));
 }

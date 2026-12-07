@@ -663,12 +663,17 @@ void view_network_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
     BrickWalk walk = BrickWalk(pos, light.sun_direction, 0.0, listed.w & ((1u << POINT_CASCADE_BITS) - 1));
     if (walk.active() && !walk.air())
     {
-        // The bare sky's mean radiance, its first harmonic's share.
-        float3 mean_sky = light.sky ? bench_sun.Load(int3(1, 0, 0)).rgb / sqrt(4.0 * PI) : float3(0.0);
         float towards = walk.sun_depth(pos, bench_extinction(), FLOAT_MAX, 0.5);
         float past = max(sun_ray_depth(walk.cascade, pos) - towards, 0.0);
-        float4 lit = view_light(pos, view, walk.cascade, towards, past, walk.density(pos));
-        radiance = light.sun * lit.x + mean_sky * lit.yzw;
+        float sky[SKY_NODES];
+        radiance = light.sun * view_light(pos, view, walk.cascade, towards, past, walk.density(pos), sky);
+        if (light.sky)
+        {
+            for (uint node = 0; node < SKY_NODES; node++)
+                radiance += sky[node] * bench_sun.Load(int3(1 + SH3_COUNT + node, 0, 0)).rgb;
+            // The nodes fit the sky by least squares, which can dip below zero by a bright horizon.
+            radiance = max(radiance, 0.0);
+        }
     }
     bench_points[at] = uint4(asuint(radiance), 0);
 }

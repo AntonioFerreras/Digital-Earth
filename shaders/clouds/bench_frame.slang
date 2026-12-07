@@ -65,6 +65,74 @@ public float3 sky_direction(float2 uv)
     return float3(cos(elevation) * cos(azimuth), sin(elevation), cos(elevation) * sin(azimuth));
 }
 
+// The sky as the view network's light takes it: its radiance at nodes, between which it
+// is linear in a direction's height and in its turn about the vertical from under the
+// sun, plus nodes in the angle from the sun, linear between them, for the glow about a
+// low sun. The heights are finest about the horizon, where a low sun's sky changes
+// fastest (docs/research/20261127-light-network.md, "The view network's sky").
+public static const uint SKY_NODE_HEIGHTS = 8;
+public static const float SKY_NODE_HEIGHT[SKY_NODE_HEIGHTS] = { -1.0, -0.25, -0.05, 0.0, 0.1, 0.3, 0.6, 1.0 };
+public static const uint SKY_NODE_TURNS = 6;
+// The sun's nodes at the first four angles; the last bounds the outermost's reach.
+public static const uint SKY_SUN_NODES = 4;
+public static const float SKY_SUN_DEGREES[SKY_SUN_NODES + 1] = { 0.0, 3.0, 8.0, 20.0, 40.0 };
+// A node to each turn at every height between the poles, one at each pole, the lower
+// first, then the sun's from its middle out.
+public static const uint SKY_GRID_NODES = (SKY_NODE_HEIGHTS - 2) * SKY_NODE_TURNS + 2;
+public static const uint SKY_NODES = SKY_GRID_NODES + SKY_SUN_NODES;
+// The nodes a direction is weighed between: four of the grid, a pole's repeated, and two
+// of the sun's, the outer weighing nothing past the last.
+public static const uint SKY_NODE_REACH = 6;
+
+uint sky_grid_node(uint height, uint turn)
+{
+    if (height == 0)
+        return SKY_GRID_NODES - 2;
+    if (height == SKY_NODE_HEIGHTS - 1)
+        return SKY_GRID_NODES - 1;
+    return (height - 1) * SKY_NODE_TURNS + turn;
+}
+
+// The nodes about a direction and the weights that take their radiances to its.
+public struct SkyNodeWeights
+{
+    public uint nodes[SKY_NODE_REACH];
+    public float weights[SKY_NODE_REACH];
+}
+
+public SkyNodeWeights sky_node_weights(float3 dir, float3 sun)
+{
+    uint height = 0;
+    while (height + 2 < SKY_NODE_HEIGHTS && dir.y > SKY_NODE_HEIGHT[height + 1])
+        height++;
+    float up = saturate((dir.y - SKY_NODE_HEIGHT[height]) / (SKY_NODE_HEIGHT[height + 1] - SKY_NODE_HEIGHT[height]));
+    // A sun overhead has no side to turn from, and its sky none to tell.
+    float2 under = any(sun.xz != 0.0) ? normalize(sun.xz) : float2(1.0, 0.0);
+    float turns = frac(atan2(dir.x * under.y - dir.z * under.x, dir.x * under.x + dir.z * under.y) / (2.0 * PI)) * float(SKY_NODE_TURNS);
+    uint turn = min(uint(turns), SKY_NODE_TURNS - 1);
+    float on = turns - float(turn);
+    uint next = (turn + 1) % SKY_NODE_TURNS;
+    SkyNodeWeights out;
+    out.nodes[0] = sky_grid_node(height, turn);
+    out.nodes[1] = sky_grid_node(height, next);
+    out.nodes[2] = sky_grid_node(height + 1, turn);
+    out.nodes[3] = sky_grid_node(height + 1, next);
+    out.weights[0] = (1.0 - up) * (1.0 - on);
+    out.weights[1] = (1.0 - up) * on;
+    out.weights[2] = up * (1.0 - on);
+    out.weights[3] = up * on;
+    float degrees = acos(clamp(dot(dir, sun), -1.0, 1.0)) * 180.0 / PI;
+    uint ring = 0;
+    while (ring + 1 < SKY_SUN_NODES && degrees > SKY_SUN_DEGREES[ring + 1])
+        ring++;
+    float out_of = saturate((degrees - SKY_SUN_DEGREES[ring]) / (SKY_SUN_DEGREES[ring + 1] - SKY_SUN_DEGREES[ring]));
+    out.nodes[4] = SKY_GRID_NODES + ring;
+    out.nodes[5] = SKY_GRID_NODES + min(ring + 1, SKY_SUN_NODES - 1);
+    out.weights[4] = 1.0 - out_of;
+    out.weights[5] = ring + 1 < SKY_SUN_NODES ? out_of : 0.0;
+    return out;
+}
+
 // A step's optical depth at most, by its medium's majorant, where the march has
 // attenuated by none.
 public static const float STEP_MAJORANT_DEPTH = 0.25;

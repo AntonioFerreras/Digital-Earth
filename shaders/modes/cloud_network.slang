@@ -62,22 +62,25 @@ static const uint SAMPLE_SPHERES = SAMPLE_SUN_TAPS + SUN_DIRECTIONS * RADII;
 static const uint SPHERE_VALUES = 18;
 // Then the network's inputs there, as the bricks' nodes take theirs from the ways, and
 // as walks from the point give them; the view the point was drawn along; per level and
-// direction of the view network's stencil, the density and the sun's transmittance
-// through the rescaled medium, each a mean over a box about its tap; and the same as
-// the view network reads them.
+// direction of the view network's stencil, the density and the density times the sun's
+// transmittance through the rescaled medium, each a mean over a box about its tap; and
+// the same as the view network reads them.
 static const uint SAMPLE_INPUTS = SAMPLE_SPHERES + SPHERE_VALUES;
 static const uint SAMPLE_VIEW = SAMPLE_INPUTS + 2 * NETWORK_INPUTS;
 static const uint SAMPLE_STENCIL = SAMPLE_VIEW + 3;
 static const uint SAMPLE_PYRAMID = SAMPLE_STENCIL + STENCIL_VALUES;
 static const uint SAMPLE_VALUES = SAMPLE_PYRAMID + STENCIL_VALUES;
 // A box's mean is over a jittered point in each of this many cells along each of its
-// axes: of the density, and of the sun's transmittance, each point of which is a walk.
+// axes: of the density, and of the density times the sun's transmittance, each point of
+// which is a walk.
 static const uint BOX_DENSITY_CELLS = 3;
 static const uint BOX_SUN_CELLS = 2;
 // The sun's light past its first scatter and its square, the sky's radiance, its
 // luminance's square, the paths that met no cloud, the sky's harmonics, how many paths
 // left towards each part of the sky; then the view's sun past the point's single
-// scatter, its square, and the view's sky.
+// scatter, its square, the view's sky, and per node of the sky (clouds/bench_frame.slang's
+// `sky_node_weights`) the view's paths that left the clouds weighed by the node's
+// share of where each left: what a unit radiance at the node gives.
 static const uint TALLY_SKY = 2;
 static const uint TALLY_UNSCATTERED = 6;
 static const uint TALLY_HARMONICS = 7;
@@ -88,7 +91,8 @@ static const uint SKY_BANDS = 6;
 static const float SKY_BAND_TOP[SKY_BANDS] = { -0.25, 0.0, 0.1, 0.3, 0.6, 1.0 };
 static const uint SKY_QUARTERS = 4;
 static const uint TALLY_VIEW = TALLY_PARTS + SKY_BANDS * SKY_QUARTERS;
-static const uint TALLY_VALUES = TALLY_VIEW + 5;
+static const uint TALLY_VIEW_NODES = TALLY_VIEW + 5;
+static const uint TALLY_VALUES = TALLY_VIEW_NODES + SKY_NODES;
 // Views drawn for a sample before it is given up: most of a frame's see no cloud.
 static const uint ATTEMPTS = 64;
 // Optical depths past which a walk stops: towards the sun from the point, and from a
@@ -305,7 +309,10 @@ void write_stencil(uint at, float3 pos, float3 view, uint cascade, inout Rng rng
                 density += density_at(box_point(tap, far, cell, BOX_DENSITY_CELLS, rng), cascade);
             float sunlit = 0.0;
             for (uint cell = 0; cell < BOX_SUN_CELLS * BOX_SUN_CELLS * BOX_SUN_CELLS; cell++)
-                sunlit += exp(-share * brick_optical_depth(box_point(tap, far, cell, BOX_SUN_CELLS, rng), sun, cascade, extinction, FLOAT_MAX, TAP_DEPTH_MAX, 0.5));
+            {
+                float3 at = box_point(tap, far, cell, BOX_SUN_CELLS, rng);
+                sunlit += density_at(at, cascade) * exp(-share * brick_optical_depth(at, sun, cascade, extinction, FLOAT_MAX, TAP_DEPTH_MAX, 0.5));
+            }
             network_samples[value] = density / float(BOX_DENSITY_CELLS * BOX_DENSITY_CELLS * BOX_DENSITY_CELLS);
             network_samples[value + 1] = sunlit / float(BOX_SUN_CELLS * BOX_SUN_CELLS * BOX_SUN_CELLS);
         }
@@ -407,6 +414,9 @@ void network_paths(uint3 thread: SV_DispatchThreadID)
             tally[TALLY_VIEW + 2] += radiance.r;
             tally[TALLY_VIEW + 3] += radiance.g;
             tally[TALLY_VIEW + 4] += radiance.b;
+            SkyNodeWeights nodes = sky_node_weights(seen.dir, frame.sun_direction.xyz);
+            for (uint entry = 0; entry < SKY_NODE_REACH; entry++)
+                tally[TALLY_VIEW_NODES + nodes.nodes[entry]] += nodes.weights[entry];
         }
     }
     for (uint value = 0; value < TALLY_VALUES; value++)

@@ -1269,8 +1269,8 @@ void bound_bricks(uint3 group: SV_GroupID, uint3 column: SV_GroupThreadID, uint 
 }
 
 // A thread to a cell of the pyramid's first level, the cascades along z: its brick's
-// mean density, as its table word has it, and its mean beam, or the shadows on the
-// air's at its middle where it has no slot.
+// mean density, as its table word has it, and that times its mean beam, the shadows on
+// the air's at its middle where it is solid.
 [shader("compute")]
 [numthreads(4, 4, 4)]
 void base_pyramid(uint3 cell: SV_DispatchThreadID)
@@ -1285,8 +1285,8 @@ void base_pyramid(uint3 cell: SV_DispatchThreadID)
     float density = (word & BRICK_SOLID) != 0 ? 1.0 : slot != 0 ? brick_means_target[slot - 1] : 0.0;
     float edge = brick_edge(cascade);
     float3 middle = bricks.corners[cascade].xyz + (float3(brick) + 0.5) * edge;
-    float sunlit = slot != 0 ? brick_sunlit[slot - 1] : cascade_shadow(cascade, middle, float2(sun_shadow_band[0], sun_shadow_band[1]));
-    brick_pyramid_target[cell] = float2(density, sunlit);
+    float sunlit = slot != 0 ? brick_sunlit[slot - 1] : density == 0.0 ? 0.0 : cascade_shadow(cascade, middle, float2(sun_shadow_band[0], sun_shadow_band[1]));
+    brick_pyramid_target[cell] = float2(density, density * sunlit);
 }
 
 // A thread to a cell of the first level of cascade `bricks.lists.w`, which is not the

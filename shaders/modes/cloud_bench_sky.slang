@@ -23,7 +23,8 @@ RWTexture2D<float4> bench_air_target;
 [format("rgba16f")]
 RWTexture2D<float4> bench_sky_target;
 // Texel (0, 0): the sun's irradiance; texels (1 + j, 0): the sky's radiance projected
-// onto spherical harmonic j, for the approximation's sky light.
+// onto spherical harmonic j, for the approximation's sky light; texels
+// (1 + SH3_COUNT + k, 0): the radiance of the sky's node k (`bake_sky_nodes`).
 [format("rgba32f")]
 RWTexture2D<float4> bench_sun_target;
 
@@ -167,4 +168,85 @@ void bake_sun(uint thread: SV_GroupIndex)
     for (uint other = 0; other < PROJECTION_THREADS; other++)
         summed += projection_sums[SH3_COUNT * other + thread];
     bench_sun_target[uint2(1 + thread, 0)] = float4(4.0 * PI / float(SKY_PROJECTION_DIRECTION_COUNT) * summed, 0.0);
+}
+
+// Per node, the sky's radiance times the node's weight over the sphere, and the
+// node's overlaps with every other: the least-squares system the solve reduces.
+static groupshared float3 node_sums[SKY_NODES];
+static groupshared float node_overlaps[SKY_NODES * SKY_NODES];
+// The threads that share a node's row out, each taking every SKY_FIT_LANES-th texel:
+// one to a node walks the table for a tenth of a second.
+static const uint SKY_FIT_LANES = 1024 / SKY_NODES;
+
+// One group, after `bake_sky`: the nodes' radiances whose weighed sum is closest to the
+// sky's table over the sphere, least squares. Threads by node and then lane: each sums
+// its node's row over its texels, and the lanes add theirs in turn, so that no two
+// threads write one sum at once.
+[shader("compute")]
+[numthreads(SKY_NODES * SKY_FIT_LANES, 1, 1)]
+void bake_sky_nodes(uint thread: SV_GroupIndex)
+{
+    uint node = thread % SKY_NODES;
+    uint lane = thread / SKY_NODES;
+    float row[SKY_NODES];
+    for (uint k = 0; k < SKY_NODES; k++)
+        row[k] = 0.0;
+    float3 sum = 0.0;
+    for (uint texel = lane; texel < BENCH_SKY_SIZE.x * BENCH_SKY_SIZE.y; texel += SKY_FIT_LANES)
+    {
+        uint2 at = uint2(texel % BENCH_SKY_SIZE.x, texel / BENCH_SKY_SIZE.x);
+        float2 uv = (float2(at) + 0.5) / float2(BENCH_SKY_SIZE);
+        float3 dir = sky_direction(uv);
+        SkyNodeWeights weights = sky_node_weights(dir, frame.sun_direction.xyz);
+        float own = 0.0;
+        for (uint entry = 0; entry < SKY_NODE_REACH; entry++)
+            own += weights.nodes[entry] == node ? weights.weights[entry] : 0.0;
+        if (own == 0.0)
+            continue;
+        // The texel's solid angle: cos(elevation) d(elevation) d(azimuth), its elevation
+        // the square of 2 v - 1 times a quarter turn.
+        float solid = sqrt(saturate(1.0 - dir.y * dir.y)) * 2.0 * PI * abs(2.0 * uv.y - 1.0) / float(BENCH_SKY_SIZE.y) * 2.0 * PI / float(BENCH_SKY_SIZE.x);
+        sum += solid * own * bench_sky_target[at].rgb;
+        for (uint entry = 0; entry < SKY_NODE_REACH; entry++)
+            row[weights.nodes[entry]] += solid * own * weights.weights[entry];
+    }
+    if (thread < SKY_NODES)
+    {
+        node_sums[node] = 0.0;
+        for (uint k = 0; k < SKY_NODES; k++)
+            node_overlaps[SKY_NODES * node + k] = 0.0;
+    }
+    for (uint turn = 0; turn < SKY_FIT_LANES; turn++)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == turn)
+        {
+            node_sums[node] += sum;
+            for (uint k = 0; k < SKY_NODES; k++)
+                node_overlaps[SKY_NODES * node + k] += row[k];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0)
+        return;
+    // The overlaps are symmetric and positive definite: elimination needs no pivots.
+    for (uint column = 0; column < SKY_NODES; column++)
+    {
+        for (uint r = column + 1; r < SKY_NODES; r++)
+        {
+            float factor = node_overlaps[SKY_NODES * r + column] / node_overlaps[SKY_NODES * column + column];
+            for (uint c = column; c < SKY_NODES; c++)
+                node_overlaps[SKY_NODES * r + c] -= factor * node_overlaps[SKY_NODES * column + c];
+            node_sums[r] -= factor * node_sums[column];
+        }
+    }
+    for (uint back = 0; back < SKY_NODES; back++)
+    {
+        uint r = SKY_NODES - 1 - back;
+        float3 value = node_sums[r];
+        for (uint c = r + 1; c < SKY_NODES; c++)
+            value -= node_overlaps[SKY_NODES * r + c] * node_sums[c];
+        node_sums[r] = value / node_overlaps[SKY_NODES * r + r];
+        bench_sun_target[uint2(1 + SH3_COUNT + r, 0)] = float4(node_sums[r], 0.0);
+    }
 }

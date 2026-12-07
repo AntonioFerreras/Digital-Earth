@@ -2617,3 +2617,97 @@ Tried and dropped: a ray through its brick taking the depth where the sun ray en
 the brick, less a march from the plane down to there. Only 6.2 million rays pass
 through their brick; the 7.6 million beside it walked as before, and the planes took
 2.64 ms. It also placed the steps elsewhere, so it changed the depths.
+
+## The view network's sky
+
+The view network gave the sky's light as a share of the bare sky's mean radiance, one
+number per colour. Nothing of the sky's shape reached it, so it learned, per sun height,
+how the skies it was trained under fall between base and top. At a level sun that
+shape changes fastest, and over a camera looking up at large cumulus the network lit
+the bases up to 0.8 stops too bright and the tops too dark, while its sun light there
+was 3% of the sky's. The inputs the bench feeds it matched the training's at the
+samples' points (the sun's depth equal, the depth past the cloud within 3%), and on a
+held-out sunset scene the render's error matched the samples'. The sky's form below
+did not mend those bases; the network's frame did ("Which way is up").
+
+**The sky at nodes.** The network now gives, per node of the sky, the light a unit
+radiance there sends towards the view, and the bench sums those against the sky's
+radiance at the nodes. The sky is taken as linear between nodes in a direction's height
+and in its turn about the vertical from under the sun, plus four nodes in the angle from
+the sun, linear between 0°, 3°, 8° and 20° and gone by 40° (`clouds/bench_frame.slang`,
+`sky_node_weights`); the nodes' radiances are the least-squares fit of the sky's table
+(`bake_sky_nodes`, about 20 ms more of the sky's bake when the sun moves). Any sky, an
+atmosphere's or an environment map, lights the clouds through the same network.
+
+Which split of the sky, scored on fifteen scenes whose view paths were tallied on a 64×32
+grid of where they left: the absolute error of the view's sky light over its sum, medians
+over the nine with the sun from −1° to +4.2° and the six others (−3.1°, −2.3°, and 6.8°
+to 49.7°).
+
+| Split | Values | Low sun (worst) | Others |
+| --- | --- | --- | --- |
+| harmonics to order 3 | 16 | 0.357 (0.459) | 0.160 |
+| 24 parts, 6 bands by 4 quarters | 24 | 0.164 (0.355) | 0.071 |
+| linear, 8 heights by 6 turns | 38 | 0.089 (0.294) | 0.015 |
+| the same, 12 turns | 74 | 0.064 (0.285) | 0.013 |
+| the same, 8 turns closing on the sun's | 50 | 0.037 (0.207) | 0.012 |
+| 10 heights by 10 turns closing on the sun's | 82 | 0.025 (0.107) | 0.010 |
+| 8 by 6, and 4 nodes in the angle from the sun | 42 | 0.032 (0.082) | 0.013 |
+
+The grid itself gives the traced sky to 0.004–0.069, worst by a low sun, whose glow is
+narrower than its 5.6° cells. Parts carry a bias of +0.07 log2: paths leave the clouds
+least often just above the horizon, where a low sun's glow is brightest, so a band's
+mean overstates what they meet. Linear nodes follow that slope, and with the sun above
+the horizon its glow needs nodes of its own. Of the heights, −1, −0.25, −0.05, 0, 0.1,
+0.3, 0.6 and 1 are kept; a ninth at 0.03 adds nothing. A least-squares fit of the nodes
+halves the error of taking each node's weighted mean, and dips below zero beside a bright
+horizon, which the bench's sum is clamped against.
+
+**The fit.** Weighing every node's error alike (its squared error over the square of the
+nodes' sum) left the sky's error under the scenes' own skies at 0.167 (cumulus), 0.158
+(three times larger), 0.240 and 0.209 (their sunsets), against 0.104, 0.088, 0.154 and
+0.124 for the old form trained on the same samples: a few nodes, the horizon's glow and
+the zenith, carry most of a real sky's light. Each colour's error under the scene's own
+sky, as the old fit, brings it to 0.115, 0.103, 0.20 and 0.157; adding the error under a
+sky drawn afresh per point, every node uniform in [0, 1), costs nothing there (0.119,
+0.104, 0.193, 0.156) and keeps every node fitted. Those were measured with the 38 nodes
+before the sun's; most of what is left is the split's own error, 0.024, 0.030, 0.099 and
+0.078 then.
+
+**Which way is up.** The stencil's frame is the sun's: y the sun, x the view's part across
+it, z their cross. The sun's height and the view's give the vertical's components along
+y and x, and the size of the one along z but not its sign, so a scene and its mirror
+through the plane of sun and view read alike while their skies lie on opposite sides.
+With the sun overhead the vertical is y and nothing is lost; with it level the vertical
+is almost all z, and the network, unable to tell cloud above a point from cloud below,
+lit the bases too bright and the tops too dark. On samples drawn from the level-sun view
+(`--samples-collide`, 8192 a sun), the sky's error and log2 bias, and the dimmest
+quarter's light over the truth:
+
+| Sun's cos | As before | The vertical in the frame as inputs |
+| --- | --- | --- |
+| 0.9 | 0.116 (+0.05, 1.14) | 0.107 (+0.04, 1.09) |
+| 0.3 | 0.163 (+0.12, 1.29) | 0.112 (+0.02, 1.06) |
+| 0.03 | 0.215 (+0.16, 1.41) | 0.138 (+0.01, 1.11) |
+| 0 | 0.254 (+0.19, 1.57) | 0.155 (+0.06, 1.18) |
+
+The cloud settings at their defaults (+0.21) and the sun's azimuth inputs (+0.18 to
++0.21 whatever they are) had no part in it. The network now reads the vertical along the
+stencil's x and z (`view_light`'s last two inputs); held out, the sky's error is 0.107,
+0.095, 0.156 and 0.125 (cumulus, three times larger, their sunsets), against 0.104,
+0.088, 0.154 and 0.124 for the old form, which knew only the skies it was trained under.
+
+**In the bench**, the network trained on `cu10` (the `cu7` and sunset scenes made anew, 575
+in all) against the old one built in, over the clouds of the level-sun view (`horizon`
+scratch, 960×540 at 16 frames, the reference at 512): the mean |log2| of the ratio to the
+reference, 9-pixel blurred, and its bias.
+
+| Sun | Old | Nodes | Nodes and the vertical |
+| --- | --- | --- | --- |
+| level | 0.176 (+0.060) | 0.192 (+0.124) | 0.111 (+0.067) |
+| 1.7° | 0.093 (+0.030) | 0.145 (+0.074) | 0.091 (+0.024) |
+| 30° | 0.068 (+0.032) | 0.068 (+0.043) | 0.061 (+0.025) |
+
+The 24 parts the samples tally for the point's own paths turn their quarters about the
+world's x axis in the shader (`sky_part`, its `ReadFrame` the world's) but about the sun
+in `samples.py`'s `sky_parts`; only `samples.py`'s report reads them.

@@ -74,10 +74,11 @@ public StructuredBuffer<float> brick_sunlit;
 // SUN_LATTICE_POINTS to the brick's sun plane, as modes/cloud_sun.slang's `sun_lattice`
 // walked it this frame: SUN_LATTICE_WORDS of half floats, x fastest.
 public StructuredBuffer<uint> brick_sun_lattice;
-// The clouds' density and the sun's beam through the rescaled medium, each blurred at
-// every scale (modes/cloud_bricks.slang's `base_pyramid`, `cover_pyramid` and
-// `halve_pyramid`): per cascade a grid of its bricks' means, a brick without a slot's
-// beam the shadows on the air's at its middle, the cells the cascade before covers
+// The clouds' density, and their density times the sun's beam through the rescaled
+// medium, each blurred at every scale (modes/cloud_bricks.slang's `base_pyramid`,
+// `cover_pyramid` and `halve_pyramid`): the air, which scatters nothing, weighs nothing
+// in a box's light. Per cascade a grid of its bricks' means, a solid brick's beam the
+// shadows on the air's at its middle, the cells the cascade before covers
 // taken from that one's, then each grid halved level by level down to one cell. Level
 // `l` of cascade `c` lies from x = 2 * side - (2 * side >> l) and z = c * side, `side`
 // the bricks along a cascade's axis.
@@ -776,10 +777,10 @@ float2 pyramid_level(uint cascade, uint level, float3 pos)
     return brick_pyramid.SampleLevel(linear_clamp, at / float3(2 * side, side, side * bricks.size.y), 0.0);
 }
 
-// The clouds' mean density and the sun's mean beam over a box `size` wide about `pos`:
-// the finest cascade that holds `pos`, at the level whose cells are that wide, between
-// the two levels about it. A box smaller than that cascade's bricks reads its bricks'
-// means; past the cascades the beam is whole.
+// The clouds' mean density and mean density times the sun's beam over a box `size` wide
+// about `pos`: the finest cascade that holds `pos`, at the level whose cells are that
+// wide, between the two levels about it. A box smaller than that cascade's bricks reads
+// its bricks' means; past the cascades there is no cloud.
 public float2 pyramid_reads(float3 pos, float size)
 {
     return pyramid_reads_in(pos, size, cascade_of(pos, 0));
@@ -789,7 +790,7 @@ public float2 pyramid_reads(float3 pos, float size)
 public float2 pyramid_reads_in(float3 pos, float size, uint cascade)
 {
     if (cascade >= bricks.size.y)
-        return float2(0.0, 1.0);
+        return 0.0;
     uint top = pyramid_levels() - 1;
     float level = clamp(log2(size / brick_edge(cascade)), 0.0, float(top));
     uint below = uint(level);

@@ -28,6 +28,7 @@ for path in sys.argv[1:]:
         metres_per_unit=s.metres_per_unit,
         paths=s.paths,
         **({} if s.view is None else {"view_sun": s.view_sun.astype(np.float32), "view_sun_noise": s.view_sun_noise.astype(np.float32), "view_sky": s.view_sky.astype(np.float32)}),
+        **({} if s.view_transfer is None else {"view_transfer": s.view_transfer.astype(np.float32), "sky_nodes": s.sky_nodes}),
     )
     Path(path).unlink()
     print(f"{path}: {len(s.values)} samples")

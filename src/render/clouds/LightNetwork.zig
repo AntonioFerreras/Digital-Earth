@@ -50,7 +50,9 @@ dispatches: u32,
 
 /// SAMPLE_VALUES and TALLY_VALUES in shaders/modes/cloud_network.slang.
 pub const sample_values = 1137;
-pub const tally_values = 52;
+pub const tally_values = 52 + sky_nodes;
+/// SKY_NODES in shaders/clouds/bench_frame.slang.
+pub const sky_nodes = 42;
 
 /// NETWORK_INPUTS, NETWORK_WIDTH, NETWORK_LAYERS and NETWORK_OUTPUTS in
 /// shaders/clouds/light_network.slang, and the floats of the network they make: the
@@ -66,10 +68,10 @@ const default_weights = @embedFile("light_network.f32");
 /// VIEW_INPUTS, VIEW_WIDTH, VIEW_LAYERS and VIEW_OUTPUTS in
 /// shaders/clouds/view_network.slang, and the floats of the network they make, laid out
 /// as the light network's.
-const view_inputs = network_own + 2 + 2 * view_levels * stencil_directions + stencil_directions;
+const view_inputs = network_own + 2 + 2 * view_levels * stencil_directions + stencil_directions + 2;
 const view_width = 64;
 const view_layers = 3;
-const view_outputs = 4;
+const view_outputs = 1 + sky_nodes;
 pub const view_weight_count = 2 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * view_outputs;
 /// The view network as python/clouds/light_network/train_view.py wrote it.
 const default_view_weights = @embedFile("view_network.f32");
@@ -90,7 +92,7 @@ const view_norm_bytes = std.mem.alignForward(usize, 2 * view_inputs * @sizeOf(f3
 const view_chunk_bytes = view_width * view_chunk * @sizeOf(f16);
 const view_hidden_bytes = (view_width + 1) * view_width * @sizeOf(f16);
 /// The last layer's rows, its outputs padded to what the tensor cores take.
-const view_last_rows = 16;
+const view_last_rows = std.mem.alignForward(usize, view_outputs, 16);
 const view_packed_bytes = view_norm_bytes + view_chunks * view_chunk_bytes + view_width * @sizeOf(f16) + (view_layers - 1) * view_hidden_bytes + (view_width + 1) * view_last_rows * @sizeOf(f16);
 
 /// The view network as shaders/clouds/view_network.slang reads it from train_view.py's

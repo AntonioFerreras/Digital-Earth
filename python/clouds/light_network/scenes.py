@@ -1,4 +1,4 @@
-"""scenes.py PRESET OUT_DIR NAME COUNT SPP [--seed N] [--low-sun SHARE] [--backlit SHARE] [--sizes TIMES] [--no-billows] [--bench KEY=VALUE ...] [--preset-at EXTINCTION ...]: writes COUNT configs of skies of
+"""scenes.py PRESET OUT_DIR NAME COUNT SPP [--seed N] [--low-sun SHARE] [--cos-zenith LOW HIGH] [--backlit SHARE] [--sizes TIMES] [--no-billows] [--bench KEY=VALUE ...] [--preset-at EXTINCTION ...]: writes COUNT configs of skies of
 clouds for `earth render --jobs OUT_DIR/NAME.zon --out-samples`, each the preset with a sky, a sun, an extinction, cloud
 sizes and a camera of its own, so that a network fitted to their samples has seen every light and view the bench takes;
 with --preset-at, the preset itself at those extinctions instead."""
@@ -26,10 +26,10 @@ def add(text, key, value):
     return text.replace(anchor, f"{anchor}\n        .{key} = {value},")
 
 
-def varied(preset, rng, low_sun_share, backlit_share, sizes):
+def varied(preset, rng, low_sun_share, backlit_share, sizes, cos_zeniths=None):
     text = edit(preset, "extinction", rng.choice(EXTINCTIONS))
     low_sun = rng.random() < low_sun_share
-    text = edit(text, "cos_zenith", rng.uniform(0.03, 0.3) if low_sun else rng.uniform(0.3, 1.0))
+    text = edit(text, "cos_zenith", rng.uniform(*cos_zeniths) if cos_zeniths else rng.uniform(0.03, 0.3) if low_sun else rng.uniform(0.3, 1.0))
     azimuth = rng.uniform(-180.0, 180.0)
     text = edit(text, "azimuth_degrees", azimuth)
     text = edit(text, "sky_seed", int(rng.integers(1, 9999)))
@@ -60,6 +60,7 @@ def main():
     parser.add_argument("spp", type=int)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--low-sun", type=float, default=0.3, help="the share of scenes whose sun is within 17 degrees of the horizon")
+    parser.add_argument("--cos-zenith", type=float, nargs=2, help="every scene's sun drawn evenly between these cosines of its zenith angle, in place of --low-sun")
     parser.add_argument("--backlit", type=float, default=0.0, help="the share of scenes whose camera looks within 40 degrees of the sun's bearing")
     parser.add_argument("--sizes", type=float, default=1.0, help="how many times larger the sky's clouds are drawn")
     parser.add_argument("--no-billows", action="store_true", help="the spheres' plain union")
@@ -75,7 +76,7 @@ def main():
         key, value = setting.split("=", 1)
         preset = edit(preset, key, value) if re.search(r"\." + key + r" = ", preset) else add(preset, key, value)
     rng = np.random.default_rng(args.seed)
-    texts = [edit(preset, "extinction", e) for e in args.preset_at] if args.preset_at else [varied(preset, rng, args.low_sun, args.backlit, args.sizes) for _ in range(args.count)]
+    texts = [edit(preset, "extinction", e) for e in args.preset_at] if args.preset_at else [varied(preset, rng, args.low_sun, args.backlit, args.sizes, args.cos_zenith) for _ in range(args.count)]
     jobs = []
     for index, text in enumerate(texts):
         stem = out / f"{args.name}_{index:03d}"

@@ -51,6 +51,7 @@ parts: Kernel,
 air_bake: Kernel,
 sky_bake: Kernel,
 sun_bake: Kernel,
+sky_nodes_bake: Kernel,
 /// The clouds as each frame makes them, and the bricks of voxels it fills from them.
 spheres: Spheres,
 bricks: BrickMap,
@@ -295,8 +296,8 @@ const sky_size = [2]u32{ 256, 128 };
 const air_size: [2]u32 = .{ MultipleScatteringLut.size[0], MultipleScatteringLut.size[1] + 1 };
 /// SH3_COUNT in shaders/common/spherical_harmonics.slang.
 const sh_count = 16;
-/// The sun's irradiance, then the sky's harmonics.
-const sun_texels = 1 + sh_count;
+/// The sun's irradiance, then the sky's harmonics and its nodes' radiances.
+const sun_texels = 1 + sh_count + LightNetwork.sky_nodes;
 
 pub const InitError = gpu.Kernel.LayoutError || std.mem.Allocator.Error;
 
@@ -330,6 +331,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer sky_bake.deinit();
     const sun_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sun", &.{});
     errdefer sun_bake.deinit();
+    const sky_nodes_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sky_nodes", &.{});
+    errdefer sky_nodes_bake.deinit();
     const spheres: Spheres = try .init(device, shared.clouds_room);
     errdefer spheres.deinit();
     const bricks: BrickMap = try .init(device, brick_settings);
@@ -401,6 +404,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .air_bake = air_bake,
         .sky_bake = sky_bake,
         .sun_bake = sun_bake,
+        .sky_nodes_bake = sky_nodes_bake,
         .spheres = spheres,
         .bricks = bricks,
         .graph = null,
@@ -438,6 +442,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     if (mode.graph) |graph| graph.deinit();
     mode.bricks.deinit();
     mode.spheres.deinit();
+    mode.sky_nodes_bake.deinit();
     mode.sun_bake.deinit();
     mode.sky_bake.deinit();
     mode.air_bake.deinit();
@@ -490,6 +495,7 @@ pub fn record(
         const sky_groups = mode.sky_bake.groups(.{ sky_size[0], sky_size[1], 1 });
         try mode.dispatch(mode.sky_bake, command_list, shared, &bench_frame, sky_groups);
         try mode.dispatch(mode.sun_bake, command_list, shared, &bench_frame, .{ 1, 1, 1 });
+        try mode.dispatch(mode.sky_nodes_bake, command_list, shared, &bench_frame, .{ 1, 1, 1 });
         mode.light_key = light_key;
         try laps.end(command_list, "sky light");
     }
@@ -717,17 +723,17 @@ pub fn setLightWeights(mode: *CloudBench, bytes: []const u8) !void {
 /// The most samples a run may ask for.
 pub const samples_max = 1 << 17;
 
-/// Writes the samples the frames since `askSamples` made to `path`: "ELNS0001", the
+/// Writes the samples the frames since `askSamples` made to `path`: "ELNS0002", the
 /// samples' count, a sample's values, a tally's values and the paths traced from each;
 /// the sun's direction, the bench's medium and origin, the camera's position; the
-/// sun's irradiance and the sky's harmonics as the bench holds them, and the sky's
-/// table; then every sample's values, and every sample's tally.
+/// sun's irradiance, the sky's harmonics and its nodes' radiances as the bench holds
+/// them, and the sky's table; then every sample's values, and every sample's tally.
 pub fn saveSamples(mode: *const CloudBench, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, frame_bench: uniforms.CloudBenchUniforms, camera_position: [4]f32) !void {
     const network = &(mode.network orelse return error.NoSamples);
     try mode.device.waitIdle();
     const Head = extern struct { magic: [8]u8, counts: [4]u32, vectors: [4][4]f32 };
     const head: Head = .{
-        .magic = "ELNS0001".*,
+        .magic = "ELNS0002".*,
         .counts = .{ network.shared.counts[0], LightNetwork.sample_values, LightNetwork.tally_values, @intCast(network.pathCount()) },
         .vectors = .{ mode.sun_direction, frame_bench.medium, frame_bench.origin, camera_position },
     };
