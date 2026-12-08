@@ -19,8 +19,10 @@ points: CloudBench.Kernel,
 paths: CloudBench.Kernel,
 /// The network, and the kernel that writes its light into the bricks.
 weights: gpu.Buffer,
-/// The view network (shaders/clouds/view_network.slang), which the march reads per pixel.
+/// The view network (shaders/clouds/view_network.slang), which the march reads per pixel,
+/// and whether it is the built-in one that reads the cloud behind the point.
 view_weights: gpu.Buffer,
+view_behind: bool,
 light_kernels: [light_steps.len]CloudBench.Kernel,
 /// The corners the network lights in a frame, how many they are, and the groups of the
 /// kernels over them.
@@ -49,7 +51,7 @@ paths_each: u32,
 dispatches: u32,
 
 /// SAMPLE_VALUES and TALLY_VALUES in shaders/modes/cloud_network.slang.
-pub const sample_values = 1137;
+pub const sample_values = 1137 + 4 + 2 * 192 + 1;
 pub const tally_values = 52 + sky_nodes;
 /// SKY_NODES in shaders/clouds/bench_frame.slang.
 pub const sky_nodes = 42;
@@ -65,24 +67,37 @@ pub const weight_count = 2 * inputs + (inputs + 1) * width + (layers - 1) * (wid
 /// The network as python/clouds/light_network/export.py wrote it.
 const default_weights = @embedFile("light_network.f32");
 
-/// VIEW_INPUTS, VIEW_WIDTH, VIEW_LAYERS and VIEW_OUTPUTS in
-/// shaders/clouds/view_network.slang, and the floats of the network they make, laid out
-/// as the light network's.
-const view_inputs = network_own + 2 + 2 * view_levels * stencil_directions + stencil_directions + 2;
+/// VIEW_ONWARD_ARRIVALS in shaders/clouds/view_network.slang.
+const view_onward_arrivals = 2;
+/// VIEW_INPUTS, VIEW_WIDTH, VIEW_LAYERS and VIEW_SUN_DEPTHS in
+/// shaders/clouds/view_network.slang, and the floats of the network they make, as
+/// train_view.py's `ViewNetwork.export` lays them out: the inputs' means and scales, the
+/// trunk's layers, the sky's nodes, the sun's head (from the trunk, the two depths and the
+/// stencil) and the sun, each weights by rows then biases.
+const view_inputs = network_own + 2 + view_stencil + stencil_directions + 2 + view_onward_arrivals;
 const view_width = 64;
 const view_layers = 3;
-const view_outputs = 1 + sky_nodes;
-pub const view_weight_count = 2 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * view_outputs;
+const view_sun_depths = 2;
+/// VIEW_SUN_ARRIVALS in shaders/clouds/view_network.slang.
+const view_sun_arrivals = 2;
+/// What the sun's head reads as floats: the depths, then the arrivals.
+const view_sun_floats = view_sun_depths + view_sun_arrivals;
+pub const view_weight_count = 2 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * sky_nodes + (view_width + view_sun_floats + view_stencil + 1) * view_width + view_width + 1;
 /// The view network as python/clouds/light_network/train_view.py wrote it.
 const default_view_weights = @embedFile("view_network.f32");
+/// The view network fitted before it read the cloud behind the point, that input weighed by
+/// nothing, to compare against.
+const unbehind_view_weights = @embedFile("view_network_unbehind.f32");
 /// STENCIL_LEVELS, STENCIL_DIRECTIONS and NETWORK_OWN in shaders/clouds, and the inputs
 /// of a chunk of the view network's first layer (VIEW_CHUNK): the point's own and the
 /// view's in the first, each level of the stencil in one of its own.
 const stencil_levels = 10;
 /// VIEW_FIRST_LEVEL in shaders/clouds/view_network.slang: the stencil's levels the view
 /// network reads start there.
-const view_first_level = 3;
+const view_first_level = 0;
 const view_levels = stencil_levels - view_first_level;
+const view_level_inputs = 2 * stencil_directions + 1;
+const view_stencil = view_levels * view_level_inputs;
 const stencil_directions = 14;
 const network_own = 7;
 const view_chunk = 32;
@@ -91,13 +106,21 @@ const view_matrix_align = 64;
 const view_norm_bytes = std.mem.alignForward(usize, 2 * view_inputs * @sizeOf(f32), view_matrix_align);
 const view_chunk_bytes = view_width * view_chunk * @sizeOf(f16);
 const view_hidden_bytes = (view_width + 1) * view_width * @sizeOf(f16);
-/// The last layer's rows, its outputs padded to what the tensor cores take.
-const view_last_rows = std.mem.alignForward(usize, view_outputs, 16);
-const view_packed_bytes = view_norm_bytes + view_chunks * view_chunk_bytes + view_width * @sizeOf(f16) + (view_layers - 1) * view_hidden_bytes + (view_width + 1) * view_last_rows * @sizeOf(f16);
+/// The sky's and the sun's rows, padded to what the tensor cores take.
+const view_sky_rows = std.mem.alignForward(usize, sky_nodes, 16);
+const view_sun_rows = 16;
+const view_sky_at = view_norm_bytes + view_chunks * view_chunk_bytes + view_width * @sizeOf(f16) + (view_layers - 1) * view_hidden_bytes;
+const view_sun_at = std.mem.alignForward(usize, view_sky_at + (view_width + 1) * view_sky_rows * @sizeOf(f16), view_matrix_align);
+const view_sun_stencil_at = view_sun_at + view_hidden_bytes;
+const view_sun_depths_at = view_sun_stencil_at + view_levels * view_chunk_bytes;
+const view_sun_last_at = view_sun_depths_at + view_sun_floats * view_width * @sizeOf(f32);
+const view_packed_bytes = view_sun_last_at + (view_width + 1) * view_sun_rows * @sizeOf(f16);
 
 /// The view network as shaders/clouds/view_network.slang reads it from train_view.py's
 /// `trained`: the inputs' means and scales as floats, then every layer's weights as half
-/// floats by rows, the first layer's split into chunks of its inputs, and its biases.
+/// floats by rows, the first layer's split into chunks of its inputs, and its biases; the
+/// sun's head's weights from the stencil in chunks as the first layer's, and from the two
+/// depths and the arrivals as floats.
 fn packViewWeights(trained: []const u8) [view_packed_bytes]u8 {
     const at = struct {
         fn float(bytes: []const u8, index: usize) f32 {
@@ -116,34 +139,54 @@ fn packViewWeights(trained: []const u8) [view_packed_bytes]u8 {
     const first = 2 * view_inputs;
     for (0..view_width) |o| {
         for (0..view_inputs) |i| {
-            const stencil = i >= network_own + 2 and i < network_own + 2 + 2 * view_levels * stencil_directions;
-            const level_inputs = 2 * stencil_directions;
-            const chunk = if (stencil) 1 + (i - network_own - 2) / level_inputs else 0;
-            const column = if (stencil) (i - network_own - 2) % level_inputs else if (i < network_own + 2) i else i - 2 * view_levels * stencil_directions;
+            const stencil = i >= network_own + 2 and i < network_own + 2 + view_stencil;
+            const chunk = if (stencil) 1 + (i - network_own - 2) / view_level_inputs else 0;
+            const column = if (stencil) (i - network_own - 2) % view_level_inputs else if (i < network_own + 2) i else i - view_stencil;
             put(&bytes, view_norm_bytes + chunk * view_chunk_bytes + (o * view_chunk + column) * @sizeOf(f16), at(trained, first + o * view_inputs + i));
         }
         put(&bytes, view_norm_bytes + view_chunks * view_chunk_bytes + o * @sizeOf(f16), at(trained, first + view_inputs * view_width + o));
     }
+    // A layer of `count` outputs at `to`, `rows` of room: per output its weights from the
+    // trunk's last layer, `stride` apart in `trained`, then the biases.
+    const layer = struct {
+        fn pack(out: []u8, weights: []const u8, from: usize, to: usize, count: usize, stride: usize, rows: usize) void {
+            for (0..count) |o| {
+                for (0..view_width) |i|
+                    put(out, to + (o * view_width + i) * @sizeOf(f16), at(weights, from + o * stride + i));
+                put(out, to + (rows * view_width + o) * @sizeOf(f16), at(weights, from + stride * count + o));
+            }
+        }
+    }.pack;
     var from: usize = first + (view_inputs + 1) * view_width;
     var to: usize = view_norm_bytes + view_chunks * view_chunk_bytes + view_width * @sizeOf(f16);
-    for (1..view_layers + 1) |layer| {
-        const count_out: usize = if (layer == view_layers) view_outputs else view_width;
-        const rows: usize = if (layer == view_layers) view_last_rows else view_width;
-        for (0..count_out) |o| {
-            for (0..view_width) |i|
-                put(&bytes, to + (o * view_width + i) * @sizeOf(f16), at(trained, from + o * view_width + i));
-            put(&bytes, to + (rows * view_width + o) * @sizeOf(f16), at(trained, from + view_width * count_out + o));
-        }
-        from += (view_width + 1) * count_out;
-        to += (view_width + 1) * rows * @sizeOf(f16);
+    for (1..view_layers) |_| {
+        layer(&bytes, trained, from, to, view_width, view_width, view_width);
+        from += (view_width + 1) * view_width;
+        to += view_hidden_bytes;
     }
-    std.debug.assert(from == view_weight_count and to == view_packed_bytes);
+    std.debug.assert(to == view_sky_at);
+    layer(&bytes, trained, from, view_sky_at, sky_nodes, view_width, view_sky_rows);
+    from += (view_width + 1) * sky_nodes;
+    const sun_inputs = view_width + view_sun_floats + view_stencil;
+    layer(&bytes, trained, from, view_sun_at, view_width, sun_inputs, view_width);
+    for (0..view_width) |o| {
+        const row = from + o * sun_inputs + view_width;
+        for (0..view_sun_floats) |d|
+            std.mem.writeInt(u32, bytes[view_sun_depths_at + 4 * (d * view_width + o) ..][0..4], @bitCast(at(trained, row + d)), .little);
+        for (0..view_stencil) |i|
+            put(&bytes, view_sun_stencil_at + (i / view_level_inputs) * view_chunk_bytes + (o * view_chunk + i % view_level_inputs) * @sizeOf(f16), at(trained, row + view_sun_floats + i));
+    }
+    from += (sun_inputs + 1) * view_width;
+    layer(&bytes, trained, from, view_sun_last_at, 1, view_width, view_sun_rows);
+    from += view_width + 1;
+    std.debug.assert(from == view_weight_count);
     return bytes;
 }
 
 comptime {
     std.debug.assert(default_weights.len == weight_count * @sizeOf(f32));
     std.debug.assert(default_view_weights.len == view_weight_count * @sizeOf(f32));
+    std.debug.assert(unbehind_view_weights.len == view_weight_count * @sizeOf(f32));
 }
 
 /// WAY_COUNT and BRICK_CORNERS in shaders/clouds/light_network.slang.
@@ -306,6 +349,7 @@ pub fn init(device: gpu.Device, capacity: u32, bricks: Bricks) gpu.Kernel.Layout
         .paths = paths,
         .weights = weights,
         .view_weights = view_weights,
+        .view_behind = true,
         .list_kernels = list_kernels,
         .light_kernels = light_kernels,
         .nodes = nodes,
@@ -375,6 +419,16 @@ pub fn setViewWeights(network: *const LightNetwork, device: gpu.Device, bytes: [
     try device.waitIdle();
     const view_packed = packViewWeights(bytes);
     try network.view_weights.upload(device, 0, &view_packed);
+}
+
+/// Makes the view network the built-in one that reads the cloud behind the point, or the
+/// one fitted before it did, if it is not already.
+pub fn useViewBehind(network: *LightNetwork, device: gpu.Device, behind: bool) gpu.Error!void {
+    if (network.view_behind == behind) return;
+    try device.waitIdle();
+    const view_packed = packViewWeights(if (behind) default_view_weights else unbehind_view_weights);
+    try network.view_weights.upload(device, 0, &view_packed);
+    network.view_behind = behind;
 }
 
 /// Replaces the network with `bytes`, export.py's.

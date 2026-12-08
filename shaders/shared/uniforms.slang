@@ -120,6 +120,9 @@ public static const uint CLOUD_BENCH_NARROW_SUN_LATTICE = 1u << 19;
 // The view network's march takes the optical depth from each step to its brick's sun
 // plane from the brick's lattice (clouds/brick_map.slang's `lattice_sun_depth`).
 public static const uint CLOUD_BENCH_SUN_LATTICE = 1u << 20;
+// The view network's narrow taps read the pyramid's finest level, their bricks' means,
+// as the wide ones do, in place of the cloud itself.
+public static const uint CLOUD_BENCH_NARROW_PYRAMID = 1u << 21;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {

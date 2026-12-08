@@ -19,6 +19,7 @@ import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.cloud_record;
 import clouds.light_network;
+import clouds.mrpnn;
 import clouds.view_network;
 import clouds.sphere_lists;
 import clouds.sphere_pool;
@@ -64,12 +65,16 @@ static const uint SPHERE_VALUES = 18;
 // as walks from the point give them; the view the point was drawn along; per level and
 // direction of the view network's stencil, the density and the density times the sun's
 // transmittance through the rescaled medium, each a mean over a box about its tap; and
-// the same as the view network reads them.
+// the same as the view network reads them; MRPNN's stencil (clouds/mrpnn.slang): the
+// second axis of its frame, drawn about the view, its voxel, and its taps' reads; and the
+// optical depth on along the view past the point.
 static const uint SAMPLE_INPUTS = SAMPLE_SPHERES + SPHERE_VALUES;
 static const uint SAMPLE_VIEW = SAMPLE_INPUTS + 2 * NETWORK_INPUTS;
 static const uint SAMPLE_STENCIL = SAMPLE_VIEW + 3;
 static const uint SAMPLE_PYRAMID = SAMPLE_STENCIL + STENCIL_VALUES;
-static const uint SAMPLE_VALUES = SAMPLE_PYRAMID + STENCIL_VALUES;
+static const uint SAMPLE_MRPNN = SAMPLE_PYRAMID + STENCIL_VALUES;
+static const uint SAMPLE_ONWARD = SAMPLE_MRPNN + 4 + MRPNN_VALUES;
+static const uint SAMPLE_VALUES = SAMPLE_ONWARD + 1;
 // A box's mean is over a jittered point in each of this many cells along each of its
 // axes: of the density, and of the density times the sun's transmittance, each point of
 // which is a walk.
@@ -287,6 +292,20 @@ void network_points(uint3 thread: SV_DispatchThreadID)
     stencil_reads(pos, view, 0, reads);
     for (uint i = 0; i < STENCIL_VALUES; i++)
         network_samples[base + SAMPLE_PYRAMID + i] = reads[i];
+    // The kernel's frame: its second axis the view crossed with a direction drawn evenly.
+    float3 across = 0.0;
+    while (dot(across, across) < 1e-4)
+        across = cross(view, sample_sphere_uniform(rng.next4().xy));
+    across = normalize(across);
+    for (uint axis = 0; axis < 3; axis++)
+        network_samples[base + SAMPLE_MRPNN + axis] = across[axis];
+    network_samples[base + SAMPLE_MRPNN + 3] = mrpnn_voxel();
+    float taps[MRPNN_VALUES];
+    mrpnn_reads(pos, view, across, cascade, taps);
+    for (uint i = 0; i < MRPNN_VALUES; i++)
+        network_samples[base + SAMPLE_MRPNN + 4 + i] = taps[i];
+    // Walked as deep as the view's march follows the cloud behind a point.
+    network_samples[base + SAMPLE_ONWARD] = brick_optical_depth(pos, view, cascade, extinction, FLOAT_MAX, -log(bench.medium.z), 0.5);
 }
 
 // The stencil about `pos`, a point of `cascade`, for a view along `view`, into

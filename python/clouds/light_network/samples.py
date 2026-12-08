@@ -37,6 +37,12 @@ STENCIL_DIRECTIONS = 14
 STENCIL = slice(VIEW.stop, VIEW.stop + 2 * STENCIL_LEVELS * STENCIL_DIRECTIONS)
 # The same as the view network reads them in the bench: from the density pyramid.
 PYRAMID = slice(STENCIL.stop, STENCIL.stop + 2 * STENCIL_LEVELS * STENCIL_DIRECTIONS)
+# MRPNN's stencil about the point (mrpnn.py, shaders/clouds/mrpnn.slang): the turn of its frame about the view and the
+# voxel its offsets are in, then per tap the density's mip and the sun's scaled transmittance.
+MRPNN_TAPS = 192
+MRPNN = slice(PYRAMID.stop, PYRAMID.stop + 4 + 2 * MRPNN_TAPS)
+# The optical depth on along the view past the point, walked as deep as the view's march follows the cloud behind it.
+ONWARD = slice(MRPNN.stop, MRPNN.stop + 1)
 SH_COUNT = 16
 TALLY_SKY = slice(2, 5)
 TALLY_UNSCATTERED = 6

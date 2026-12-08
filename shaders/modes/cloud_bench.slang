@@ -531,8 +531,14 @@ struct NetworkMarch : IViewMarch
     uint found;
     // xyz the point, w its cascade.
     float4 points[VIEW_NETWORK_POINTS_MAX];
+    // How far into its step a point lies, and the view's transmittance at each point.
+    float along;
+    float4 through;
+    // The transmittance the march goes down to: the view's depth limit behind its last point,
+    // so that the cloud behind every point is measured as deep as the view sees into cloud.
+    float stop;
 
-    __init(float3 dir, float sun_phase, float drawn)
+    __init(float3 dir, float sun_phase, float drawn, float along)
     {
         cascade = 0;
         light = Light();
@@ -546,6 +552,9 @@ struct NetworkMarch : IViewMarch
         this.drawn = drawn;
         found = 0;
         points = {};
+        this.along = along;
+        through = 1.0;
+        stop = bench.medium.z;
     }
 
     [mutating]
@@ -556,7 +565,7 @@ struct NetworkMarch : IViewMarch
 
     bool active()
     {
-        return transmittance > bench.medium.z;
+        return transmittance > stop;
     }
 
     float depth()
@@ -564,11 +573,20 @@ struct NetworkMarch : IViewMarch
         return -log(transmittance);
     }
 
+    // The optical depth of the cloud behind point `point`, followed past the view's limit
+    // as the samples' walk follows it.
+    float onward(uint point)
+    {
+        return log(through[point] / transmittance);
+    }
+
     [mutating]
     void step(BrickWalk walk, float3 position, float extinction, float dt, inout Rng rng)
     {
         float step_depth = extinction * dt;
-        if (any(light.sun > 0.0))
+        // Past the view's depth limit a step lights nothing and lists no point.
+        bool seen = transmittance > bench.medium.z;
+        if (seen && any(light.sun > 0.0))
         {
             float full = bench_extinction();
             // The march towards the sun stops where what it drops, the phase over the
@@ -578,11 +596,14 @@ struct NetworkMarch : IViewMarch
             sun_phase = frac(sun_phase + PHASE_STEP);
             radiance += extinction * transmittance * step_integral(step_depth) * dt * light.sun * single_phase * exp(-towards);
         }
+        float at_point = transmittance * exp(-along * step_depth);
         transmittance *= exp(-step_depth);
         float opacity = 1.0 - transmittance;
-        while (found < shares && (float(found) + drawn) / float(shares) < opacity)
+        while (seen && found < shares && (float(found) + drawn) / float(shares) < opacity)
         {
             points[found] = float4(position, float(walk.cascade));
+            through[found] = at_point;
+            stop = bench.medium.z * at_point;
             found++;
         }
     }
@@ -594,9 +615,10 @@ static const uint VIEW_NETWORK_POINTS_MAX = 4;
 // and cascade; once `view_network_points` has lit it, the light it scatters towards
 // the camera, before its share.
 RWStructuredBuffer<uint4> bench_points;
-// Per pixel, two entries: the march's single-scattered radiance and the view's
+// Per pixel, three entries: the march's single-scattered radiance and the view's
 // transmittance; then where along it the cloud lies, and where its points begin in
-// `bench_points` and how many there are.
+// `bench_points` and how many there are; then the optical depth of the cloud behind
+// each of its points.
 RWStructuredBuffer<uint4> bench_pixel_points;
 // The points listed so far; `view_network_points`' groups; their count.
 RWStructuredBuffer<uint> bench_point_count;
@@ -617,7 +639,7 @@ void view_network_main(uint3 thread: SV_DispatchThreadID)
     if (!ray.s.valid)
         return;
     float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
-    NetworkMarch march = NetworkMarch(ray.dir, phases.y, ray.s.rng.next4().x);
+    NetworkMarch march = NetworkMarch(ray.dir, phases.y, ray.s.rng.next4().x, phases.x);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
     uint wave_found = WaveActiveSum(march.found);
     uint listed = 0;
@@ -627,8 +649,12 @@ void view_network_main(uint3 thread: SV_DispatchThreadID)
     uint pixel = ray.s.pixel.y * frame.frame.y + ray.s.pixel.x;
     for (uint k = 0; k < march.found; k++)
         bench_points[first + k] = uint4(asuint(march.points[k].xyz), pixel << POINT_CASCADE_BITS | uint(march.points[k].w));
-    bench_pixel_points[2 * pixel] = uint4(asuint(march.radiance), asuint(march.transmittance));
-    bench_pixel_points[2 * pixel + 1] = uint4(asuint(depth), first, march.found, 0);
+    bench_pixel_points[3 * pixel] = uint4(asuint(march.radiance), asuint(march.transmittance));
+    bench_pixel_points[3 * pixel + 1] = uint4(asuint(depth), first, march.found, 0);
+    float4 onward = 0.0;
+    for (uint k = 0; k < march.found; k++)
+        onward[k] = march.onward(k);
+    bench_pixel_points[3 * pixel + 2] = asuint(onward);
 }
 
 // `view_network_points`' groups, for the points the march listed, whose count it
@@ -665,8 +691,9 @@ void view_network_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
     {
         float towards = walk.sun_depth(pos, bench_extinction(), FLOAT_MAX, 0.5);
         float past = max(sun_ray_depth(walk.cascade, pos) - towards, 0.0);
+        float onward = asfloat(bench_pixel_points[3 * pixel + 2][at - bench_pixel_points[3 * pixel + 1].y]);
         float sky[SKY_NODES];
-        radiance = light.sun * view_light(pos, view, walk.cascade, towards, past, walk.density(pos), sky);
+        radiance = light.sun * view_light(pos, view, walk.cascade, towards, past, onward, walk.density(pos), sky);
         if (light.sky)
         {
             for (uint node = 0; node < SKY_NODES; node++)
@@ -689,8 +716,8 @@ void view_network_gather(uint3 thread: SV_DispatchThreadID)
         return;
     float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
     uint pixel = ray.s.pixel.y * frame.frame.y + ray.s.pixel.x;
-    uint4 marched = bench_pixel_points[2 * pixel];
-    uint4 points = bench_pixel_points[2 * pixel + 1];
+    uint4 marched = bench_pixel_points[3 * pixel];
+    uint4 points = bench_pixel_points[3 * pixel + 1];
     float3 lit = 0.0;
     for (uint k = 0; k < points.z; k++)
         lit += asfloat(bench_points[points.y + k].xyz);

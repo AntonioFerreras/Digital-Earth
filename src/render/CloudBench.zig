@@ -586,6 +586,7 @@ pub fn record(
         error.LayoutMismatch => @panic("the light network does not match its shaders"),
         else => |other| return other,
     };
+    if (flags.view_network) try mode.network.?.useViewBehind(shared.device, flags.view_network_behind);
     // Once a run's samples are drawn its frames trace their paths and nothing else:
     // no light is made for an image no one looks at.
     const tracing = if (mode.network) |network| network.shared.counts[0] > 0 and network.drawn else false;
@@ -831,7 +832,7 @@ fn initAccumulations(device: gpu.Device, size: [2]u32) gpu.Error!Accumulations {
     const pixels = @as(u64, size[0]) * size[1];
     const points = try initListBuffer(device, pixels * scene.CloudBench.view_network_points_max, "cloud bench view network points");
     errdefer points.deinit();
-    const pixel_points = try initListBuffer(device, 2 * pixels, "cloud bench view network pixels");
+    const pixel_points = try initListBuffer(device, 3 * pixels, "cloud bench view network pixels");
     errdefer pixel_points.deinit();
     const point_count = try gpu.Buffer.init(device, .{
         .size = point_count_words * @sizeOf(u32),

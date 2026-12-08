@@ -64,7 +64,11 @@ pub const CloudBenchFlags = packed struct(u32) {
     view_network: bool = false,
     narrow_sun_lattice: bool = false,
     sun_lattice: bool = false,
-    _: u11 = 0,
+    narrow_pyramid: bool = false,
+    /// Read by the host alone: the view network's weights are those that read the cloud
+    /// behind the point, not those fitted before it did.
+    view_network_behind: bool = false,
+    _: u9 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {

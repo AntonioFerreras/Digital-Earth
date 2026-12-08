@@ -2708,6 +2708,391 @@ reference, 9-pixel blurred, and its bias.
 | 1.7° | 0.093 (+0.030) | 0.145 (+0.074) | 0.091 (+0.024) |
 | 30° | 0.068 (+0.032) | 0.068 (+0.043) | 0.061 (+0.025) |
 
+**The sun's shadow kept out of the sky.** With one network for both, the sky's light alone
+showed the edges of the sun's shadows across a cloud, sharp where the reference's are
+soft: the sky is brightest about the sun, so cloud along the sun's line does dim it, but
+over the width of the sun's glow, not of its disc. The point's own optical depths to the
+sun and past it are what drew them; the sky's error barely needs them (0.107, 0.095,
+0.156 and 0.125 with them, 0.109, 0.095, 0.157 and 0.127 without), while depths along the
+world's axes in place of every input of the sun's shadow do not make up for those
+(0.123, 0.112, 0.203, 0.166). The network is now a trunk without those two depths, whose
+last layer gives the sky's nodes, and a head of 64 for the sun from the trunk's last layer
+and the two depths. Held out: sun 0.167, 0.160, 0.255, 0.220 and sky 0.107, 0.096, 0.162,
+0.131. In the bench, the level-sun view at a level sun, 1.7° and 30°: 0.092 (+0.042),
+0.081 (+0.007) and 0.060 (+0.015), against 0.111, 0.091 and 0.061 from one network.
+
+**The hidden layers' activation.** The split network with each activation in turn, two
+seeds, the held-out errors' mean over the four sets: ReLU sun 0.201 and sky 0.123, leaky
+ReLU 0.198 and 0.122, ELU 0.198 and 0.119, SiLU 0.197 and 0.119, GELU (tanh) 0.195 and
+0.119, softplus 0.209 and 0.125, tanh 0.202 and 0.122. SiLU costs 0.17 ms more of the
+network's 5 ms at 1920×1080 (8 runs each, interleaved), and in the bench the level-sun
+view does not show its gain: 0.107 and 0.099 (two seeds) at a level sun against ReLU's
+0.092 and 0.096, 0.094 and 0.087 at 1.7° against 0.081 and 0.087, 0.057 and 0.060 at 30°
+against 0.060 and 0.059. SiLU is built in, with the stencil's nearest levels.
+
+**The stencil's beams kept out of the sky.** Without the two depths the trunk still read
+the stencil's density times the beam, and a far cloud's shadow dims those taps all
+together. Sky alone, `cumulus-test` from sun cosines 0.01 to 0.03, 0.05 and 0.08: the
+reference's light changes smoothly from one to the next, the network's in blotches of up
+to half a stop over the turrets, coming and going with the shadows. A trunk without the
+beams changes as the reference does. Keeping only the beams of taps above the point
+(y > 0 in the stencil's frame) leaves the blotches, as the taps beside and below share
+the far shadow; keeping the coarsest two, three or four levels' beams brings them back
+in step with what they win. The trunk now reads no beam, and the sun's head reads the
+whole stencil, a 64-by-32 chunk per level as the first layer's (its beams alone fit the
+same). The sky's light, 9-pixel blurred, over the clouds against the reference:
+
+| sun cosine | with the beams | without |
+| --- | --- | --- |
+| 0.01 | 0.084 (+0.013) | 0.094 (+0.059) |
+| 0.03 | 0.049 (+0.001) | 0.055 (+0.034) |
+| 0.05 | 0.060 (+0.003) | 0.069 (+0.041) |
+| 0.08 | 0.049 (+0.006) | 0.055 (+0.033) |
+
+The beams told the sky something true: a cloud in a far cloud's shadow at a low sun
+sees less of the bright sky about the sun, and without them the light there is a few
+hundredths of a stop too bright. Held out: sun 0.171, 0.164, 0.256, 0.227 and sky 0.114,
+0.100, 0.181, 0.147, against 0.167, 0.160, 0.255, 0.220 and 0.107, 0.096, 0.162, 0.131.
+With the sun, the level-sun view at a level sun, 1.7° and 30° (the same measure): 0.119
+(+0.091), 0.095 (+0.052) and 0.067 (+0.025), against 0.104 (+0.058), 0.082 (+0.014) and
+0.063 (+0.012). The network's pass at 1920×1080 (interleaved, medians): 4.82 ms before,
+5.81 ms with the head's stencil summed as floats, 5.42 ms as half floats, which render
+the same (0.0001 of a stop).
+
+**The stencil's nearest levels brought back.** The sky's light from the trunk looked
+two-toned across a cloud: broad flat patches, blue where the sky above weighs most and
+warm where the sun's side does, with little shading between. The network now reads the
+stencil from level 0 (half a transport mean free path) again, 305 inputs, the narrow
+taps' beams from their bricks' sun lattice as the samples took them. Held out the same
+within the seeds' spread (sun 0.171, 0.162, 0.257, 0.227 and sky 0.115, 0.100, 0.178,
+0.150 against level 3's 0.171, 0.164, 0.256, 0.227 and 0.114, 0.100, 0.181, 0.147), but
+in the bench the sky's light gains its shading inside the clouds: darker clefts, the
+patches graded, most at a low sun. Sky alone against the reference, 9-pixel blurred: at
+a sun cosine of 0.447, 0.037 (+0.017) against 0.041 (+0.024); at 0.03, 0.062 (+0.040)
+against 0.065 (+0.042). The network's pass at 1920×1080 (6 interleaved runs, medians):
+8.4 ms against 5.6.
+
+**Edge highlights in a backlit view.** `presets/edge-highlight.zon` looks within 10° of a
+sun 9° high. The network lit the billows' edges inside the cloud's silhouette, in the
+sun's light and the sky's alike, where the reference is dark but for its outer rim.
+
+- The march's single scatter matches the reference but for its outer rim, a little dim.
+  The highlights are the network's.
+- Samples on a grid of the view (`earth render --samples-grid 480`, path-traced truth)
+  show the same errors where their own inputs feed the network: the bench feeds it as
+  the samples do, and the network's map of those inputs is what is wrong.
+- The sky: the trunk saw nothing of how much cloud lies towards the sun, where the
+  brightest sky, the glow about the sun, comes from, so it let that glow through thick
+  cloud. On the view's samples the centre cloud's sky erred 0.268 (+0.164); the trunk
+  given the point's own sun depths again, 0.153 (+0.025); given each level's beams'
+  mean weighed by density (in each level's chunk, 315 inputs, now built in), 0.166.
+  In the bench the centre cloud's sky erred 0.283 (+0.263), now 0.173 (+0.143), and
+  the sunset views' sky 0.089, 0.075, 0.067 and 0.068 (+0.04 to +0.05), now 0.077,
+  0.047, 0.058 and 0.060 (+0.01 to +0.02). But as the sun moves the sky's light
+  shifts again in patches over the turrets: any input from the sun's beam changes as
+  sharply as a shadow's edge, while the glow a cloud hides is many degrees wide and
+  the reference's light changes smoothly. The beams of levels 6 to 9 only shift in
+  broader, fainter patches and keep less of the gain (sunset 0.084, 0.052, 0.062,
+  0.055; centre cloud 0.210). A cone traced towards the sun through the stencil's own
+  densities adds nothing (sunset held out 0.177 and 0.147, as without): what the beams
+  carry that the stencil does not is the cloud beyond its reach along the sun's line,
+  which at sunset may be far enough to hide the sun and little of its glow.
+- The sun: across the centre cloud the light past the single scatter errs by regions,
+  over half a stop too bright in its thick left part and too dark in its middle, with
+  the highlights along their boundaries. The second reference differs from the first
+  by 0.007 of the light there; the network by 0.076, the march's single scatter by
+  0.088 (its rim). Fitted with half the view's own samples, twelve in a hundred of
+  every batch, the network errs on the other half 0.216 against 0.221, the paths'
+  noise 0.071: its inputs do not set this light. The samples' optical depths to the
+  sun from points about each (14 directions, 0.5 to 16 transport mean free paths) do
+  in part: held out sun 0.155, 0.147, 0.224, 0.201 against 0.166, 0.154, 0.246, 0.216,
+  and on the view 0.207; their mean transmittance per radius, six inputs, 0.161, 0.151,
+  0.230, 0.205 and 0.207. The stencil cannot give that: its pyramid holds density times
+  beam, so a tap in air reads no shadow, and the shadow in the gaps beside a thick
+  cloud is where its light comes through. Even so the view errs 0.19 with them and its
+  own samples: some of what sets this light is still missing. Without the point's own
+  density the view's samples err the same (0.216 against 0.217); without the head's own
+  depths the bench's sun errs more over the centre cloud (0.385 against 0.323).
+
+The scripts, the sheets and the build before the beams' mean are in
+`cache/light_network/edge_highlight`.
+
+**What the highlights are not, and what is left.** The same view's samples and the
+held-out sets, the sun's light past its single scatter, as the absolute error over the
+truth's sum (the paths' noise alone would leave 0.068, 0.066, 0.074 and 0.079 held out,
+and 0.082 on the view's 1024 paths a point, 0.093 measured against a second tracing of
+the same points). As built: 0.166, 0.154, 0.246 and 0.216 held out, 0.217 on the view.
+
+- Not the loss: squared error of the logs gives 0.167, 0.154, 0.244, 0.211 and the view
+  0.216; over the sum of both squares it is biased dark by a tenth of a stop.
+- Not the head's depth or the network's size: the sun from a network of its own, 3 of
+  64, 0.158, 0.150, 0.242, 0.211 and the view 0.214; 4 of 256, 0.150, 0.137, 0.223,
+  0.202 and 0.203; 6 of 512, 0.148, 0.133, 0.217, 0.195 and 0.205.
+- Not too few scenes: the error on the points it was fitted to is 0.162, as held out.
+  A quarter of the scenes gives 0.176, 0.179, 0.263, 0.223, half 0.171, 0.161, 0.251,
+  0.222.
+- Not one network for every view: fitted only to views whose cosine to the sun is over
+  0.8, it errs 0.191 on views over 0.98 against 0.208; over 0.95 only, 0.188.
+- Not the pyramid's reads: the exact boxes' means give 0.156, 0.150, 0.228, 0.200 and
+  the view 0.212; with 4 of 256, 0.145, 0.134, 0.210, 0.186 and 0.200.
+- Not a read the samples hold: every walked depth, tap and nearby sun depth given to 4
+  of 256 leaves 0.146, 0.135, 0.215, 0.194. The stencil's farthest level adds nothing
+  (0.162, 0.156, 0.243, 0.210 without it), the two after it do (0.179, 0.171, 0.259,
+  0.229 without 7 to 9). The sun's light for the cloud mirrored through the plane of
+  the sun and the view, fitted too: 0.163, 0.152, 0.238, 0.209.
+- Not the own depth's sharpness: the sun depth blurred about the point (the mean over
+  14 directions at 4, 8 or 16 transport mean free paths) read in its place errs more,
+  and given beside it gains nothing on the view.
+
+What the samples do show:
+
+- Views towards the sun are fitted twice as badly as the rest once the noise is taken
+  out: 0.208 (noise 0.045) where the cosine is over 0.98 against 0.145 (0.083) under
+  0.5.
+- In those views the lit edge overshoots. Where the point's true depth to the sun is
+  under 0.05 the network's light is 0.43 of a stop too bright in the sum (median 0.54,
+  a tenth of the points over 1.8 stops), under 0.1, 0.24; in views over 60° from the
+  sun's line, none. The head reads log(1 + share depth), which hardly moves under a
+  depth of 1, while towards the sun the light past the single scatter falls to nothing
+  there. Given exp(-depth), log(depth + 0.02) and exp(-depth / 4) as well, the bias is
+  0.07 and held out 0.160, 0.149, 0.234, 0.209; the scatter stays (0.49 against 0.65).
+  Those points hold 2% of the view's light.
+- Neighbours on the view's grid, 4 pixels apart, differ in true light by 0.62 rms in
+  the log beyond the noise; the network follows them at a correlation of 0.86 and
+  leaves 0.31. Deep in the cloud (depth to the sun over 10) they differ by 0.33 and
+  it leaves 0.26.
+- The view's inputs do not carry what is left from one part of the cloud to the next.
+  With half the view in blocks of 32 grid points given in every batch, 4 of 256 fits
+  the given blocks to 0.024 over cells of 8 (noise 0.014, against a second tracing)
+  and errs 0.091 on the others, as without them (0.083).
+- Reads along the view's own line past the point (the transport depth, the density and
+  the sun's beam out to 11 distances, and the lit cloud seen through the rescaled
+  medium; `sample_lines.patch`) are the only ones that carry over: what the network
+  leaves, fitted on the given blocks from them alone, takes the others from 0.209 to
+  0.188 a point; the same reads along the stencil's z take them to 0.255.
+
+In the render, inside the centre cloud (the bands are differences of Gaussian blurs of
+the log image):
+
+- The sky before the beams' mean had twice the reference's contrast from 2 to 16
+  pixels (0.037 against 0.016 at 4, 0.051 against 0.026 at 8) and bright lines on 0.158
+  of the inside where the reference has them on 0.089: the highlights. As built, 0.021
+  and 0.029, and lines on 0.095. But only 0.41 of its lines are the reference's.
+- The sun's contrast matches the reference's in every band from 4 pixels; its detail
+  correlates 0.79 to 0.84 from 8 to 32 pixels.
+- The light network on the same view draws half the reference's lines in the sky (0.048),
+  0.06 of them the reference's: it shows no highlights because it shows no detail.
+
+Hu et al. 2023 and Kallweit et al. 2017 report no such highlights; both err most in
+back-lit views (MRPNN's RMSE 2.3 times its side-lit one). Three of their choices bear
+on it. Kallweit et al. trace every bounce past the first with the phase function's
+peak chopped off and the density reduced, so their network never fits the peak's
+multiple scattering; here the truth keeps the whole phase function, and the sphere
+light's march, which adds that light by `forward_series` along the view, is not the
+view network's. MRPNN marches each level's transmittance anew through that level's
+blurred density with the extinction divided by 1.73 a level, so a deep cloud's shadow
+stays graded at every level; here every level holds exp(-share depth) of the exact
+depth. And they read 192 taps (32 of them along the light's ray, the rest in a frame
+on the view) and 225 a level against 14. MRPNN names one failure of blurred levels:
+broken cloud reads as whole, thinner cloud and comes out too bright; they propose the
+density's variance as a further read.
+
+**The sun's arrivals in its head.** The head now also reads the sun's beam at the point,
+exp(-depth), and the beam times the depth: the chances that the sun's light arrives
+after no scatter and after one, which need no constant and tell small depths apart.
+Fitted with the whole network over two seeds they take the lit edge's bias in held-out
+views towards the sun (true depth under 0.05) from 0.43 and 0.37 of a stop to 0.10 and
+0.18; exp(-depth), log(depth + 0.02) and exp(-depth / 4) reach 0.07 and 0.09, a third
+and a fourth arrival no better (0.05 and 0.20, 0.15 and 0.19). A whole refit moves the
+sky too, by its seed alone (the centre cloud's sky in the bench 0.167 against 0.138), so
+the built weights keep the trunk and the sky of the weights before and refit only the
+head (`refit_sun_head.py`): the sky renders the same, held out the sun errs 0.162,
+0.149, 0.240, 0.208 against 0.166, 0.154, 0.246, 0.216, and the lit edge's bias is 0.25
+(0.09 from 0.05 to 0.1, from 0.24), on the view 0.32 from 0.53. In the bench the centre
+cloud's inside hardly changes (its detail from 8 to 32 pixels correlates 0.80, 0.83 and
+0.86 with the reference's against 0.79, 0.81 and 0.84), and its lit rim stays 0.16 of a
+stop too dark over all, as the march's single scatter leaves it. The head's weights from
+the arrivals are floats beside the depths', the arrivals unscaled.
+
+**The sun's true transmittance at the taps (not built).** A tap's beam is through the
+rescaled medium, exp(-share depth), as flat under a depth of 1 as the point's own depth
+input was. A narrow tap reads its own density and beam, so its true transmittance is the
+stored beam to the power 1 / share, and the samples serve as they are; 5 of the 10
+levels are narrow for over half the points, up to 9. The head given density times the
+true transmittance per tap beside what it reads, three seeds (`e15.py`), held out:
+
+| the head also reads | sun, the four sets | views towards the sun | lit edge's bias there |
+| --- | --- | --- | --- |
+| nothing more (as built) | 0.163, 0.152, 0.242, 0.210 | 0.187 | 0.24, 0.13, 0.13 |
+| narrow taps | 0.158, 0.147, 0.235, 0.206 | 0.180 | 0.15, 0.25, 0.10 |
+| narrow taps, without the density | 0.157, 0.145, 0.234, 0.206 | 0.177 | 0.16, 0.16, 0.16 |
+| narrow taps, and times the depth | 0.159, 0.146, 0.234, 0.210 | 0.180 | 0.30, 0.03, 0.16 |
+| every tap | 0.156, 0.144, 0.234, 0.202 | 0.176 | 0.25, 0.21, 0.06 |
+| wide taps only | 0.160, 0.149, 0.241, 0.209 | 0.185 | 0.25, 0.24, 0.09 |
+
+The sun's error falls 3 to 4%, 6% in views towards the sun, nearly all of it from the
+narrow taps; the lit edge's bias and the edge-highlight view's samples (0.090 over 8-pixel
+cells as built, 0.084 to 0.087 with the taps') stay within the seeds' spread. The taps'
+rescaled beam is not what lights the billows' edges. A wide tap's value here is the same
+power of its box's mean beam, not the mean of the true transmittance over the box, which
+the pyramid does not hold: that would take a third value in the pyramid and new samples.
+
+**A stock MRPNN on the same samples (sun only).** To see whether the highlights are this
+network's own, MRPNN (Hu et al. 2023) was fitted to the same points and traced light:
+`python/clouds/light_network/mrpnn.py`, its stencil read by `shaders/clouds/mrpnn.slang`
+into the samples (388 more values a sample). Its repository holds no training code, only
+the inference kernel and weights, so the network is the kernel's (three streams of
+density, scaled transmittance and phase through squeeze-and-excitation layers, 49,673
+weights, the same count) and the fit the paper's: MSE of log(1 + light), Adabound from
+0.001 to 0.1, batches of 64, 250k steps, no weight decay (the paper names none). What had
+to be chosen:
+
+- Its unit, a voxel of its 256³ volume, is a voxel of the first cascade's bricks (8 m)
+  wherever the point lies: 192 taps out to 115 voxels about the point in a frame of the
+  view with a random roll, and to 116 along the line to the sun.
+- A tap's density mip is a box's mean, from the pyramid where a brick is no wider than
+  the box and over the cascade's voxels below that.
+- Its transmittance volumes, marched through each mip of the density at an extinction
+  1.73 times less per mip, are here exp(-depth / 1.73^mip), the depth a mean of 8 walks
+  through the bricks over the mip's cell. Taps in air keep their shadow, as the kernel's.
+- Its phase table is of the droplets' phase past the first scatter; g and the albedo are
+  constants.
+- Its target is ours already: the light past the point's single scatter towards the view.
+
+The cu10 scenes' points were read again, one frame each (0.9997 found at the same place),
+and joined to their traced light. Held out, the sun errs 0.173, 0.168, 0.263 and 0.234
+against the view network's 0.162, 0.149, 0.240 and 0.208.
+
+On the edge-highlight view, 8 traced passes of a grid 960 across, the networks at the
+same points (`cache/light_network/edge_highlight/mrpnn`: `stills.py`, `judge.py`,
+`stills960`): per point both err 0.200. Over the centre cloud's inside:
+
+| | view network | MRPNN |
+| --- | --- | --- |
+| error (log2 bias) | 0.279 (+0.01) | 0.426 (-0.17) |
+| detail at 4, 8, 16 pixels: contrast over the traced's | 1.09, 1.03, 0.94 | 1.64, 1.46, 1.17 |
+| the same detail's correlation with the traced's | 0.67, 0.80, 0.86 | 0.50, 0.61, 0.67 |
+| bright lines over 0.1 in log (the traced: 0.122 of the inside) | 0.138, half in the traced's places | 0.267, a third |
+
+MRPNN draws the billows' edges inside the cloud too, brighter and in more places, with
+streaks along the cloud besides. A different stencil, network and loss, fitted to the same
+light, end at nearly the same error and the same kind of fault: it is not this network's
+form that lights the edges. The stills are of the light past the single scatter at the
+view's first collision, not the bench's frames; MRPNN does not run in the bench.
+
+**Which light draws the false highlights, and whether its inputs could tell them.** A
+highlight here is a bright line: a pixel whose log light, blurred over 1.5 pixels of a
+frame 1920 across, stands over its blur over 6 by more than a threshold (0.1 unless
+said). In the bench's frames of the view (`e18.py`; the centre cloud's inside, where the
+sky's light is 0.43 of the whole and the sun's single scatter none), the built network
+against the reference, beside a second reference:
+
+| | sun | sky | sun and sky |
+| --- | --- | --- | --- |
+| the second reference's error, the network's | 0.240, 0.223 | 0.034, 0.138 | 0.137, 0.146 |
+| contrast's correlation with the reference's: second, network | 0.69, 0.65 | 0.98, 0.54 | 0.82, 0.68 |
+| lines: reference, network (share of the inside) | 0.120, 0.111 | 0.015, 0.023 | 0.027, 0.039 |
+| of the lines the reference shares: second's, network's | 0.54, 0.50 | 0.88, 0.08 | 0.63, 0.32 |
+| network over reference at its false lines (stops) | +0.13 | +0.58 | +0.35 |
+| lines over 0.2: reference, network | 0.020, 0.026 | none, 0.006 | 0.002, 0.009 |
+
+The sun's lines are placed as well as a second tracing of the frame places them; what it
+gets wrong is their strength, the reference's lines it misses being 0.56 of a stop too
+dark. The false highlights are the sky's: lines the reference does not have at all, over
+half a stop too bright. The stills (`e17.py`, every cloud's inside, a tracing's two
+halves of 4 passes against each other) say the same: the sun's contrast correlates 0.79
+with a half's against 0.82 between the halves, and shares 0.58 of its lines as a half
+does; the sky's 0.62 against 0.88, 0.39 against 0.66, 0.36 of a stop too bright at its
+false lines.
+
+Whether the reads could tell a real line from a false one, on the view's samples with
+their view lines (`e16.py`, `e19.py`; a linear sorter fitted on half the view's blocks,
+its AUC on the others): the sun's from the network's inputs 0.68 to 0.72, where the
+traced light at the point itself sorts them 0.69; the sky's from the trunk's inputs 0.69
+to 0.71, and no more with the own sun depths and every tap's beam (0.68 to 0.71), the
+whole depths along 26 directions (0.70 to 0.74) or the view's line onward (0.70 to 0.71). A real
+sky line's point has less cloud towards the sun than a false one's (own depth 20 against
+40, the mean beam of level 8 0.22 against 0.12), but no read sorts them better than 0.71.
+
+Twins (`e21.py`): for each point on a false sky line, its 16 nearest among 2 million
+training points in the trunk's scaled inputs, every light taken under the view's sky.
+The twins lie as near as a held-out point's own (0.39 against 0.34 rms an input), the
+network is right on them (-0.03 of a stop), and their traced light is 0.31 of a stop
+over the view's points', which the network overshoots by 0.34. That read as a quantity
+the trunk lacks. It is not one (`twinlab.py`, `e22.py` to `e32.py`):
+
+- Two thirds of it is the sun's height, which the trunk reads and a nearest-neighbour
+  search over 173 inputs does not hold to: the twins' suns stand at 0.06 (median, -0.03
+  to 0.22) against the view's 0.158, and the twins' excess is all from the horizon under
+  the sun and the rings about it (0.53 of the points' light there against 0.76; none
+  away from the sun). Twins drawn only from suns 0.12 to 0.2 high are 0.10 over the
+  points; twins by the trunk's last layer among those, 0.21 (the sun's side 0.40).
+- No read the samples hold closes the rest. Those last twins matched besides on the own
+  depth to the sun (0.24), the depth past (0.21), nearby points' depths to the sun (mean
+  0.22, least 0.23, true transmittance 0.19), the whole depths along 26 directions
+  (0.36), or the stencil's density per level (0.24) stay as far; on the logs of the
+  levels' mean beams, 0.14.
+- No setting of the scene does. The view's clouds differ from every training scene's in
+  edge thinning (156 m against none), billow detail (0.5 against 1), the wisps' depth,
+  falloff and period, the bases' spread, blend and softness, the air's shadows, aerial
+  perspective and the sky's side. Traced again on a grid 480 across with each put as the
+  training's, and all the clouds' at once (`e31.py`): the network over the paths at its
+  own sky lines +0.30 to +0.34 against +0.31, the sky's error 0.098 to 0.130 against
+  0.104.
+- The view is an ordinary scene to the network. Per point over its inside, log traced
+  against log network under the view's sky: slope 0.88 to 0.95, correlation 0.90 to
+  0.95, 0.17 to 0.23 of a stop left; 56 held-out scenes, slope 0.83 to 1.12, 0.09 to
+  0.32 left (`e32.py`). The training scenes' own offsets on the sun's side, over points
+  the last layer takes for alike with the view's, deviate 0.11 (-0.33 to +0.18); the
+  view's is -0.40 (`e30.py`).
+
+What the twins measured is then mostly the choice of the points: pixels where the
+network's light peaks against its surroundings are, by the scatter any scene leaves,
+pixels it overshoots (the traced's own lines the network misses stand the other way,
+-0.08). What is the view's own is at the billows' scale: on the grid the network's
+sky contrast is 0.097 against the traced's 0.081 and correlates 0.72, so a pixel's
+contrast in the network is worth 0.6 of itself in the paths, while point by point over
+the whole view the same slope is 0.9. Whether held-out scenes show that too needs
+grids of them; the training samples are scattered points.
+
+**The cloud behind the point.** Droplets scatter forwards, so the sky's light a thin billow
+edge sends towards the camera is mostly the sky straight behind it, passed on. Nothing the
+network read told an edge before open sky from one before more cloud: the stencil's taps
+are boxes about the point, and the line behind it is a sliver of each. The network now also
+reads the optical depth d of the cloud behind the point along the view as exp(-d) and
+d exp(-d), the chances that light from behind arrives after no scatter and after one (317
+inputs). The samples walk it from the point (`ONWARD`, as deep as the view's limit and
+past it as a walk overshoots); the bench's march keeps the view's transmittance at each
+point it lists and marches on behind the last until the transmittance has fallen by the
+view's limit again, so the depth costs no walk of its own. The cu10 scenes' points were
+read again for it (`samples/onward`, 0.99 or more found per scene).
+
+Held out, two seeds, against the same fit with the two inputs at nothing:
+
+| | sun, the four sets | sky, the four sets |
+| --- | --- | --- |
+| without | 0.164, 0.152, 0.236, 0.210; 0.162, 0.150, 0.238, 0.208 | 0.106, 0.091, 0.144, 0.122; 0.105, 0.091, 0.144, 0.127 |
+| with the cloud behind | 0.146, 0.128, 0.224, 0.189; 0.145, 0.126, 0.222, 0.191 | 0.082, 0.075, 0.117, 0.095; 0.083, 0.074, 0.125, 0.094 |
+
+On the edge-highlight view's grid (`e33.py`), every cloud's inside, the sky as built against
+the two seeds: error 0.104 (+0.062) against 0.089 (+0.035) and 0.090 (+0.016); contrast 0.097
+against 0.085 and 0.082 (the traced 0.081), its correlation 0.72 against 0.75 and 0.76; at
+the network's own bright lines it was 0.31 of a stop over the paths, now 0.14. Over the rims
+the sky errs 0.157 against 0.091 and 0.092, the sun 0.195 against 0.160 and 0.152. In the
+bench (`e34.py`, the centre cloud's inside), the sky's contrast correlates 0.68 and 0.67 with
+the reference's against 0.55, a fifth of its bright lines are the reference's against a
+twelfth, and it overshoots at its false ones by 0.25 and 0.34 of a stop against 0.56; its
+error 0.098 and 0.133 against 0.130, still a tenth of a stop bright where the grid's points
+are nearly unbiased. The sun's light there changes within the references' own spread. Seed 0
+is built (`onward_centre.png`: the sky alone and with the sun, reference, before, after).
+The march, the network and the gather take 0.18 ms more at 1920x1080 (6 interleaved runs,
+medians: 11.13 against 11.31 ms). Not checked: that the march's depth behind a point matches
+the walk's the samples took, beyond the bench's error falling as the samples' does.
+
+`cache/light_network/edge_highlight/lab` holds the scripts (`lab.py`, `twinlab.py` and `e1.py` to
+`e36.py`, `img.py`, `ridge.py`), their logs, the view's samples and
+`sky_and_sun_centre.png` (`e20.py`: the bench's sky and sun apart, reference over network).
+
 The 24 parts the samples tally for the point's own paths turn their quarters about the
 world's x axis in the shader (`sky_part`, its `ReadFrame` the world's) but about the sun
 in `samples.py`'s `sky_parts`; only `samples.py`'s report reads them.
