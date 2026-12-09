@@ -456,7 +456,8 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
         _ = c.ImGui_SliderScalarEx("view network points", c.ImGuiDataType_U32, &bench.view_network_points, &points_min, &points_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
         enumCombo(scene.CloudBench.NarrowSun, "view network narrow sun", &bench.view_network_narrow_sun);
         enumCombo(scene.CloudBench.NarrowTaps, "view network narrow taps", &bench.view_network_narrow_taps);
-        _ = c.ImGui_Checkbox("view network reads the cloud behind", &bench.view_network_behind);
+        _ = c.ImGui_Checkbox("view network averaged over a mean free path", &bench.view_network_average);
+        _ = c.ImGui_Checkbox("view network reads narrow taps from the bricks' mips", &bench.view_network_mip_taps);
     }
     if (bench.light == .light_network) {
         const cascade_min: u32 = 0;

@@ -672,10 +672,45 @@ void view_network_point_groups()
     bench_point_count[0] = 0;
 }
 
-// The view network's light at a point the march listed.
+// With CLOUD_BENCH_VIEW_AVERAGE, the point the view network takes for `pos`, a point of
+// cascade `near` or a later one, in `walk`: one drawn evenly within a ball a mean free path
+// across about it at the cloud's mean density there (the pyramid's first level), which a
+// frame draws anew, so that the frames' light is the network's averaged over the length
+// past which light that has scattered again is smooth. `pos` itself where the drawn point
+// is air.
+float3 averaged_point(float3 pos, uint near, inout BrickWalk walk, inout Rng rng)
+{
+    float density = pyramid_reads_in(pos, brick_edge(walk.cascade), walk.cascade).x;
+    if (density <= 0.0)
+        return pos;
+    float4 u = rng.next4();
+    float3 drawn = pos + 0.5 / (bench_extinction() * density) * pow(u.z, 1.0 / 3.0) * sample_sphere_uniform(u.xy);
+    BrickWalk there = BrickWalk(drawn, frame.sun_direction.xyz, 0.0, near);
+    if (!there.active() || there.air() || there.density(drawn) <= 0.0)
+        return pos;
+    walk = there;
+    return drawn;
+}
+
+// The view network's light at the points the march listed, and with
+// CLOUD_BENCH_NARROW_MIPS its narrow taps read from the bricks' mips: a kernel to each,
+// as the mips' reads in the first would slow it even where it skips them.
 [shader("compute")]
 [numthreads(POINT_GROUP_THREADS, 1, 1)]
 void view_network_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
+{
+    light_point<false>(group, index);
+}
+
+[shader("compute")]
+[numthreads(POINT_GROUP_THREADS, 1, 1)]
+void view_network_points_mips(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
+{
+    light_point<true>(group, index);
+}
+
+// The view network's light at a point the march listed, MIPS `view_light`'s.
+void light_point<let MIPS : bool>(uint3 group, uint index)
 {
     uint at = (group.y * POINT_GROUP_ROW + group.x) * POINT_GROUP_THREADS + index;
     if (at >= bench_point_count[4])
@@ -686,14 +721,20 @@ void view_network_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
     float3 view = camera_direction(float2(pixel % frame.frame.y, pixel / frame.frame.y) + 0.5);
     Light light = Light();
     float3 radiance = 0.0;
-    BrickWalk walk = BrickWalk(pos, light.sun_direction, 0.0, listed.w & ((1u << POINT_CASCADE_BITS) - 1));
+    uint near = listed.w & ((1u << POINT_CASCADE_BITS) - 1);
+    BrickWalk walk = BrickWalk(pos, light.sun_direction, 0.0, near);
     if (walk.active() && !walk.air())
     {
+        if ((bench.options.z & CLOUD_BENCH_VIEW_AVERAGE) != 0)
+        {
+            Rng rng = Rng(uint2(pixel, at), bench.samples.y + frame.frame.w);
+            pos = averaged_point(pos, near, walk, rng);
+        }
         float towards = walk.sun_depth(pos, bench_extinction(), FLOAT_MAX, 0.5);
         float past = max(sun_ray_depth(walk.cascade, pos) - towards, 0.0);
         float onward = asfloat(bench_pixel_points[3 * pixel + 2][at - bench_pixel_points[3 * pixel + 1].y]);
         float sky[SKY_NODES];
-        radiance = light.sun * view_light(pos, view, walk.cascade, towards, past, onward, walk.density(pos), sky);
+        radiance = light.sun * view_light<MIPS>(pos, view, walk.cascade, towards, past, onward, walk.density(pos), sky);
         if (light.sky)
         {
             for (uint node = 0; node < SKY_NODES; node++)

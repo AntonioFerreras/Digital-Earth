@@ -83,6 +83,9 @@ pyramid_kernels: [pyramid_entries.len]CloudBench.Kernel,
 /// (shaders/clouds/brick_map.slang's `brick_sun_lattice`), and the kernel that walks them.
 sun_lattice: gpu.Buffer,
 lattice_kernel: CloudBench.Kernel,
+/// Per slot, its brick's mips (shaders/clouds/brick_map.slang's `brick_mips`), which the
+/// lattice's kernel makes.
+mips: gpu.Texture,
 /// The kernels that make the sun depths, in `sun_steps`' order.
 sun_kernels: [sun_steps.len]CloudBench.Kernel,
 /// The kernels that make the bricks, in `steps`' order.
@@ -219,6 +222,8 @@ pub const Global = enum {
     brick_pyramid_target,
     brick_sun_lattice,
     brick_sun_lattice_target,
+    brick_mips,
+    brick_mips_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -364,6 +369,16 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
     errdefer sun_lattice.deinit();
     const lattice_kernel: CloudBench.Kernel = try .init(device, "modes/cloud_sun", "sun_lattice", &.{});
     errdefer lattice_kernel.deinit();
+    const mips: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .rg16_float,
+        .width = settings.pool_side * mip_nodes,
+        .height = settings.pool_side * mip_nodes,
+        .depth_or_layers = settings.pool_depth * mip_nodes,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud brick mips",
+    });
+    errdefer mips.deinit();
     const pyramid: gpu.Texture = try .init(device, .{
         .kind = .@"3d",
         .format = .rg16_float,
@@ -453,6 +468,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .sunlit_kernel = sunlit_kernel,
         .sun_lattice = sun_lattice,
         .lattice_kernel = lattice_kernel,
+        .mips = mips,
         .pyramid = pyramid,
         .pyramid_kernels = pyramid_kernels,
         .sun_kernels = sun_kernels,
@@ -499,6 +515,8 @@ fn initSunDepths(device: gpu.Device, settings: Settings, label: [*:0]const u8) g
 
 /// SUN_LATTICE_WORDS in shaders/clouds/brick_map.slang.
 const lattice_words = (5 * 5 * 5 + 1) / 2;
+/// MIP_NODES in shaders/clouds/brick_map.slang.
+const mip_nodes = 5;
 
 fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_arguments: bool = false, copy_source: bool = false }, label: [*:0]const u8) gpu.Error!gpu.Buffer {
     return .init(device, .{
@@ -522,6 +540,7 @@ pub fn deinit(map: BrickMap) void {
     map.sunlit.deinit();
     map.lattice_kernel.deinit();
     map.sun_lattice.deinit();
+    map.mips.deinit();
     map.means.deinit();
     map.shadow_kernel.deinit();
     map.sun_shadow_band.deinit();
@@ -777,8 +796,8 @@ pub fn shadowLines(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
     try run.lap("air: shadows");
 }
 
-/// Walks every slot's lattice of points to its brick's sun plane, once `build` made the
-/// bricks.
+/// Walks every slot's lattice of points to its brick's sun plane, and where the view
+/// network's narrow taps read the bricks' mips makes those, once `build` made the bricks.
 pub fn sunLattice(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
     try run.dispatchIndirect(map.lattice_kernel, map.arguments, 0);
     try run.lap("bricks: sun lattice");
@@ -871,5 +890,6 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .brick_sunlit, .brick_sunlit_target => .{ .buffer = map.sunlit },
         .brick_sun_lattice, .brick_sun_lattice_target => .{ .buffer = map.sun_lattice },
         .brick_pyramid, .brick_pyramid_target => .{ .texture = map.pyramid },
+        .brick_mips, .brick_mips_target => .{ .texture = map.mips },
     };
 }

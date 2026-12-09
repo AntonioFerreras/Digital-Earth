@@ -20,9 +20,10 @@ paths: CloudBench.Kernel,
 /// The network, and the kernel that writes its light into the bricks.
 weights: gpu.Buffer,
 /// The view network (shaders/clouds/view_network.slang), which the march reads per pixel,
-/// and whether it is the built-in one that reads the cloud behind the point.
+/// and whether it is the built-in one fitted to narrow taps from the bricks' mips: none
+/// once `setViewWeights` replaced it.
 view_weights: gpu.Buffer,
-view_behind: bool,
+view_mips: ?bool,
 light_kernels: [light_steps.len]CloudBench.Kernel,
 /// The corners the network lights in a frame, how many they are, and the groups of the
 /// kernels over them.
@@ -85,16 +86,15 @@ const view_sun_floats = view_sun_depths + view_sun_arrivals;
 pub const view_weight_count = 2 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * sky_nodes + (view_width + view_sun_floats + view_stencil + 1) * view_width + view_width + 1;
 /// The view network as python/clouds/light_network/train_view.py wrote it.
 const default_view_weights = @embedFile("view_network.f32");
-/// The view network fitted before it read the cloud behind the point, that input weighed by
-/// nothing, to compare against.
-const unbehind_view_weights = @embedFile("view_network_unbehind.f32");
+/// The view network fitted to narrow taps from the bricks' mips (CLOUD_BENCH_NARROW_MIPS).
+const mips_view_weights = @embedFile("view_network_mip_taps.f32");
 /// STENCIL_LEVELS, STENCIL_DIRECTIONS and NETWORK_OWN in shaders/clouds, and the inputs
 /// of a chunk of the view network's first layer (VIEW_CHUNK): the point's own and the
 /// view's in the first, each level of the stencil in one of its own.
 const stencil_levels = 10;
 /// VIEW_FIRST_LEVEL in shaders/clouds/view_network.slang: the stencil's levels the view
 /// network reads start there.
-const view_first_level = 0;
+const view_first_level = 3;
 const view_levels = stencil_levels - view_first_level;
 const view_level_inputs = 2 * stencil_directions + 1;
 const view_stencil = view_levels * view_level_inputs;
@@ -186,7 +186,7 @@ fn packViewWeights(trained: []const u8) [view_packed_bytes]u8 {
 comptime {
     std.debug.assert(default_weights.len == weight_count * @sizeOf(f32));
     std.debug.assert(default_view_weights.len == view_weight_count * @sizeOf(f32));
-    std.debug.assert(unbehind_view_weights.len == view_weight_count * @sizeOf(f32));
+    std.debug.assert(mips_view_weights.len == view_weight_count * @sizeOf(f32));
 }
 
 /// WAY_COUNT and BRICK_CORNERS in shaders/clouds/light_network.slang.
@@ -349,7 +349,7 @@ pub fn init(device: gpu.Device, capacity: u32, bricks: Bricks) gpu.Kernel.Layout
         .paths = paths,
         .weights = weights,
         .view_weights = view_weights,
-        .view_behind = true,
+        .view_mips = false,
         .list_kernels = list_kernels,
         .light_kernels = light_kernels,
         .nodes = nodes,
@@ -413,22 +413,24 @@ pub fn truthBricks(network: *LightNetwork, bench_run: CloudBench.Run, slot_group
     try bench_run.lap("network: truth");
 }
 
-/// Replaces the view network with `bytes`, train_view.py's.
-pub fn setViewWeights(network: *const LightNetwork, device: gpu.Device, bytes: []const u8) !void {
+/// Replaces the view network with `bytes`, train_view.py's, for good: no built-in one
+/// takes its place after.
+pub fn setViewWeights(network: *LightNetwork, device: gpu.Device, bytes: []const u8) !void {
     if (bytes.len != default_view_weights.len) return error.InvalidWeights;
     try device.waitIdle();
     const view_packed = packViewWeights(bytes);
     try network.view_weights.upload(device, 0, &view_packed);
+    network.view_mips = null;
 }
 
-/// Makes the view network the built-in one that reads the cloud behind the point, or the
-/// one fitted before it did, if it is not already.
-pub fn useViewBehind(network: *LightNetwork, device: gpu.Device, behind: bool) gpu.Error!void {
-    if (network.view_behind == behind) return;
+/// Makes the view network the built-in one fitted to narrow taps from the bricks' mips, or
+/// the default, if it is not already and `setViewWeights` did not replace it.
+pub fn useViewMips(network: *LightNetwork, device: gpu.Device, mips: bool) gpu.Error!void {
+    if (network.view_mips == null or network.view_mips == mips) return;
     try device.waitIdle();
-    const view_packed = packViewWeights(if (behind) default_view_weights else unbehind_view_weights);
+    const view_packed = packViewWeights(if (mips) mips_view_weights else default_view_weights);
     try network.view_weights.upload(device, 0, &view_packed);
-    network.view_behind = behind;
+    network.view_mips = mips;
 }
 
 /// Replaces the network with `bytes`, export.py's.

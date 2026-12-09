@@ -289,7 +289,10 @@ void network_points(uint3 thread: SV_DispatchThreadID)
         network_samples[base + SAMPLE_VIEW + axis] = view[axis];
     write_stencil(base + SAMPLE_STENCIL, pos, view, cascade, rng);
     float reads[STENCIL_VALUES];
-    stencil_reads(pos, view, 0, reads);
+    if ((bench.options.z & CLOUD_BENCH_NARROW_MIPS) != 0)
+        stencil_reads<true>(pos, view, 0, reads);
+    else
+        stencil_reads<false>(pos, view, 0, reads);
     for (uint i = 0; i < STENCIL_VALUES; i++)
         network_samples[base + SAMPLE_PYRAMID + i] = reads[i];
     // The kernel's frame: its second axis the view crossed with a direction drawn evenly.

@@ -74,6 +74,11 @@ public StructuredBuffer<float> brick_sunlit;
 // SUN_LATTICE_POINTS to the brick's sun plane, as modes/cloud_sun.slang's `sun_lattice`
 // walked it this frame: SUN_LATTICE_WORDS of half floats, x fastest.
 public StructuredBuffer<uint> brick_sun_lattice;
+// Per slot, its brick's mips (modes/cloud_sun.slang's `sun_lattice`): at MIP_NODES points
+// along each edge, its corners among them, the cloud's mean density over a cube of
+// MIP_CUBE voxels about each and that mean times the sun's beam there through the
+// rescaled medium, the slots laid out in the pool as their voxels are.
+public Texture3D<float2> brick_mips;
 // The clouds' density, and their density times the sun's beam through the rescaled
 // medium, each blurred at every scale (modes/cloud_bricks.slang's `base_pyramid`,
 // `cover_pyramid` and `halve_pyramid`): the air, which scatters nothing, weighs nothing
@@ -96,6 +101,12 @@ public static const uint SUN_SAMPLES = 16;
 public static const uint SUN_LATTICE = 5;
 public static const uint SUN_LATTICE_POINTS = SUN_LATTICE * SUN_LATTICE * SUN_LATTICE;
 public static const uint SUN_LATTICE_WORDS = (SUN_LATTICE_POINTS + 1) / 2;
+// The mips' nodes along a brick's edge, which are its lattice's, and the width of the
+// cubes about them in voxels: as far apart as the nodes.
+public static const uint MIP_NODES = SUN_LATTICE;
+public static const uint MIP_CUBE = BRICK_VOXELS / (MIP_NODES - 1);
+// The optical depth past which a point's walk to the sun stops: its beam is gone.
+public static const float BEAM_DEPTH_MAX = 64.0;
 // A line of shadows a brick's edge from the next, and sixteen places along each: the
 // shadows' resolution, the air's light being far smoother than the clouds'.
 public static const uint SHADOW_LINE_RAYS = BRICK_VOXELS;
@@ -128,7 +139,7 @@ public uint group_index(uint cascade, uint3 group)
 }
 
 // Where a slot lies in the pools, in slots along each axis.
-uint3 slot_place(uint slot)
+public uint3 slot_place(uint slot)
 {
     uint side = bricks.size.w;
     return uint3(slot % side, slot / side % side, slot / (side * side));
@@ -784,6 +795,25 @@ float2 pyramid_level(uint cascade, uint level, float3 pos)
 public float2 pyramid_reads(float3 pos, float size)
 {
     return pyramid_reads_in(pos, size, cascade_of(pos, 0));
+}
+
+// The mean density and mean density times the sun's beam over a box `size` wide about
+// `pos`, a point of `cascade`, the box narrower than a brick: its brick's mips between
+// their nodes, and for a box wider than their cubes blended towards the pyramid's first
+// level, a brick wide, by the log of its width. A brick without a slot, of air or all
+// cloud, reads that level alone. A box narrower than the cubes reads them.
+public float2 mip_reads_in(float3 pos, float size, uint cascade)
+{
+    BrickWalk walk = BrickWalk(pos, cascade);
+    uint slot = walk.word >> BRICK_SLOT_SHIFT;
+    if (slot == 0)
+        return pyramid_level(cascade, 0, pos);
+    float edge = brick_edge(cascade);
+    float3 within = saturate((pos - walk.low) / edge) * float(MIP_NODES - 1);
+    float3 texel = float3(MIP_NODES * slot_place(slot - 1)) + 0.5 + within;
+    float2 mip = brick_mips.SampleLevel(linear_clamp, texel * bricks.texel.xyz * float(BRICK_SAMPLES) / float(MIP_NODES), 0.0);
+    float wide = saturate(log2(size * float(BRICK_VOXELS) / (float(MIP_CUBE) * edge)) / log2(float(MIP_NODES - 1)));
+    return wide > 0.0 ? lerp(mip, pyramid_level(cascade, 0, pos), wide) : mip;
 }
 
 // `pyramid_reads` where `cascade` is `cascade_of(pos)`.

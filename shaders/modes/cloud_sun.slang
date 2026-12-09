@@ -39,6 +39,8 @@ RWTexture3D<float> brick_sun_target;
 RWStructuredBuffer<float> brick_sunlit_target;
 // clouds/brick_map.slang's `brick_sun_lattice`.
 RWStructuredBuffer<uint> brick_sun_lattice_target;
+// clouds/brick_map.slang's `brick_mips`.
+RWTexture3D<float2> brick_mips_target;
 // Laid out as the sun depths: per ray, the depth from where it leaves the brick on to
 // the sun, negative where the ray was not found to cross the brick.
 [format("r16f")]
@@ -330,9 +332,12 @@ void sunlit_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
 }
 
 static groupshared float lattice_depths[2 * SUN_LATTICE_WORDS];
+static const uint BRICK_SAMPLE_COUNT = BRICK_SAMPLES * BRICK_SAMPLES * BRICK_SAMPLES;
+static groupshared float mip_samples[BRICK_SAMPLE_COUNT];
 
 // A group to a slot, a thread to a point of its brick's lattice: the optical depth from
-// the point to the brick's sun plane, walked, into `brick_sun_lattice`.
+// the point to the brick's sun plane, walked, into `brick_sun_lattice`; and with
+// CLOUD_BENCH_NARROW_MIPS the brick's mips, whose nodes are the lattice's points.
 [shader("compute")]
 [numthreads(SUN_LATTICE_POINTS, 1, 1)]
 void sun_lattice(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
@@ -340,11 +345,44 @@ void sun_lattice(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     SlotBrick brick;
     if (!brick.find(group))
         return;
+    bool mips = (bench.options.z & CLOUD_BENCH_NARROW_MIPS) != 0;
+    if (mips)
+    {
+        uint3 first = slot_texel(brick.slot);
+        for (uint i = thread; i < BRICK_SAMPLE_COUNT; i += SUN_LATTICE_POINTS)
+        {
+            float root = brick_voxels.Load(int4(first + uint3(i % BRICK_SAMPLES, i / BRICK_SAMPLES % BRICK_SAMPLES, i / (BRICK_SAMPLES * BRICK_SAMPLES)), 0));
+            mip_samples[i] = root * root;
+        }
+    }
     uint3 point = uint3(thread % SUN_LATTICE, thread / SUN_LATTICE % SUN_LATTICE, thread / (SUN_LATTICE * SUN_LATTICE));
     float3 at = brick.low + float3(point) / float(SUN_LATTICE - 1) * brick.edge;
     BrickWalk walk = BrickWalk(at, frame.sun_direction.xyz, 0.0, brick.cascade);
-    lattice_depths[thread] = walk.plane_depth(at, bench.medium.x * bench.origin.w, FLOAT_MAX, 0.5);
+    float depth = walk.plane_depth(at, bench.medium.x * bench.origin.w, FLOAT_MAX, 0.5);
+    lattice_depths[thread] = depth;
     GroupMemoryBarrierWithGroupSync();
     if (thread < SUN_LATTICE_WORDS)
         brick_sun_lattice_target[brick.slot * SUN_LATTICE_WORDS + thread] = f32tof16(lattice_depths[2 * thread]) | (f32tof16(lattice_depths[2 * thread + 1]) << 16);
+    if (!mips)
+        return;
+    // The mean density over the cube of MIP_CUBE voxels about the node, its voxels' middles
+    // read between the samples: a tent over the samples about it, cut at the brick's faces,
+    // which its neighbours' samples lie past.
+    int3 node = int3(MIP_CUBE * point);
+    float sum = 0.0;
+    float weight = 0.0;
+    for (uint i = 0; i < 27; i++)
+    {
+        int3 offset = int3(i % 3, i / 3 % 3, i / 9) - 1;
+        int3 sample = node + offset;
+        if (any(sample < 0 || sample >= int(BRICK_SAMPLES)))
+            continue;
+        float3 tent = 2.0 - float3(abs(offset));
+        float part = tent.x * tent.y * tent.z;
+        sum += part * mip_samples[sample.x + BRICK_SAMPLES * (sample.y + BRICK_SAMPLES * sample.z)];
+        weight += part;
+    }
+    float density = sum / weight;
+    depth += sun_plane_depth(brick.slot, brick.cascade, at);
+    brick_mips_target[MIP_NODES * slot_place(brick.slot) + point] = float2(density, density * exp(-(1.0 - cloud_phase_mean_cosine(true)) * depth));
 }

@@ -55,8 +55,8 @@ public float stencil_reach(uint level)
 // brick of the tap's cascade or wider reads the pyramid; a narrower one, which it would
 // blur past its width, the tap itself, its beam to the sun walked or read from its
 // brick's lattice (CLOUD_BENCH_NARROW_SUN_LATTICE), or none of the cloud where the tap
-// is air.
-public void stencil_reads(float3 pos, float3 view, uint first, out float reads[STENCIL_VALUES])
+// is air; with MIPS, the bricks' mips (`mip_reads_in`).
+public void stencil_reads<let MIPS : bool>(float3 pos, float3 view, uint first, out float reads[STENCIL_VALUES])
 {
     float3 sun = frame.sun_direction.xyz;
     float3x3 axes = stencil_frame(sun, view);
@@ -78,12 +78,14 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
             float2 read = 0.0;
             if (cascade < bricks.size.y && (far >= brick_edge(cascade) || !narrow))
                 read = pyramid_reads_in(tap, far, cascade);
+            else if (MIPS && cascade < bricks.size.y)
+                read = mip_reads_in(tap, far, cascade);
             else if (cascade < bricks.size.y)
             {
                 BrickWalk walk = BrickWalk(tap, cascade);
                 if (!walk.air())
                 {
-                    float depth = lattice ? walk.lattice_sun_depth(tap, STENCIL_DEPTH_MAX) : walk.sun_depth(tap, full, STENCIL_DEPTH_MAX, 0.5);
+                    float depth = lattice ? walk.lattice_sun_depth(tap, BEAM_DEPTH_MAX) : walk.sun_depth(tap, full, BEAM_DEPTH_MAX, 0.5);
                     float density = walk.density(tap);
                     read = float2(density, density * exp(-share * depth));
                 }
@@ -93,8 +95,6 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
         }
     }
 }
-// The optical depth past which a tap's walk to the sun stops: the beam is gone.
-static const float STENCIL_DEPTH_MAX = 64.0;
 
 // The network as src/render/clouds/LightNetwork.zig's `packViewWeights` lays it out
 // from python/clouds/light_network/train_view.py's: the inputs' means and scales as
@@ -103,9 +103,9 @@ static const float STENCIL_DEPTH_MAX = 64.0;
 // each level of the stencil.
 public ByteAddressBuffer view_weights;
 // The stencil's nearest level the network reads (docs/research/20261127-light-network.md,
-// "The view network's cost per pixel" and "The stencil's nearest levels brought back").
+// "The view network's cost per pixel", "The stencil from level 2" and "The stencil from level 3").
 // python/clouds/light_network/train_view.py's VIEW_FIRST_LEVEL.
-public static const uint VIEW_FIRST_LEVEL = 0;
+public static const uint VIEW_FIRST_LEVEL = 3;
 static const uint VIEW_LEVELS = STENCIL_LEVELS - VIEW_FIRST_LEVEL;
 // Per level, the network's inputs: each tap's density and density times the beam, then the
 // beams' mean weighed by the density, the sun's shadow blurred over the level.
@@ -183,8 +183,9 @@ half view_input(uint input, float value)
 // single scatter, per unit scattering coefficient: the sun's per unit irradiance, and
 // in `sky` the sky's per unit radiance at each of its nodes. `towards` and `past` are
 // the optical depths from the point to the sun and on past it from the sun, `onward` the
-// one along the view behind the point, `density` the cloud's there.
-public float view_light(float3 pos, float3 view, uint cascade, float towards, float past, float onward, float density, out float sky[SKY_NODES])
+// one along the view behind the point, `density` the cloud's there. MIPS is
+// `stencil_reads`'.
+public float view_light<let MIPS : bool>(float3 pos, float3 view, uint cascade, float towards, float past, float onward, float density, out float sky[SKY_NODES])
 {
     CoopVec<half, VIEW_CHUNK> chunk = CoopVec<half, VIEW_CHUNK>(half(0.0));
     float own[NETWORK_INPUTS];
@@ -215,7 +216,7 @@ public float view_light(float3 pos, float3 view, uint cascade, float towards, fl
     // The stencil is read whole before the tensor cores take it, as they run the
     // threads of a wave together and its walks part them.
     float reads[STENCIL_VALUES];
-    stencil_reads(pos, view, VIEW_FIRST_LEVEL, reads);
+    stencil_reads<MIPS>(pos, view, VIEW_FIRST_LEVEL, reads);
     // The sun's head's part from the stencil, summed as half floats: floats would hold
     // twice the registers through the trunk's layers, and the light does not tell them apart.
     CoopVec<half, VIEW_WIDTH> sun_stencil = CoopVec<half, VIEW_WIDTH>(half(0.0));

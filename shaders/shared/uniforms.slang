@@ -123,6 +123,12 @@ public static const uint CLOUD_BENCH_SUN_LATTICE = 1u << 20;
 // The view network's narrow taps read the pyramid's finest level, their bricks' means,
 // as the wide ones do, in place of the cloud itself.
 public static const uint CLOUD_BENCH_NARROW_PYRAMID = 1u << 21;
+// The view network's light is averaged over the frames at points drawn about the march's
+// (modes/cloud_bench.slang's `averaged_point`).
+public static const uint CLOUD_BENCH_VIEW_AVERAGE = 1u << 22;
+// The view network's narrow taps read the bricks' mips about them
+// (clouds/brick_map.slang's `mip_reads_in`).
+public static const uint CLOUD_BENCH_NARROW_MIPS = 1u << 23;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {

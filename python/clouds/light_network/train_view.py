@@ -32,16 +32,84 @@ G = S.common.droplet_mean_cosine()
 STENCIL_DIRECTIONS = torch.tensor(S.stencil_directions(), dtype=torch.float32)
 LUMINANCE = torch.tensor([0.2126, 0.7152, 0.0722])
 # The stencil's nearest level the network reads, shaders/clouds/view_network.slang's VIEW_FIRST_LEVEL.
-VIEW_FIRST_LEVEL = 0
+VIEW_FIRST_LEVEL = 3
 # The stencil's least summed density over a level whose beams' mean is taken, shaders/clouds/view_network.slang's
 # BLURRED_DENSITY_MIN.
 BLURRED_DENSITY_MIN = 1e-6
 
 
+# shaders/clouds/bench_frame.slang's sky nodes: the grid's heights and turns about the vertical from under the sun, and
+# the angles of the sun's rings.
+SKY_NODE_HEIGHT = (-1.0, -0.25, -0.05, 0.0, 0.1, 0.3, 0.6, 1.0)
+SKY_NODE_TURNS = 6
+SKY_SUN_DEGREES = (0.0, 3.0, 8.0, 20.0, 40.0)
+SKY_GRID_NODES = (len(SKY_NODE_HEIGHT) - 2) * SKY_NODE_TURNS + 2
+# The directions, spread evenly, over which a node's phase is averaged: some 1.6 degrees apart, finer than the droplets'
+# forward peak.
+PHASE_DIRECTIONS = 16384
+
+
+def sky_node_weights(dirs, sun):
+    """bench_frame.slang's `sky_node_weights` for each of `dirs` (M, 3) under `sun` (3,): (M, SKY_NODES), the weights
+    that take the nodes' radiances to each direction's."""
+    heights = torch.tensor(SKY_NODE_HEIGHT, device=dirs.device)
+    m = len(dirs)
+    height = (dirs[:, 1:2] > heights[None, 1:-1]).sum(1).clamp(max=len(SKY_NODE_HEIGHT) - 2)
+    up = ((dirs[:, 1] - heights[height]) / (heights[height + 1] - heights[height])).clamp(0.0, 1.0)
+    under = sun[[0, 2]] / sun[[0, 2]].norm() if bool((sun[[0, 2]] != 0).any()) else torch.tensor([1.0, 0.0], device=dirs.device)
+    angle = torch.atan2(dirs[:, 0] * under[1] - dirs[:, 2] * under[0], dirs[:, 0] * under[0] + dirs[:, 2] * under[1])
+    turns = torch.remainder(angle / (2.0 * math.pi), 1.0) * SKY_NODE_TURNS
+    turn = turns.floor().long().clamp(max=SKY_NODE_TURNS - 1)
+    on = turns - turn
+    following = (turn + 1) % SKY_NODE_TURNS
+
+    def grid(h, t):
+        return torch.where(h == 0, SKY_GRID_NODES - 2, torch.where(h == len(SKY_NODE_HEIGHT) - 1, SKY_GRID_NODES - 1, (h - 1) * SKY_NODE_TURNS + t))
+
+    weights = torch.zeros(m, S.SKY_NODES, device=dirs.device)
+    rows = torch.arange(m, device=dirs.device)
+    for node, weight in ((grid(height, turn), (1 - up) * (1 - on)), (grid(height, following), (1 - up) * on), (grid(height + 1, turn), up * (1 - on)), (grid(height + 1, following), up * on)):
+        weights.index_put_((rows, node), weight, accumulate=True)
+    degrees = torch.rad2deg(torch.acos((dirs @ sun).clamp(-1.0, 1.0)))
+    rings = torch.tensor(SKY_SUN_DEGREES, device=dirs.device)
+    ring = (degrees[:, None] > rings[None, 1:-1]).sum(1)
+    out_of = ((degrees - rings[ring]) / (rings[ring + 1] - rings[ring])).clamp(0.0, 1.0)
+    weights.index_put_((rows, SKY_GRID_NODES + ring), 1 - out_of, accumulate=True)
+    last = ring + 1 >= len(SKY_SUN_DEGREES) - 1
+    weights.index_put_((rows, SKY_GRID_NODES + (ring + 1).clamp(max=len(SKY_SUN_DEGREES) - 2)), torch.where(last, 0.0, out_of), accumulate=True)
+    return weights
+
+
+def node_phases(view, sun, kind):
+    """Per point of views `view` (rows, 3) under `sun` (3,), log(1 + the droplets' phase) from each node towards the
+    camera: `point`, from each grid node's direction, the sun's rings left out; `mean`, over every node's share of the
+    sky, weighed as the node's radiance is spread."""
+    if kind == "point":
+        heights = torch.tensor(SKY_NODE_HEIGHT, device=view.device)
+        under = sun[[0, 2]] / sun[[0, 2]].norm()
+        dirs = []
+        for h in range(1, len(SKY_NODE_HEIGHT) - 1):
+            for t in range(SKY_NODE_TURNS):
+                a = 2.0 * math.pi * t / SKY_NODE_TURNS
+                r = math.sqrt(1.0 - SKY_NODE_HEIGHT[h] ** 2)
+                c, s_ = math.cos(a), math.sin(a)
+                dirs.append(torch.stack([r * (c * under[0] + s_ * under[1]), heights[h], r * (c * under[1] - s_ * under[0])]))
+        dirs += [torch.tensor([0.0, -1.0, 0.0], device=view.device), torch.tensor([0.0, 1.0, 0.0], device=view.device)]
+        return torch.log1p(hg(view @ torch.stack(dirs).T))
+    i = torch.arange(PHASE_DIRECTIONS, device=view.device, dtype=torch.float32) + 0.5
+    y = 1.0 - 2.0 * i / PHASE_DIRECTIONS
+    a = i * math.pi * (3.0 - math.sqrt(5.0))
+    r = (1.0 - y * y).clamp_min(0.0).sqrt()
+    dirs = torch.stack([r * torch.cos(a), y, r * torch.sin(a)], 1)
+    weights = sky_node_weights(dirs, sun)
+    weights = weights / weights.sum(0, keepdim=True).clamp_min(1e-12)
+    return torch.cat([torch.log1p(hg(part @ dirs.T) @ weights) for part in view.split(8192)])
+
+
 class Points:
     """Samples' reads and the light towards their views, on the device; at most `per_scene` of a scene's."""
 
-    def __init__(self, patterns, device, per_scene=None, first_level=0, stencils=None, onwards=None):
+    def __init__(self, patterns, device, per_scene=None, first_level=0, stencils=None, onwards=None, phases=None):
         self.first_level = first_level
         paths = sorted(p for pattern in patterns for p in glob.glob(pattern))
         parts = {name: [] for name in ("reads", "onward", "sun", "view_sun", "view_noise", "view_sky", "view_transfer", "scene")}
@@ -79,6 +147,12 @@ class Points:
         self.sky_nodes = torch.stack(nodes).to(device)
         self.count = len(self.reads)
         self.scenes = len(paths)
+        # Per point, `node_phases` of kind `phases`, inputs after the rest.
+        self.phases = None
+        if phases:
+            view = self.reads[:, S.VIEW.start - H : S.VIEW.stop - H].float()
+            # The points lie scene by scene, and a scene may hold none.
+            self.phases = torch.cat([node_phases(view[self.scene == scene], self.sun[self.scene == scene][0], phases).half() for scene in self.scene.unique_consecutive().tolist()])
 
     def inputs(self, rows):
         """The view network's inputs, in the shader's order: (rows, VIEW_INPUTS)."""
@@ -98,7 +172,8 @@ class Points:
         axes = stencil_frame(self.sun[rows], view)
         onward = self.onward[rows, None]
         behind = torch.exp(-onward)
-        return torch.cat([own, cos_view, view[:, 1:2], stencil, phase, axes[:, 0, 1:2], axes[:, 2, 1:2], behind, onward * behind], 1)
+        inputs = [own, cos_view, view[:, 1:2], stencil, phase, axes[:, 0, 1:2], axes[:, 2, 1:2], behind, onward * behind]
+        return torch.cat(inputs + ([self.phases[rows].float()] if self.phases is not None else []), 1)
 
     def truth(self, rows):
         return torch.cat([self.view_sun[rows, None], self.view_transfer[rows]], 1)
@@ -123,10 +198,10 @@ class ViewNetwork(torch.nn.Module):
     ONWARD_ARRIVALS = 2
     STENCIL_AT = S.NETWORK_OWN + 2
 
-    def __init__(self, inputs, width, layers):
+    def __init__(self, inputs, width, layers, extras=0, sky_sun_depths=False):
         super().__init__()
         sizes = [inputs] + [width] * layers
-        self.stencil = inputs - self.STENCIL_AT - S.STENCIL_DIRECTIONS - 2 - self.ONWARD_ARRIVALS
+        self.stencil = inputs - self.STENCIL_AT - S.STENCIL_DIRECTIONS - 2 - self.ONWARD_ARRIVALS - extras
         self.hidden = torch.nn.ModuleList(torch.nn.Linear(a, b) for a, b in zip(sizes[:-1], sizes[1:]))
         self.sky = torch.nn.Linear(width, S.SKY_NODES)
         self.sun_hidden = torch.nn.Linear(width + self.SUN_DEPTHS + self.SUN_ARRIVALS + self.stencil, width)
@@ -136,7 +211,8 @@ class ViewNetwork(torch.nn.Module):
         self.register_buffer("arrivals_mean", torch.zeros(self.SUN_ARRIVALS))
         self.register_buffer("arrivals_scale", torch.ones(self.SUN_ARRIVALS))
         trunk = torch.ones(inputs)
-        trunk[: self.SUN_DEPTHS] = 0.0
+        if not sky_sun_depths:
+            trunk[: self.SUN_DEPTHS] = 0.0
         # Each level's values alternate density and density times the beam, then its blurred beam.
         level = 2 * S.STENCIL_DIRECTIONS + 1
         for at in range(self.STENCIL_AT, self.STENCIL_AT + self.stencil, level):
@@ -218,15 +294,17 @@ def main():
     parser.add_argument("--stencils", help="a directory of the samples' stencils read anew, a file per scene, which replace theirs")
     parser.add_argument("--onwards", help="a directory of the samples' optical depths on along the view read anew, a file per scene, for samples that hold none")
     parser.add_argument("--first-level", type=int, default=VIEW_FIRST_LEVEL, help="the stencil's nearest level the network reads")
+    parser.add_argument("--node-phases", choices=("point", "mean"), help="offline only, which the bench cannot read yet: the droplets' phase from each sky node towards the camera as inputs after the rest (`node_phases`)")
+    parser.add_argument("--sky-sun-depths", action="store_true", help="offline only: the trunk, and so the sky, reads the point's own optical depths to the sun and past it too")
     parser.add_argument("--out", help="the weights as the bench reads them")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     device = "cuda"
-    train = Points(args.train, device, args.per_scene, args.first_level, args.stencils, args.onwards)
-    helds = [Points([pattern], device, first_level=args.first_level, stencils=args.stencils, onwards=args.onwards) for pattern in args.hold]
+    train = Points(args.train, device, args.per_scene, args.first_level, args.stencils, args.onwards, args.node_phases)
+    helds = [Points([pattern], device, first_level=args.first_level, stencils=args.stencils, onwards=args.onwards, phases=args.node_phases) for pattern in args.hold]
     probe = train.inputs(torch.arange(0, train.count, max(train.count // 200_000, 1), device=device))
-    network = ViewNetwork(probe.shape[1], args.width, args.layers).to(device)
+    network = ViewNetwork(probe.shape[1], args.width, args.layers, 0 if train.phases is None else train.phases.shape[1], args.sky_sun_depths).to(device)
     network.mean.copy_(probe.mean(0))
     network.scale.copy_(1.0 / probe.std(0).clamp_min(1e-3))
     arrivals = ViewNetwork.arrivals(probe)

@@ -42,6 +42,7 @@ approximation: Kernel,
 view_network: Kernel,
 view_network_point_groups: Kernel,
 view_network_points: Kernel,
+view_network_points_mips: Kernel,
 view_network_gather: Kernel,
 /// The approximation lit by the sphere light.
 sphere_light: Kernel,
@@ -317,6 +318,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer view_network_point_groups.deinit();
     const view_network_points: Kernel = try .init(device, "modes/cloud_bench", "view_network_points", &.{});
     errdefer view_network_points.deinit();
+    const view_network_points_mips: Kernel = try .init(device, "modes/cloud_bench", "view_network_points_mips", &.{});
+    errdefer view_network_points_mips.deinit();
     const view_network_gather: Kernel = try .init(device, "modes/cloud_bench", "view_network_gather", &.{});
     errdefer view_network_gather.deinit();
     const preview: Kernel = try .init(device, "modes/cloud_bench", "preview_main", &.{});
@@ -397,6 +400,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .view_network = view_network,
         .view_network_point_groups = view_network_point_groups,
         .view_network_points = view_network_points,
+        .view_network_points_mips = view_network_points_mips,
         .view_network_gather = view_network_gather,
         .preview = preview,
         .cascades = cascades,
@@ -451,6 +455,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.preview.deinit();
     mode.view_network_gather.deinit();
     mode.view_network_points.deinit();
+    mode.view_network_points_mips.deinit();
     mode.view_network_point_groups.deinit();
     mode.view_network.deinit();
     mode.sphere_light.deinit();
@@ -579,14 +584,14 @@ pub fn record(
     if (stencil) {
         try mode.bricks.sunDepths(run);
         try mode.bricks.makePyramid(run);
-        if (flags.narrow_sun_lattice or flags.sun_lattice) try mode.bricks.sunLattice(run);
+        if (flags.narrow_sun_lattice or flags.sun_lattice or flags.narrow_mips) try mode.bricks.sunLattice(run);
     }
     // The view network's weights live with the light network's.
     if (flags.view_network and mode.network == null) mode.network = LightNetwork.init(shared.device, 1, network_bricks) catch |err| switch (err) {
         error.LayoutMismatch => @panic("the light network does not match its shaders"),
         else => |other| return other,
     };
-    if (flags.view_network) try mode.network.?.useViewBehind(shared.device, flags.view_network_behind);
+    if (flags.view_network) try mode.network.?.useViewMips(shared.device, flags.narrow_mips);
     // Once a run's samples are drawn its frames trace their paths and nothing else:
     // no light is made for an image no one looks at.
     const tracing = if (mode.network) |network| network.shared.counts[0] > 0 and network.drawn else false;
@@ -663,7 +668,7 @@ pub fn record(
         try laps.end(command_list, "march");
         if (flags.view_network) {
             try mode.dispatch(mode.view_network_point_groups, command_list, shared, &bench_frame, .{ 1, 1, 1 });
-            try run.dispatchIndirect(mode.view_network_points, accumulations.point_count, point_groups_offset);
+            try run.dispatchIndirect(if (flags.narrow_mips) mode.view_network_points_mips else mode.view_network_points, accumulations.point_count, point_groups_offset);
             try laps.end(command_list, "march: network");
             try mode.dispatch(mode.view_network_gather, command_list, shared, &bench_frame, pixel_groups);
             try laps.end(command_list, "march: gather");
