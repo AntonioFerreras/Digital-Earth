@@ -3510,3 +3510,197 @@ before in `lowsun/before_48k/`): the sun ahead 0.243 to 0.214, the sun behind 0.
 0.137 (+0.060). Ahead, the large cloud's bright patches are smoother; behind, its interior takes a
 warm yellow cast the reference does not have (`lowsun/before_after_behind_zoom.png`), where the
 12k fit's was pink throughout; the red undersides ahead are still missing.
+
+**Sun maps per brick in place of the lattice (`view_network_narrow_sun`: `beer`, `depths`).**
+Per slot, 8×8 rays along the sun spanning the brick's shadow on its sun plane corner to corner,
+each from the plane as far as the brick's farthest corner, read by the midpoint rule at 14 steps
+(`sun_maps` in modes/cloud_sun.slang): a Beer shadow map (`brick_sun_beer`, rgba16f, 512 MB at
+the pool's million slots: where the depth passes 1% and 99% of the whole, and the whole, the depth
+linear between), or the depth at 8 even points along each ray (`brick_sun_depths`, r16f, 1 GB),
+both read with one filtered sample; the depth past the plane is the brick's sun rays' as before.
+The held-out sets' points read anew at one frame with each (52 scenes, cu10, cu10s, cu11e,
+cu11eL, `sunmaps/`), the narrow taps' beams against the walked ones over every tap with cloud
+(`sunmaps/compare.py`; mean |log2| ratio, its mean, and the summed absolute error of density times
+beam over its sum):
+
+| level | lattice | Beer | depths |
+| --- | --- | --- | --- |
+| 3 | 0.214 (−0.116), 0.083 | 0.131 (+0.027), 0.082 | 0.084 (+0.004), 0.047 |
+| 4 | 0.229 (−0.127), 0.091 | 0.136 (+0.026), 0.086 | 0.087 (+0.002), 0.050 |
+| 5 | 0.353 (−0.183), 0.148 | 0.217 (+0.042), 0.148 | 0.144 (+0.002), 0.096 |
+
+The same order in each set. The network's pass at 1920×1080 on the lowest sun's view (4 interleaved
+rounds, means): lattice 8.63 ms, depths 8.99, Beer 10.68, walked 18.81; the maps take 1.03 ms a frame
+to build against the lattice's 1.05. One filtered sample is no cheaper than the lattice's eight loads:
+those share a slot's two cache lines, and the tap's cost is the chain of dependent reads (the brick,
+its slot, its sun rays' first, their texture), not their count.
+
+**The narrow taps' reads, split and shortened.** Copies of the build with one part of the narrow
+taps' sun read cut (`cost/mapcut/`, 4 interleaved rounds, medians of the network's pass at
+1920×1080 on the lowest sun's view): with the lattice, 8.89 ms whole, 7.77 without the depth past
+the sun plane (`brick_sun_first`, then `brick_sun`), 8.41 without the lattice's loads, 7.36 without
+either; with the depth map 9.13, 8.72, 8.59 and 7.22. Two ways to shorten the chain of reads that
+wait on each other (`cost/chain/`, 5 interleaved rounds, medians): the brick's first sun ray
+computed from its corner rather than loaded (the image differs from the build's as two renders of
+it do) 7.28 ms against 7.33; the group's and table's words loaded together rather than the table's
+after the group's 7.07; both 7.00, 0.33 ms (4.5%) saved; the march and the sun's planes unchanged.
+The past-plane read's 1.1 ms is not its wait on `brick_sun_first` but the sample's own misses: a
+narrow tap touches six places in memory (the group, the table, and the slot's lattice, first ray,
+sun rays and voxels), each in a brick apart from its wave's others.
+
+**One trace of the sun per cascade (`sun_traced`, the default).** Every optical depth to the sun
+and the shadows on the air from one walk of each line, in place of the sun's rays, planes, lattice
+and the air's own trace (modes/cloud_sun.slang's `mark_traced`, `trace_lines`, `fill_traced`).
+Per cascade, lines along the sun two rays of its lattice apart; each slot's brick marks the 9×9 of
+them its shadow lies among, and the line of every fourth along each axis is the air's. A thread
+walks a marked line once, from the sun's end of the cascades to their far end, and where it crosses
+a brick of its cascade with a slot writes the optical depth to the sun at 8 even points from where
+it enters the brick to where it leaves, read between at two midpoints each (`brick_traced`, r16f,
+9×9×8 a slot, 1.36 GB at the pool's million slots); at the air's places the beam through the
+rescaled medium (`sun_shadows`, as before); and its whole depth (`traced_lines`, the network's
+depth past the point). A line that misses its brick takes the nearest written line's depths. A
+point reads its brick's block with one filtered sample, between its four nearest lines at its share
+of the way through the brick along its own line, its corner computed rather than loaded; a brick
+without a slot walks to its plane as before. A walk that starts on a brick's face finds the brick a
+nudge past it, so the read takes the point into the brick: without that, the network's points on
+faces read outside their brick's block and lit in dotted lines a brick apart.
+
+The sun's work a frame at 1920×1080 (4 interleaved rounds, medians), the sunlit edge-highlight
+view and the lowest sun's: 8.67 and 9.83 ms (mark 0.41, rays 1.48, planes 4.60, the air's 1.49,
+lattice 0.69) against 2.51 and 2.69 (mark 0.22, trace 1.68, fill 0.61); the network's pass 7.34
+against 7.08, the march 2.54 against 2.39; the frame's GPU parts 49.4 against 43.4 and 48.5 against
+41.8. The single scatter's beam against a full walk to the sun differs only on a few silhouettes;
+the network, fitted to the lattice's beams, reads the traced ones a little darker (against the
+walked build, mean |log2| 0.040, −0.023, the lattice 0.015, −0.014) until it is fitted to them.
+
+The narrow taps' beams read with the traced sun at the held-out sets' points (751 scenes re-read at
+one frame on ai-h100-02, `traced/`, `traced/compare.py`), against the walked ones over the taps
+whose walked beam is past 0.001 of the density (deeper the walk stops at its depth cap and the beam
+is gone either way): level 3 lattice 0.181 (−0.093), depth map 0.077 (−0.001), traced 0.246
+(−0.023). The traced lines two voxels apart blur the shadows of clouds far towards the sun, most at
+a low sun; a voxel apart (15×15 lines a slot, 3.8 GB) they read as the depth map does (five scenes,
+0.012 to 0.097 against 0.008 to 0.071) but the trace and fill take 10.3 ms on an H100 against the
+old path's 11.0. Two voxels apart is kept: a far shadow a little soft is a soft shadow.
+
+**The network refitted on the traced sun's inputs.** The 751 scenes' points re-read with the
+traced sun (`traced/aligned/`) put in place of the compact samples' stencils and own depths
+(`traced/compact_traced.py`), then fitted as the built-in network was, 48k steps, two seeds
+(`traced/refit/`, run on ai-h100-02). The inputs move little (stencil 0.6%, depth to the sun
+1.7%, depth past the brick 17%), yet the held-out sun error rises on every set: cu10 0.139 to
+0.147, cu10L 0.120 to 0.126, cu10s 0.197 to 0.232, cu10sL 0.179 to 0.205, cu11e 0.168 to 0.190,
+cu11eL 0.274 to 0.301; the sky's is unchanged. The traced depths carry less of what the sun's
+head reads than the walked ones, so the refit is not built in.
+
+At the viewer's preset turned to the horizon with the sun at cos zenith 0.05 ahead
+(`traced/sunset/horizon_sheet.png`, `ahead_zoom.png`), the traced sun lights small spots of the
+distant clouds' shadowed sides up to 12 times the old sun's; on the bench's low-sun view, one
+near cloud, the two match (0.214 against the reference both). Not the cause: bricks the trace
+wrote no line of (forced black, unchanged), nor points past the brick's 9 lines (likewise).
+
+The cause: each line held its 8 depths at even points of its own way through the brick, and a
+line that missed the brick took its nearest written line's, read at the same share of the way
+through. Beside a brick's corner that nearest line only grazes the brick, so its 8 depths all lie
+about its entry and leave out the brick's cloud, and a point on the brick's shadowed side read
+between them nearly the depth before the brick; in the far cascades one brick holds most of a
+cloud. Bisected on ai-h100-02 by shader edits alone (`traced/sunset/edit_*.py`): the depth walked
+to the sun in place of the traced removes the spots, filled lines forced black remove them, the
+filled lines that cross the brick forced black leave them. Now every line's 8 depths lie at
+even distances along the sun from the brick's corner nearest it to its farthest, the line's
+depth where it enters before it does and where it leaves after; the reader takes a point's share
+of that extent. Pixels of the horizon view more than 4 times the old sun's: ahead 273 to 204
+(against the walked depth 146 to 78), across 196 to 50, behind 115 to 26, the bright spots gone
+but for faint remnants (`traced/sunset/zoom_K.png`); the sunlit view against the reference
+0.1654 to 0.1640. `sun: trace` unchanged in interleaved rounds (2.80 old, 2.75 fixed, at this
+view on an H100); a branch skipping empty gaps cost 0.2 ms, so the first depth is written apart.
+
+The fix left faint spots in the same places. Bisected by which reader takes the traced depth
+(`traced/sunset/edit_caller.py`, `edit_qr.py`): the stencil's narrow taps, the network's own
+depths, the bricks' mean beams and the network point's depth each walked change almost nothing;
+the bench march's single scattering walked takes the pixels more than 4 times the old sun's from
+204 to 32 (every reader walked, 25). Single scattering dims the sun by exp(-depth) at the full
+extinction, where the network's inputs take exp(-0.14 depth), so the depth between lines two
+voxels apart, a few optical depths short inside a dense far brick, shows there alone, most
+looking towards a low sun, whose phase scatters forward. The old sun walked each point to its
+brick's sun plane. Walked within the brick to where its line leaves it towards the sun, the
+traced depth from there on (`edit_y.py`): 16 such pixels, as the walk alone. Its cost, on a
+shared H100 under load, `march` 5.5–6.3 to 6.8–7.6 ms in interleaved rounds, about a fifth more;
+not applied.
+
+On the viewer's preset as it stands (`traced/preset/`), the traced sun puts single bright pixels
+on the clouds at the horizon (15 pixels over 3 times their 9-pixel median in rows 800–1000, none
+with the old sun). Here single scattering is not the cause (12 with it walked); the stencil's
+narrow taps are (2 with them walked, 0 with every traced depth walked). The taps whose traced
+depth is more than 1 short of the walked cause all of them (`edit_t.py` T1, 0); where the tap
+lies in its brick does not matter (sun side, edge of the lines). It is the traced depth's
+resolution: the nearest line instead of the four about the tap gives 133, the nearest of the 8
+depths 114, four density reads a gap instead of two 16. Walking the narrow taps costs
+`march: network` 14.5 to 186 ms; within the brick and traced beyond, 23 ms and 9 pixels. The
+network refitted on the traced re-read (`traced/refit/traced_s0.f32`, fitted to the chord
+version's depths) leaves 1 (`horizon_refit.png`): the built-in network, fitted to the lattice's
+taps, meets an exact density under a blurred shadow it never saw.
+
+**The network refitted on the traced sun, built in.** The 751 scenes re-read with the current
+trace (`traced2/` on ai-h100-02, the build of the depths at even distances along the sun), matched
+to the original points (98% or more a scene) and fitted as the built-in network, 48k steps, two
+seeds (`traced/refit2/`): held-out sun cu10 0.146, cu10L 0.124, cu10s 0.233, cu10sL 0.205,
+cu11e 0.188, cu11eL 0.297 for seed 0, a little ahead of seed 1 on every set. Seed 0 is built in
+as `view_network_traced_sun.f32`, which the bench takes with `sun_traced` on
+(`LightNetwork.ViewFit`); with it off the walked sun's network as before, its renders the same
+to the run's noise. Against the previous build: the preset's horizon 15 bright pixels to 0
+(`traced/preset/horizon_new_build.png`); the sunlit view against the reference 0.1640 to 0.1533
+(the walked sun 0.1546, the lattice 0.1549); at the lowest sun's horizon, pixels over 4 times
+the old sun's ahead 204 to 185, across 54 to 17, behind 32 to 0. The held-out error is above the
+walked sun's network's (cu10 0.146 against 0.139), but in the images the traced sun with its own
+network is now as close to the reference as the old sun.
+
+**What the walked sun's network overreads in the traced inputs.** The 72 held-out scenes read
+both ways, the same points (`traced/analysis/probe.py`): the built-in network's sun light on the
+traced inputs is over 4 times its light on the walked at 615 of 549,524 points, 415 of them above
+their scene's 90th percentile of the true light; there it gives 7.6 times the truth (median),
+the walked inputs 0.99, the traced sun's own network 1.69. Integrated gradients from the walked
+inputs to the traced (`attribute.py`, summing to the jump within 0.001 log2) put 77% of the jump
+on the point's own depth to the sun, 40% on the level 3–6 taps' beams, -16% on the level 3
+blurred beam. At those points (`describe.py`) the traced depth to the sun is 1.15 where the walk
+gives 9.94 (medians; 8.3 short, 3.9 to 22.5 between the tenths), the point's beam 0.81 against
+0.17, and the level 3 taps' mean beam 0.63 against 0.13: no odd mix, but the point and its
+taps alike read as lit in a shadow some 10 deep. They lie at the lowest suns (cos zenith
+-0.045 to 0.091, median 0.007), 214 of the 415 in cu10s's held scenes. A traced depth 2 or more
+short holds at 11% of the other points.
+
+**Why the traced depth runs short at the lowest suns.** cu10s_held_010 (sun at cos zenith
+-0.045) rendered with each network point writing depth parts instead of light
+(`traced/lowsun_debug/`, `traced/sunset/edit_dd.py`): 0.94% of the pixels hold a traced depth
+under 4 where the walk gives 4 or more beyond it (medians 1.29 against 8.09), nearly all in
+cascade 3, in the rows by the horizon. Both parts run short: where the point's line enters its
+brick 1.05 against 5.37 walked from that face, within the brick 0.20 against 1.81, and at a tenth
+of them the depth within the brick falls below the entry's, which no line's depths do. The
+trace itself adds right: its 8 depths an exact walk each (`edit_x1.py`) leave the short pixels
+as they were (2,861 to 2,882); the lines through the brick that the trace left unwritten, given
+exact walks (`edit_x5.py`), 2,788; blending only the lines it wrote (`edit_qr.py r`), 2,865.
+The lines beside the brick, given exact walks of their own instead of their nearest written
+line's depths (`edit_x2.py`), leave 489. With the sun along the horizon the lines run level, and
+a cloud's flat base or top lies between lines two voxels apart in height: a point by a brick's
+face reads the lines past the face, beside the brick, which hold the depths of a line through
+the brick, under or over the cloud. The 489 left are the two voxels' own blur.
+
+**Lines beside a brick written by the trace.** A line that passes beside a brick whose window
+holds it now writes that brick's depths itself, where they fall along the sun within a stretch
+of its own cascade whose brick neighbours it, even across the stretch (`trace_beside` in
+modes/cloud_sun.slang); the fill copies the nearest crossing line's depths only to the depths
+still unwritten, which `mark_traced` marks. On cu10s_held_010 the pixels with a traced depth
+under 4 and the walk 4 or more beyond it go 2,861 to 517 (exact depths for those lines: 489).
+`sun: trace` on an H100 at 1920x1080, interleaved, 2.16 to 4.33 ms at that low sun and 2.15 to
+5.04 ms on the viewer's preset (mark 0.23 to 0.29, fill unchanged): the sun's passes 2.9 to 5.8
+ms against the walked sun's 8.7. The table read first: the geometry first, so that fewer
+neighbours read the table, was slower (6.7 ms on the preset).
+
+| | preset horizon pixels over 3x / 10x | sunlit clouds vs reference | lowest sun, pixels over 4x the walked sun's, ahead / across / behind |
+|---|---|---|---|
+| walked sun | 0 / 0 | 0.1546 | - |
+| traced, copies, walked sun's network | 15 / 5 | 0.1640 | 204 / 54 / 32 |
+| traced, copies, traced sun's network | 0 / 0 | 0.1533 | 185 / 17 / 0 |
+| traced, lines beside written, walked sun's network | 11 / 2 | 0.1622 | 0 / 0 / 0 |
+| traced, lines beside written, traced sun's network | 0 / 0 | 0.1521 | 0 / 0 / 0 |
+
+The traced sun's network, though fitted to the copies, stays: the walked sun's still lights the
+horizon's narrow taps. The traced sun's network has not been refitted to the lines written beside.

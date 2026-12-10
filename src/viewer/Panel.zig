@@ -449,12 +449,13 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
     enumCombo(scene.CloudBench.CascadesAbout, "cascades about", &bench.cascades_about);
     enumCombo(scene.CloudBench.BricksFill, "bricks fill", &bench.bricks_fill);
     if (bench.bricks_fill == .slabs) enumCombo(scene.CloudBench.BricksSlabs, "bricks slabs", &bench.bricks_slabs);
-    if (bench.light != .octaves) enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);
+    _ = c.ImGui_Checkbox("sun from one trace per cascade", &bench.sun_traced);
+    if (bench.light != .octaves and !bench.sun_traced) enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);
     if (bench.light == .view_network) {
         const points_min: u32 = 1;
         const points_max: u32 = scene.CloudBench.view_network_points_max;
         _ = c.ImGui_SliderScalarEx("view network points", c.ImGuiDataType_U32, &bench.view_network_points, &points_min, &points_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-        enumCombo(scene.CloudBench.NarrowSun, "view network narrow sun", &bench.view_network_narrow_sun);
+        if (!bench.sun_traced) enumCombo(scene.CloudBench.NarrowSun, "view network narrow sun", &bench.view_network_narrow_sun);
         enumCombo(scene.CloudBench.NarrowTaps, "view network narrow taps", &bench.view_network_narrow_taps);
         _ = c.ImGui_Checkbox("view network averaged over a mean free path", &bench.view_network_average);
         _ = c.ImGui_Checkbox("view network reads narrow taps from the bricks' mips", &bench.view_network_mip_taps);

@@ -67,7 +67,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     narrow_pyramid: bool = false,
     view_average: bool = false,
     narrow_mips: bool = false,
-    _: u8 = 0,
+    sun_trace: bool = false,
+    _: u7 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {

@@ -20,10 +20,9 @@ paths: CloudBench.Kernel,
 /// The network, and the kernel that writes its light into the bricks.
 weights: gpu.Buffer,
 /// The view network (shaders/clouds/view_network.slang), which the march reads per pixel,
-/// and whether it is the built-in one fitted to narrow taps from the bricks' mips: none
-/// once `setViewWeights` replaced it.
+/// and which built-in one it is: none once `setViewWeights` replaced it.
 view_weights: gpu.Buffer,
-view_mips: ?bool,
+view_fit: ?ViewFit,
 light_kernels: [light_steps.len]CloudBench.Kernel,
 /// The corners the network lights in a frame, how many they are, and the groups of the
 /// kernels over them.
@@ -84,10 +83,29 @@ const view_sun_arrivals = 2;
 /// What the sun's head reads as floats: the depths, then the arrivals.
 const view_sun_floats = view_sun_depths + view_sun_arrivals;
 pub const view_weight_count = 2 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * sky_nodes + (view_width + view_sun_floats + view_stencil + 1) * view_width + view_width + 1;
-/// The view network as python/clouds/light_network/train_view.py wrote it.
+/// The view network as python/clouds/light_network/train_view.py wrote it, fitted to the
+/// sun's depths walked to the bricks' sun planes.
 const default_view_weights = @embedFile("view_network.f32");
 /// The view network fitted to narrow taps from the bricks' mips (CLOUD_BENCH_NARROW_MIPS).
 const mips_view_weights = @embedFile("view_network_mip_taps.f32");
+/// The view network fitted to the sun's depths from one trace per cascade
+/// (CLOUD_BENCH_SUN_TRACE), whose blur the default one reads as light at narrow taps.
+const traced_view_weights = @embedFile("view_network_traced_sun.f32");
+
+/// What a built-in view network was fitted to.
+pub const ViewFit = enum {
+    walked_sun,
+    mip_taps,
+    traced_sun,
+
+    fn weights(fit: ViewFit) []const u8 {
+        return switch (fit) {
+            .walked_sun => default_view_weights,
+            .mip_taps => mips_view_weights,
+            .traced_sun => traced_view_weights,
+        };
+    }
+};
 /// STENCIL_LEVELS, STENCIL_DIRECTIONS and NETWORK_OWN in shaders/clouds, and the inputs
 /// of a chunk of the view network's first layer (VIEW_CHUNK): the point's own and the
 /// view's in the first, each level of the stencil in one of its own.
@@ -187,6 +205,7 @@ comptime {
     std.debug.assert(default_weights.len == weight_count * @sizeOf(f32));
     std.debug.assert(default_view_weights.len == view_weight_count * @sizeOf(f32));
     std.debug.assert(mips_view_weights.len == view_weight_count * @sizeOf(f32));
+    std.debug.assert(traced_view_weights.len == view_weight_count * @sizeOf(f32));
 }
 
 /// WAY_COUNT and BRICK_CORNERS in shaders/clouds/light_network.slang.
@@ -349,7 +368,7 @@ pub fn init(device: gpu.Device, capacity: u32, bricks: Bricks) gpu.Kernel.Layout
         .paths = paths,
         .weights = weights,
         .view_weights = view_weights,
-        .view_mips = false,
+        .view_fit = .walked_sun,
         .list_kernels = list_kernels,
         .light_kernels = light_kernels,
         .nodes = nodes,
@@ -420,17 +439,17 @@ pub fn setViewWeights(network: *LightNetwork, device: gpu.Device, bytes: []const
     try device.waitIdle();
     const view_packed = packViewWeights(bytes);
     try network.view_weights.upload(device, 0, &view_packed);
-    network.view_mips = null;
+    network.view_fit = null;
 }
 
-/// Makes the view network the built-in one fitted to narrow taps from the bricks' mips, or
-/// the default, if it is not already and `setViewWeights` did not replace it.
-pub fn useViewMips(network: *LightNetwork, device: gpu.Device, mips: bool) gpu.Error!void {
-    if (network.view_mips == null or network.view_mips == mips) return;
+/// Makes the view network the built-in one of `fit`, if it is not already and
+/// `setViewWeights` did not replace it.
+pub fn useViewFit(network: *LightNetwork, device: gpu.Device, fit: ViewFit) gpu.Error!void {
+    if (network.view_fit == null or network.view_fit == fit) return;
     try device.waitIdle();
-    const view_packed = packViewWeights(if (mips) mips_view_weights else default_view_weights);
+    const view_packed = packViewWeights(fit.weights());
     try network.view_weights.upload(device, 0, &view_packed);
-    network.view_mips = mips;
+    network.view_fit = fit;
 }
 
 /// Replaces the network with `bytes`, export.py's.

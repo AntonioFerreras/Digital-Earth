@@ -79,6 +79,16 @@ public StructuredBuffer<uint> brick_sun_lattice;
 // MIP_CUBE voxels about each and that mean times the sun's beam there through the
 // rescaled medium, the slots laid out in the pool as their voxels are.
 public Texture3D<float2> brick_mips;
+// With CLOUD_BENCH_SUN_TRACE (modes/cloud_sun.slang's `trace_lines`), per slot a block of
+// its cascade's lines along the sun, TRACE_SPACING rays of the sun's lattice apart, the
+// TRACE_LINES along each axis from the first below the brick's shadow, and per line the
+// optical depth to the sun at the medium's full extinction at TRACE_DEPTHS even distances
+// along the sun, from the brick's corner nearest the sun to its farthest, the same for
+// every line, a line that misses the brick holding its own where it passes the brick's
+// neighbours and its nearest crossing line's elsewhere.
+public Texture3D<float> brick_traced;
+// Per cascade, a texel to a traced line: its whole optical depth.
+public Texture2DArray<float> traced_lines;
 // The clouds' density, and their density times the sun's beam through the rescaled
 // medium, each blurred at every scale (modes/cloud_bricks.slang's `base_pyramid`,
 // `cover_pyramid` and `halve_pyramid`): the air, which scatters nothing, weighs nothing
@@ -105,6 +115,12 @@ public static const uint SUN_LATTICE_WORDS = (SUN_LATTICE_POINTS + 1) / 2;
 // cubes about them in voxels: as far apart as the nodes.
 public static const uint MIP_NODES = SUN_LATTICE;
 public static const uint MIP_CUBE = BRICK_VOXELS / (MIP_NODES - 1);
+// The traced lines' spacing in rays of the sun's lattice, a slot's lines along each axis
+// and its depths along each line: lines two voxels apart cover a brick's shadow, at most
+// BRICK_VOXELS·sqrt(2) across, from the one below it.
+public static const uint TRACE_SPACING = 2;
+public static const uint TRACE_LINES = 9;
+public static const uint TRACE_DEPTHS = 8;
 // The optical depth past which a point's walk to the sun stops: its beam is gone.
 public static const float BEAM_DEPTH_MAX = 64.0;
 // A line of shadows a brick's edge from the next, and sixteen places along each: the
@@ -185,6 +201,16 @@ public float sun_plane(float3 pos, float3 sun, float3 low, float edge)
     return dot(low + select(sun > 0.0, float3(edge), float3(0.0)) - pos, sun);
 }
 
+// The first of the traced lines a brick at `low` in `cascade` holds, along each axis, in
+// lines.
+public int2 traced_first(uint cascade, float3 low)
+{
+    float3 x = min(bricks.sun_across[0].xyz, 0.0);
+    float3 y = min(bricks.sun_across[1].xyz, 0.0);
+    float2 least = sun_ray(cascade, low) + float(BRICK_VOXELS) * float2(x.x + x.y + x.z, y.x + y.y + y.z);
+    return int2(floor(least / float(TRACE_SPACING)));
+}
+
 // A point of the line that is `ray` of `cascade`'s lattice.
 public float3 sun_ray_point(uint cascade, float2 ray)
 {
@@ -222,6 +248,15 @@ public uint cascade_of(float3 pos, uint near)
     while (cascade < bricks.size.y && !cascade_holds(cascade, pos))
         cascade++;
     return cascade;
+}
+
+// The word of `cascade`'s brick `brick`: none where its row holds no cloud or its group
+// no brick, whose table entries are left as they were.
+public uint brick_word(uint cascade, uint3 brick)
+{
+    uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
+    bool cloudy = brick.y >= rows.x && brick.y < rows.y;
+    return cloudy && brick_groups[group_index(cascade, brick / GROUP_BRICKS)] != 0 ? brick_table[brick_index(cascade, brick)] : 0;
 }
 
 // Where the ray leaves the box it is in; from outside it, where the ray first crosses
@@ -319,9 +354,7 @@ public struct BrickWalk
         float edge = brick_edge(cascade);
         float3 corner = bricks.corners[cascade].xyz;
         brick = int3(min(uint3((at - corner) / edge), bricks.size.x - 1));
-        uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
-        bool cloudy = uint(brick.y) >= rows.x && uint(brick.y) < rows.y;
-        word = cloudy && brick_groups[group_index(cascade, uint3(brick) / GROUP_BRICKS)] != 0 ? brick_table[brick_index(cascade, uint3(brick))] : 0;
+        word = brick_word(cascade, uint3(brick));
         low = corner + float3(brick) * edge;
     }
 
@@ -582,14 +615,40 @@ public struct BrickWalk
     // The optical depth from `at`, a point of a stretch that is not air, to the sun,
     // at `extinction` per unit density, or a value past `depth_max` once it exceeds
     // it: `plane_depth`, and past the brick's sun plane its sun depths; the walk's
-    // alone where the brick has no slot.
+    // alone where the brick has no slot. With CLOUD_BENCH_SUN_TRACE, `traced_depth`.
     public float sun_depth(float3 at, float extinction, float depth_max, float offset)
     {
-        float depth = plane_depth(at, extinction, depth_max, offset);
         uint slot = word >> BRICK_SLOT_SHIFT;
+        if ((bench.options.z & CLOUD_BENCH_SUN_TRACE) != 0 && slot != 0)
+            return traced_depth(at) * extinction / (bench.medium.x * bench.origin.w);
+        float depth = plane_depth(at, extinction, depth_max, offset);
         if (slot == 0 || depth > depth_max)
             return depth;
         return depth + sun_plane_depth(slot - 1, cascade, at);
+    }
+
+    // The optical depth from `at`, a point of the stretch's brick, which has a slot, to the
+    // sun at the medium's full extinction, from `brick_traced`: between the brick's lines
+    // about it, at its share of the brick's extent along the sun. A walk that starts on a
+    // brick's face finds the brick a nudge past it, so `at` is taken into it.
+    public float traced_depth(float3 point)
+    {
+        float edge = brick_edge(cascade);
+        float3 at = clamp(point, low, low + edge);
+        float3 sun = frame.sun_direction.xyz;
+        float through = saturate(sun_plane(at, sun, low, edge) / (edge * dot(abs(sun), 1.0)));
+        float2 across = clamp(sun_ray(cascade, at) / float(TRACE_SPACING) - float2(traced_first(cascade, low)), 0.0, float(TRACE_LINES - 1));
+        uint3 place = slot_place((word >> BRICK_SLOT_SHIFT) - 1);
+        uint side = bricks.size.w;
+        float3 texels = float3(TRACE_LINES * side, TRACE_LINES * side, TRACE_DEPTHS * (bricks.size.z / (side * side)));
+        float3 texel = float3(float2(TRACE_LINES * place.xy) + 0.5 + across, float(TRACE_DEPTHS * place.z) + 0.5 + through * float(TRACE_DEPTHS - 1));
+        return brick_traced.SampleLevel(linear_clamp, texel / texels, 0.0);
+    }
+
+    // The brick's lowest corner.
+    public float3 corner()
+    {
+        return low;
     }
 
     // `sun_depth` at the medium's full extinction, the part to the brick's sun plane
@@ -631,6 +690,12 @@ public float sun_plane_depth(uint slot, uint cascade, float3 at)
 // `cascade`'s lattice about it, which a brick that holds `at` reads.
 public float sun_ray_depth(uint cascade, float3 at)
 {
+    if ((bench.options.z & CLOUD_BENCH_SUN_TRACE) != 0)
+    {
+        float lines = float(bricks.lists.z / TRACE_SPACING);
+        float2 line = sun_ray(cascade, at) / float(TRACE_SPACING) + 0.5;
+        return traced_lines.SampleLevel(linear_clamp, float3(line / lines, float(cascade)), 0.0);
+    }
     float2 ray = sun_ray(cascade, at);
     float2 below = floor(ray);
     float2 weight = ray - below;

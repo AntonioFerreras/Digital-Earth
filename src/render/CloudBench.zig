@@ -580,9 +580,14 @@ pub fn record(
     // The view network's stencil reads the pyramid and the shadows on the air, as the
     // samples' do, and its points walk to their bricks' sun planes.
     const stencil = (sampled or flags.view_network) and mode.spheres.poolThreads() > 0;
-    if ((flags.sky and flags.air_shadows) or stencil) try mode.bricks.shadowLines(run);
+    // Traced, one trace makes the sun's depths and the shadows on the air for every light
+    // that reads them; the samples' own reads still take the depths past their bricks' sun
+    // planes.
+    const traced = flags.sun_trace and mode.spheres.poolThreads() > 0;
+    if (traced) try mode.bricks.traceSun(run);
+    if (!traced and ((flags.sky and flags.air_shadows) or stencil)) try mode.bricks.shadowLines(run);
     if (stencil) {
-        try mode.bricks.sunDepths(run);
+        if (!traced or sampled) try mode.bricks.sunDepths(run);
         try mode.bricks.makePyramid(run);
         if (flags.narrow_sun_lattice or flags.sun_lattice or flags.narrow_mips) try mode.bricks.sunLattice(run);
     }
@@ -591,7 +596,7 @@ pub fn record(
         error.LayoutMismatch => @panic("the light network does not match its shaders"),
         else => |other| return other,
     };
-    if (flags.view_network) try mode.network.?.useViewMips(shared.device, flags.narrow_mips);
+    if (flags.view_network) try mode.network.?.useViewFit(shared.device, if (flags.narrow_mips) .mip_taps else if (flags.sun_trace) .traced_sun else .walked_sun);
     // Once a run's samples are drawn its frames trace their paths and nothing else:
     // no light is made for an image no one looks at.
     const tracing = if (mode.network) |network| network.shared.counts[0] > 0 and network.drawn else false;

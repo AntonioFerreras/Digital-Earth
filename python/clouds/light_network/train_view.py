@@ -121,7 +121,10 @@ class Points:
             if stencils:
                 # The same points' stencil read anew, as `earth render --samples-collide` at one frame writes it;
                 # a point it did not find again is NaN, and left out.
-                stencil = np.load(os.path.join(stencils, os.path.basename(path)))["pyramid"]
+                # Where the file holds them, the point's own optical depths to the sun and past it too.
+                read = np.load(os.path.join(stencils, os.path.basename(path)))
+                stencil = read["pyramid"]
+                own = read["own"] if "own" in read else None
                 keep = keep[~np.isnan(stencil[keep]).any(1)]
             if onwards:
                 # The same points' depths on along the view, read anew as the stencils are: samples written before
@@ -133,6 +136,8 @@ class Points:
             if stencils:
                 reads = reads.copy()
                 reads[:, S.PYRAMID.start - H : S.PYRAMID.stop - H] = stencil[keep]
+                if own is not None:
+                    reads[:, S.WALKED.start - H : S.WALKED.start - H + 2] = own[keep]
             parts["reads"].append(torch.tensor(reads))
             parts["sun"].append(torch.tensor(f["sun_direction"], dtype=torch.float32).expand(len(keep), 3))
             parts["view_sun"].append(torch.tensor(f["view_sun"][keep]))

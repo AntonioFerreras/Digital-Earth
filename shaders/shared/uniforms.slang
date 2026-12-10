@@ -129,6 +129,9 @@ public static const uint CLOUD_BENCH_VIEW_AVERAGE = 1u << 22;
 // The view network's narrow taps read the bricks' mips about them
 // (clouds/brick_map.slang's `mip_reads_in`).
 public static const uint CLOUD_BENCH_NARROW_MIPS = 1u << 23;
+// Every optical depth to the sun is read from one trace of each cascade's lines
+// (clouds/brick_map.slang's `traced_depth`), as are the shadows on the air.
+public static const uint CLOUD_BENCH_SUN_TRACE = 1u << 24;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {

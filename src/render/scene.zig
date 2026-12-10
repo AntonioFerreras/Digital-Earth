@@ -502,7 +502,7 @@ pub const CloudBench = struct {
     /// How the view network's narrow taps, those that read the cloud itself, take the
     /// optical depth to their bricks' sun planes: walked, or between the points of the
     /// brick's lattice, walked once a frame (shaders/clouds/brick_map.slang's
-    /// `lattice_sun_depth`).
+    /// `lattice_sun_depth`); with `sun_traced`, the traced depths.
     view_network_narrow_sun: NarrowSun = .lattice,
     /// What the view network's narrow taps, narrower than their cascade's bricks, read:
     /// the cloud itself, as it was fitted, or the pyramid's finest level, their bricks'
@@ -553,6 +553,10 @@ pub const CloudBench = struct {
     /// (shaders/clouds/brick_map.slang's `lattice_sun_depth`), the other marches reading
     /// the rays.
     sun_depth_read: SunDepthRead = .lattice,
+    /// Whether every optical depth to the sun, and the clouds' shadows on the air, is read
+    /// from one trace of each cascade's lines along the sun (shaders/modes/cloud_sun.slang's
+    /// `trace_lines`), in place of `sun_depth_read` and `view_network_narrow_sun`.
+    sun_traced: bool = true,
     /// Where the cascades of bricks lie (clouds/BrickMap.zig): each centred on the
     /// camera, or each over what the camera sees, which holds the view about twice
     /// as far in the same bricks and leaves what lies behind the camera coarser.
@@ -809,7 +813,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_depth_read != .walk, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_sun_lattice = bench.view_network_narrow_sun == .lattice, .sun_lattice = bench.light == .view_network and bench.sun_depth_read == .lattice, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .narrow_mips = bench.view_network_mip_taps };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_traced or bench.sun_depth_read != .walk, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_sun_lattice = !bench.sun_traced and bench.view_network_narrow_sun == .lattice, .sun_lattice = !bench.sun_traced and bench.light == .view_network and bench.sun_depth_read == .lattice, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .narrow_mips = bench.view_network_mip_taps, .sun_trace = bench.sun_traced };
         return .{
             .medium = .{ @floatCast(if (bench.sky_side > 0 and bench.sky_shapes == .cumulus) Cumulus.extinctionMax(bench.cumulus_dilution_radii) else bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,

@@ -86,6 +86,14 @@ lattice_kernel: CloudBench.Kernel,
 /// Per slot, its brick's mips (shaders/clouds/brick_map.slang's `brick_mips`), which the
 /// lattice's kernel makes.
 mips: gpu.Texture,
+/// The sun's depths traced a line at a time (shaders/clouds/brick_map.slang's
+/// `brick_traced` and `traced_lines`), which lines the slots' bricks hold this frame and
+/// which of a slot's the trace wrote, and the kernels that mark, trace and fill them.
+traced: gpu.Texture,
+traced_lines: gpu.Texture,
+traced_marks: gpu.Buffer,
+traced_written: gpu.Buffer,
+trace_kernels: [trace_steps.len]CloudBench.Kernel,
 /// The kernels that make the sun depths, in `sun_steps`' order.
 sun_kernels: [sun_steps.len]CloudBench.Kernel,
 /// The kernels that make the bricks, in `steps`' order.
@@ -121,6 +129,11 @@ const shadow_slices = 16;
 /// shaders/modes/cloud_bricks.slang's entries that make the pyramid.
 const pyramid_entries = [_][*:0]const u8{ "base_pyramid", "cover_pyramid", "halve_pyramid" };
 
+const trace_steps = [_]struct { entry: [*:0]const u8, over: enum { slots, lines }, lap: []const u8 }{
+    .{ .entry = "mark_traced", .over = .slots, .lap = "sun: mark" },
+    .{ .entry = "trace_lines", .over = .lines, .lap = "sun: trace" },
+    .{ .entry = "fill_traced", .over = .slots, .lap = "sun: fill" },
+};
 const sun_steps = [_]struct { entry: [*:0]const u8, over: enum { slots, rays }, lap: []const u8 }{
     .{ .entry = "mark_sun_rays", .over = .slots, .lap = "sun: mark" },
     .{ .entry = "trace_sun_rays", .over = .rays, .lap = "sun: rays" },
@@ -224,6 +237,12 @@ pub const Global = enum {
     brick_sun_lattice_target,
     brick_mips,
     brick_mips_target,
+    brick_traced,
+    brick_traced_target,
+    traced_lines,
+    traced_lines_target,
+    traced_marks,
+    traced_written,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -379,6 +398,38 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .label = "cloud brick mips",
     });
     errdefer mips.deinit();
+    const traced: gpu.Texture = try .init(device, .{
+        .kind = .@"3d",
+        .format = .r16_float,
+        .width = settings.pool_side * trace_lines,
+        .height = settings.pool_side * trace_lines,
+        .depth_or_layers = settings.pool_depth * trace_depths,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud brick traced sun depths",
+    });
+    errdefer traced.deinit();
+    const line_side = ray_side / trace_spacing;
+    const traced_lines: gpu.Texture = try .init(device, .{
+        .kind = .@"2d_array",
+        .format = .r16_float,
+        .width = line_side,
+        .height = line_side,
+        .depth_or_layers = settings.cascades,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud traced sun lines' whole depths",
+    });
+    errdefer traced_lines.deinit();
+    const traced_marks = try initBuffer(device, @as(u64, line_side) * line_side * settings.cascades, .{}, "cloud traced sun lines marked");
+    errdefer traced_marks.deinit();
+    const traced_written = try initBuffer(device, slot_count * trace_written_words, .{}, "cloud brick traced lines written");
+    errdefer traced_written.deinit();
+    var trace_kernels: [trace_steps.len]CloudBench.Kernel = undefined;
+    var trace_made: usize = 0;
+    errdefer for (trace_kernels[0..trace_made]) |kernel| kernel.deinit();
+    for (&trace_kernels, trace_steps) |*kernel, step| {
+        kernel.* = try .init(device, "modes/cloud_sun", step.entry, &.{});
+        trace_made += 1;
+    }
     const pyramid: gpu.Texture = try .init(device, .{
         .kind = .@"3d",
         .format = .rg16_float,
@@ -469,6 +520,11 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .sun_lattice = sun_lattice,
         .lattice_kernel = lattice_kernel,
         .mips = mips,
+        .traced = traced,
+        .traced_lines = traced_lines,
+        .traced_marks = traced_marks,
+        .traced_written = traced_written,
+        .trace_kernels = trace_kernels,
         .pyramid = pyramid,
         .pyramid_kernels = pyramid_kernels,
         .sun_kernels = sun_kernels,
@@ -517,6 +573,12 @@ fn initSunDepths(device: gpu.Device, settings: Settings, label: [*:0]const u8) g
 const lattice_words = (5 * 5 * 5 + 1) / 2;
 /// MIP_NODES in shaders/clouds/brick_map.slang.
 const mip_nodes = 5;
+/// TRACE_SPACING, TRACE_LINES and TRACE_DEPTHS in shaders/clouds/brick_map.slang, and
+/// TRACE_WRITTEN_WORDS in shaders/modes/cloud_sun.slang.
+const trace_spacing = 2;
+const trace_lines = 9;
+const trace_depths = 8;
+const trace_written_words = (trace_lines * trace_lines + 31) / 32;
 
 fn initBuffer(device: gpu.Device, elements: u64, extra: struct { indirect_arguments: bool = false, copy_source: bool = false }, label: [*:0]const u8) gpu.Error!gpu.Buffer {
     return .init(device, .{
@@ -541,6 +603,11 @@ pub fn deinit(map: BrickMap) void {
     map.lattice_kernel.deinit();
     map.sun_lattice.deinit();
     map.mips.deinit();
+    for (map.trace_kernels) |kernel| kernel.deinit();
+    map.traced_written.deinit();
+    map.traced_marks.deinit();
+    map.traced_lines.deinit();
+    map.traced.deinit();
     map.means.deinit();
     map.shadow_kernel.deinit();
     map.sun_shadow_band.deinit();
@@ -803,6 +870,21 @@ pub fn sunLattice(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
     try run.lap("bricks: sun lattice");
 }
 
+/// The sun's depths and the clouds' shadows on the air from one trace of each cascade's
+/// lines, once `build` made the bricks: the lines the slots' bricks hold marked, every
+/// marked line and line of the air's shadows traced, then each slot's lines that missed its
+/// brick filled from the nearest that did not.
+pub fn traceSun(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
+    const lines = map.shared.lists[2] / trace_spacing;
+    for (map.trace_kernels, trace_steps) |kernel, step| {
+        switch (step.over) {
+            .slots => try run.dispatchIndirect(kernel, map.arguments, 0),
+            .lines => try run.dispatch(kernel, kernel.groups(.{ lines, lines, map.shared.size[1] })),
+        }
+        try run.lap(step.lap);
+    }
+}
+
 /// Blurs the bricks `build` made into the pyramid, once `sunDepths` and `shadowLines`
 /// made their sun depths and the shadows on the air: every slot's mean beam, every
 /// cascade's bricks' means, the cells the cascade before covers taken from that one a
@@ -891,5 +973,9 @@ pub fn resource(map: *const BrickMap, global: Global) gpu.CommandList.Binding.Re
         .brick_sun_lattice, .brick_sun_lattice_target => .{ .buffer = map.sun_lattice },
         .brick_pyramid, .brick_pyramid_target => .{ .texture = map.pyramid },
         .brick_mips, .brick_mips_target => .{ .texture = map.mips },
+        .brick_traced, .brick_traced_target => .{ .texture = map.traced },
+        .traced_lines, .traced_lines_target => .{ .texture = map.traced_lines },
+        .traced_marks => .{ .buffer = map.traced_marks },
+        .traced_written => .{ .buffer = map.traced_written },
     };
 }

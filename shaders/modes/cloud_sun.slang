@@ -41,6 +41,16 @@ RWStructuredBuffer<float> brick_sunlit_target;
 RWStructuredBuffer<uint> brick_sun_lattice_target;
 // clouds/brick_map.slang's `brick_mips`.
 RWTexture3D<float2> brick_mips_target;
+// clouds/brick_map.slang's `brick_traced` and `traced_lines`.
+[format("r16f")]
+RWTexture3D<float> brick_traced_target;
+[format("r16f")]
+RWTexture2DArray<float> traced_lines_target;
+// Per cascade, a word to a traced line: nonzero where a slot's brick holds it this frame,
+// as `mark_traced` sets it and `trace_lines` clears it.
+RWStructuredBuffer<uint> traced_marks;
+// Per slot, a bit to each of its lines: whether `trace_lines` wrote it this frame.
+RWStructuredBuffer<uint> traced_written;
 // Laid out as the sun depths: per ray, the depth from where it leaves the brick on to
 // the sun, negative where the ray was not found to cross the brick.
 [format("r16f")]
@@ -385,4 +395,224 @@ void sun_lattice(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     float density = sum / weight;
     depth += sun_plane_depth(brick.slot, brick.cascade, at);
     brick_mips_target[MIP_NODES * slot_place(brick.slot) + point] = float2(density, density * exp(-(1.0 - cloud_phase_mean_cosine(true)) * depth));
+}
+
+static const uint TRACE_WRITTEN_WORDS = (TRACE_LINES * TRACE_LINES + 31) / 32;
+// Past this optical depth the sun's beam is gone, and a brick's depths along a line are
+// taken from its mean density rather than read between its voxels.
+static const float TRACE_DEPTH_MAX = 64.0;
+// A depth of a slot's block that no line has written this frame; no optical depth is
+// below nothing.
+static const float TRACE_UNWRITTEN = -1.0;
+
+// A group to a slot, a thread to a line of its block: the line marked, the slot's lines
+// marked unwritten.
+[shader("compute")]
+[numthreads(TRACE_LINES, TRACE_LINES, 1)]
+void mark_traced(uint3 group: SV_GroupID, uint3 line: SV_GroupThreadID)
+{
+    SlotBrick brick;
+    if (!brick.find(group))
+        return;
+    uint index = line.x + TRACE_LINES * line.y;
+    if (index < TRACE_WRITTEN_WORDS)
+        traced_written[brick.slot * TRACE_WRITTEN_WORDS + index] = 0;
+    uint3 place = slot_place(brick.slot);
+    for (uint k = 0; k < TRACE_DEPTHS; k++)
+        brick_traced_target[uint3(TRACE_LINES * place.xy + line.xy, TRACE_DEPTHS * place.z + k)] = TRACE_UNWRITTEN;
+    int2 at = traced_first(brick.cascade, brick.low) + int2(line.xy);
+    uint side = bricks.lists.z / TRACE_SPACING;
+    if (all(at >= 0 && at < int(side)))
+        traced_marks[(brick.cascade * side + uint(at.y)) * side + uint(at.x)] = 1;
+}
+
+// The optical depth across the walk's stretch, a brick of `cascade` with a slot that
+// `line` crosses, after `depth`: written at TRACE_DEPTHS even distances along the sun
+// from the brick's corner nearest it to its farthest, each the depth to the sun there,
+// short of where the line enters the brick its depth there and past where it leaves its
+// depth there; read between them at two midpoints each, two voxels apart at most.
+float trace_brick(BrickWalk walk, float3 origin, float3 dir, uint2 line, float depth, float extinction)
+{
+    uint slot = (walk.word >> BRICK_SLOT_SHIFT) - 1;
+    int2 local = int2(line) - traced_first(walk.cascade, walk.corner());
+    if (any(local < 0 || local >= int(TRACE_LINES)))
+        return walk.optical_depth(FLOAT_MAX, extinction, depth, 0.5);
+    uint3 place = slot_place(slot);
+    uint3 first = uint3(TRACE_LINES * place.xy + uint2(local), TRACE_DEPTHS * place.z);
+    float edge = brick_edge(walk.cascade);
+    float nearest = -sun_plane(origin, -dir, walk.corner(), edge);
+    float spacing = edge * dot(abs(dir), 1.0) / float(TRACE_DEPTHS - 1);
+    bool deep = depth > TRACE_DEPTH_MAX || walk.solid();
+    // The nearest corner lies short of where any line enters the brick, so the first
+    // depth is the line's own there.
+    float sum = depth;
+    brick_traced_target[first] = sum;
+    float from = walk.start;
+    for (uint k = 1; k < TRACE_DEPTHS; k++)
+    {
+        float to = clamp(nearest + float(k) * spacing, walk.start, walk.stop);
+        float gap = to - from;
+        sum += deep ? extinction * walk.mean() * gap
+            : 0.5 * extinction * gap * (walk.density(origin + (from + 0.25 * gap) * dir) + walk.density(origin + (from + 0.75 * gap) * dir));
+        from = to;
+        brick_traced_target[first + uint3(0, 0, k)] = sum;
+    }
+    uint bit = uint(local.x) + TRACE_LINES * uint(local.y);
+    InterlockedOr(traced_written[slot * TRACE_WRITTEN_WORDS + bit / 32], 1u << (bit % 32));
+    return sum - depth;
+}
+
+// The walk's stretch, of `line`'s own cascade, from `before` to `after` deep: for each
+// brick about the stretch's brick that has a slot and holds `line` but which `line`
+// misses, the line's depths at that brick's places along the sun within the stretch,
+// even across it. Beside a brick a line may run over or under a flat cloud base that a
+// line through the brick runs the other side of, most with the sun low, so the brick's
+// nearest crossing line cannot stand for it.
+void trace_beside(BrickWalk walk, float3 origin, float3 dir, uint2 line, float before, float after)
+{
+    float edge = brick_edge(walk.cascade);
+    float3 inverse = safe_inverse(dir);
+    float spacing = edge * dot(abs(dir), 1.0) / float(TRACE_DEPTHS - 1);
+    float length = max(walk.stop - walk.start, 1e-6);
+    int3 at = int3(walk.place());
+    for (uint n = 0; n < 27; n++)
+    {
+        int3 brick = at + int3(n % 3, n / 3 % 3, n / 9) - 1;
+        if (n == 13 || any(brick < 0 || brick >= int(bricks.size.x)))
+            continue;
+        // Most bricks about one have no slot, which ends the test soonest.
+        uint slot = brick_word(walk.cascade, uint3(brick)) >> BRICK_SLOT_SHIFT;
+        if (slot == 0)
+            continue;
+        float3 low = bricks.corners[walk.cascade].xyz + float3(brick) * edge;
+        int2 local = int2(line) - traced_first(walk.cascade, low);
+        if (any(local < 0 || local >= int(TRACE_LINES)) || box_entry(origin, dir, inverse, low, low + edge) != FLOAT_MAX)
+            continue;
+        float nearest = -sun_plane(origin, -dir, low, edge);
+        uint3 place = slot_place(slot - 1);
+        uint3 first = uint3(TRACE_LINES * place.xy + uint2(local), TRACE_DEPTHS * place.z);
+        for (uint k = 0; k < TRACE_DEPTHS; k++)
+        {
+            float t = nearest + float(k) * spacing;
+            if (t >= walk.start && t < walk.stop)
+                brick_traced_target[first + uint3(0, 0, k)] = lerp(before, after, (t - walk.start) / length);
+        }
+    }
+}
+
+// A thread to a line of a cascade, TRACE_SPACING rays of its lattice apart, that a slot's
+// brick holds or that the air's shadows lie along: walked once from the sun's end of the
+// cascades to their far end, its optical depth written where it crosses its cascade's
+// bricks with slots (`trace_brick`), as the beam through the rescaled medium at its
+// shadows' places (as `trace_shadow_lines` writes them), and whole.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void trace_lines(uint3 id: SV_DispatchThreadID)
+{
+    uint side = bricks.lists.z / TRACE_SPACING;
+    uint cascade = id.z;
+    if (any(id.xy >= side) || cascade >= bricks.size.y)
+        return;
+    uint mark = (cascade * side + id.y) * side + id.x;
+    bool marked = traced_marks[mark] != 0;
+    if (marked)
+        traced_marks[mark] = 0;
+    uint apart = SHADOW_LINE_RAYS / TRACE_SPACING;
+    uint2 shadow = id.xy / apart;
+    bool shadowed = all(id.xy % apart == 0) && all(shadow < bricks.lists.z / SHADOW_LINE_RAYS);
+    if (!marked && !shadowed)
+        return;
+    uint last = bricks.size.y - 1;
+    float2 band = cloud_band();
+    if (cascade == last && all(id.xy == 0))
+    {
+        sun_shadow_band_target[0] = band.x;
+        sun_shadow_band_target[1] = band.y;
+    }
+    float3 sun = frame.sun_direction.xyz;
+    float3 away = -sun;
+    float3 line = sun_ray_point(cascade, float2(id.xy * TRACE_SPACING));
+    float3 outer = bricks.corners[last].xyz;
+    float entry = box_entry(line, away, safe_inverse(away), outer, outer + brick_edge(last) * float(bricks.size.x));
+    // A line beside the last cascade's box has no cloud along it.
+    float3 origin = entry == FLOAT_MAX ? line : line + entry * away;
+    // The shadows' places as distances along the walk: they lie at heights along the sun
+    // from the cascade's corner, as `shadow_line` gives them.
+    float2 box;
+    float2 stretch;
+    shadow_line(cascade, line, band, box, stretch);
+    bool crossed = stretch.x < stretch.y;
+    float along = dot(origin - bricks.corners[cascade].xyz, sun);
+    float slice_first = along - (crossed ? stretch.y : box.y);
+    float slice_spacing = crossed ? (stretch.y - stretch.x) / float(SHADOW_SLICES - 1) : 0.0;
+    uint3 slices = uint3(shadow, cascade * SHADOW_SLICES);
+    float share = 1.0 - cloud_phase_mean_cosine(true);
+    float extinction = bench.medium.x * bench.origin.w;
+    float depth = 0.0;
+    uint slice = 0;
+    for (BrickWalk walk = BrickWalk(origin, away, 0.0, last); entry != FLOAT_MAX && walk.active(); walk.advance())
+    {
+        float before = depth;
+        if (!walk.air())
+        {
+            if (marked && walk.cascade == cascade && (walk.word >> BRICK_SLOT_SHIFT) != 0)
+                depth += trace_brick(walk, origin, away, id.xy, depth, extinction);
+            else
+                depth += walk.optical_depth(FLOAT_MAX, extinction, depth, 0.5);
+        }
+        if (marked && walk.cascade == cascade)
+            trace_beside(walk, origin, away, id.xy, before, depth);
+        // The shadows' places within the stretch, the depth taken as even across it.
+        for (; shadowed && slice < SHADOW_SLICES && slice_first + float(slice) * slice_spacing <= walk.stop; slice++)
+        {
+            float at = saturate((slice_first + float(slice) * slice_spacing - walk.start) / max(walk.stop - walk.start, 1e-6));
+            sun_shadows_target[slices + uint3(0, 0, slice)] = exp(-share * lerp(before, depth, at));
+        }
+    }
+    for (; shadowed && slice < SHADOW_SLICES; slice++)
+        sun_shadows_target[slices + uint3(0, 0, slice)] = exp(-share * depth);
+    traced_lines_target[id] = depth;
+}
+
+static groupshared uint traced_written_lines[TRACE_WRITTEN_WORDS];
+
+// A group to a slot, a thread to a line of its block: of a line that missed the brick, the
+// depths it did not write beside the brick (`trace_beside`) are the nearest crossing
+// line's, or nothing where no line crossed the brick.
+[shader("compute")]
+[numthreads(TRACE_LINES, TRACE_LINES, 1)]
+void fill_traced(uint3 group: SV_GroupID, uint3 line: SV_GroupThreadID)
+{
+    SlotBrick brick;
+    if (!brick.find(group))
+        return;
+    uint index = line.x + TRACE_LINES * line.y;
+    if (index < TRACE_WRITTEN_WORDS)
+        traced_written_lines[index] = traced_written[brick.slot * TRACE_WRITTEN_WORDS + index];
+    GroupMemoryBarrierWithGroupSync();
+    if ((traced_written_lines[index / 32] & (1u << (index % 32))) != 0)
+        return;
+    uint nearest = TRACE_LINES * TRACE_LINES;
+    uint closest = ~0u;
+    for (uint other = 0; other < TRACE_LINES * TRACE_LINES; other++)
+    {
+        if ((traced_written_lines[other / 32] & (1u << (other % 32))) == 0)
+            continue;
+        int2 apart = int2(other % TRACE_LINES, other / TRACE_LINES) - int2(line.xy);
+        uint distance = uint(dot(apart, apart));
+        if (distance < closest)
+        {
+            closest = distance;
+            nearest = other;
+        }
+    }
+    bool crossed = nearest < TRACE_LINES * TRACE_LINES;
+    uint3 place = slot_place(brick.slot);
+    uint3 to = uint3(TRACE_LINES * place.xy + line.xy, TRACE_DEPTHS * place.z);
+    uint3 from = uint3(TRACE_LINES * place.xy + uint2(nearest % TRACE_LINES, nearest / TRACE_LINES), TRACE_DEPTHS * place.z);
+    for (uint k = 0; k < TRACE_DEPTHS; k++)
+    {
+        if (brick_traced_target[to + uint3(0, 0, k)] == TRACE_UNWRITTEN)
+            brick_traced_target[to + uint3(0, 0, k)] = crossed ? brick_traced_target[from + uint3(0, 0, k)] : 0.0;
+    }
 }

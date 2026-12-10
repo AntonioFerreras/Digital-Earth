@@ -269,9 +269,12 @@ static const uint WALK_SUN_EACH_PART = 0;
 static const uint WALK_SUN_TWICE_A_BRICK = 1;
 
 // The optical depth from `at`, in the brick of slot `slot` (one more than its index) at
-// `low` of `cascade`, to the sun: walked to the brick's sun plane, by its rays past it.
+// `low` of `cascade`, to the sun: walked to the brick's sun plane, by its rays past it;
+// with CLOUD_BENCH_SUN_TRACE, traced.
 float walked_sun_depth(float3 at, uint cascade, uint slot, float3 low, float edge)
 {
+    if ((bench.options.z & CLOUD_BENCH_SUN_TRACE) != 0)
+        return BrickWalk(at, cascade).traced_depth(at);
     float3 sun = frame.sun_direction.xyz;
     return brick_optical_depth(at, sun, cascade, bench.medium.x * bench.origin.w, max(sun_plane(at, sun, low, edge), 0.0), FLOAT_MAX, 0.5) + sun_plane_depth(slot - 1, cascade, at);
 }
