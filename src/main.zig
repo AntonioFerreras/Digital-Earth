@@ -530,7 +530,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
                     std.debug.print("sphere light: {d} neighbours of {d}; {d} spheres with no room for theirs; {d} cells out of slots for exchanges; {d} cells of cut spheres, {d} spheres left whole for want of room, {d} cut cells out of slots for faces\n", .{ cells.neighbours, neighbours_max, cells.neighbour_spills, cells.exchange_spills, cells.cut_cells, cells.cut_spills, cells.cut_face_spills });
                 }
                 if (options.out_graph_path) |path| try mode.saveGraph(gpa, io, .cwd(), path);
-                if (job.out_samples) |path| try mode.saveSamples(gpa, io, .cwd(), path, job_config.cloud_bench.benchUniforms(false), .{ @floatCast(frame_view.position[0]), @floatCast(frame_view.position[1]), @floatCast(frame_view.position[2]), 0 });
+                if (job.out_samples) |path| try mode.saveSamples(gpa, io, .cwd(), path, job_config.cloud_bench.benchUniforms(false, options.size), .{ @floatCast(frame_view.position[0]), @floatCast(frame_view.position[1]), @floatCast(frame_view.position[2]), 0 });
             },
             else => {},
         }
@@ -640,6 +640,7 @@ fn initHeadlessDevice(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !gpu
         .validation = arguments.validation,
         .shader_search_paths = &.{ shader_paths.shaders, shader_paths.native },
         .shader_cache_path = null,
+        .dlss = false,
     });
 }
 

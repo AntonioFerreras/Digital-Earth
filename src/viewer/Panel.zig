@@ -51,6 +51,8 @@ pub const ranges = struct {
     pub const cloud_profile_depth: Range = .{ .min = 0.1, .max = 100 };
     pub const bench_bounce_limit: Range = .{ .min = 1, .max = 16384 };
     pub const bench_view_steps: Range = .{ .min = 0.05, .max = 1 };
+    /// Down to DLSS's Ultra Performance, a third of the image along each axis.
+    pub const bench_render_scale: Range = .{ .min = 1.0 / 3.0, .max = 1 };
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_cell_depth: Range = .{ .min = 1.5, .max = 10 };
@@ -378,6 +380,7 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
         else => {},
     }
     enumCombo(scene.CloudBench.View, "view", &bench.view);
+    slider("render scale", &bench.render_scale, ranges.bench_render_scale);
     _ = c.ImGui_Checkbox("sun", &bench.sun);
     _ = c.ImGui_Checkbox("sky", &bench.sky);
     if (bench.sky) {
@@ -720,6 +723,7 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .cloud_profile_depth = defaults.cloud_scattering.profile_depth,
         .bench_bounce_limit = @as(f64, @floatFromInt(defaults.cloud_bench.bounce_limit)),
         .bench_view_steps = defaults.cloud_bench.view_steps,
+        .bench_render_scale = defaults.cloud_bench.render_scale,
         .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
         .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
         .bench_volume_base_altitude_m = defaults.cloud_bench.volumes[0].base_altitude_m,

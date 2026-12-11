@@ -481,7 +481,14 @@ en_status en_device_create(const en_device_desc *desc, en_device **out) {
         rd.slang.searchPathCount = d.shader_search_path_count;
         rd.persistentShaderCache = device->cache.get();
         rd.persistentPipelineCache = device->cache.get();
+        en::DlssRequest dlss;
+        if (d.enable_dlss)
+            dlss.prepare(rd);
+        else
+            dlss.reason = "not asked for";
         en::check(rhi::getRHI()->createDevice(rd, device->device.writeRef()), "createDevice");
+        device->dlss = en::start_dlss(*device->device, dlss);
+        device->dlss_reason = std::move(dlss.reason);
         en::check(device->device->getQueue(rhi::QueueType::Graphics, device->queue.writeRef()),
                   "getQueue");
 

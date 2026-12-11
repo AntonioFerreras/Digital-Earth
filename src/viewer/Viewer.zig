@@ -119,6 +119,20 @@ const high_sun_cos_zenith = 0.2;
 /// Bounds the camera step after a stall (window drag, breakpoint).
 const frame_seconds_max = 0.5;
 
+/// Whether DLSS started, and if so the render size of each quality at `display`.
+fn logDlss(device: gpu.Device, display: [2]u32) void {
+    const dlss = device.dlss();
+    if (dlss.available == 0) return log.info("DLSS: unavailable, {s}", .{std.mem.sliceTo(&dlss.reason, 0)});
+    log.info("DLSS: available at {d}x{d}", .{ display[0], display[1] });
+    for (std.enums.values(gpu.Device.DlssQuality)) |quality| {
+        const size = device.dlssRenderSize(quality, display) catch |err| {
+            log.info("  {t}: {t}", .{ quality, err });
+            continue;
+        };
+        log.info("  {t}: renders {d}x{d}", .{ quality, size[0], size[1] });
+    }
+}
+
 pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
     // The device comes first so a machine without a usable GPU fails before a window opens.
     const device: gpu.Device = try .init(.{
@@ -126,6 +140,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .validation = options.validation,
         .shader_search_paths = options.shader_search_paths,
         .shader_cache_path = null,
+        .dlss = true,
     });
     errdefer device.deinit();
     const info = device.info();
@@ -136,6 +151,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
     const surface: gpu.Surface = try .init(device, try window.nativeHandle());
     errdefer surface.deinit();
     try surface.configure(window.pixelSize(), options.config.vsync);
+    logDlss(device, window.pixelSize());
     try gpu.check(c.en_ui_init(device.handle, surface.handle, window.sdl_window), "en_ui_init");
     errdefer c.en_ui_shutdown();
 

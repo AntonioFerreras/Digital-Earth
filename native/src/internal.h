@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace en {
 
@@ -91,6 +92,28 @@ struct PassScope {
     ~PassScope() { pass->end(); }
 };
 
+// DLSS Super Resolution (dlss.cpp). NGX names Vulkan extensions the device must be created
+// with, so it is prepared on the device's description before it starts on the device.
+class Dlss;
+struct DlssDeleter {
+    void operator()(Dlss *dlss) const;
+};
+struct DlssRequest {
+    std::vector<std::string> instance_extensions;
+    std::vector<std::string> device_extensions;
+    std::vector<const char *> instance_names;
+    std::vector<const char *> device_names;
+    rhi::VulkanDeviceExtendedDesc vulkan;
+    // Why DLSS is off; empty while it may still start.
+    std::string reason;
+
+    // Points `desc` at an NVIDIA Vulkan adapter and the extensions NGX needs on it. `desc`
+    // refers to this request until the device is created.
+    void prepare(rhi::DeviceDesc &desc);
+};
+// Starts NGX on `device`, or leaves `request.reason` set.
+std::unique_ptr<Dlss, DlssDeleter> start_dlss(rhi::IDevice &device, DlssRequest &request);
+
 } // namespace en
 
 struct en_device {
@@ -98,6 +121,9 @@ struct en_device {
     rhi::ComPtr<rhi::IDevice> device;
     rhi::ComPtr<rhi::ICommandQueue> queue;
     en_device_info info;
+    // Declared after `device` so that NGX shuts down first.
+    std::unique_ptr<en::Dlss, en::DlssDeleter> dlss;
+    std::string dlss_reason;
 };
 
 struct en_texture {

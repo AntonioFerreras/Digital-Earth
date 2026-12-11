@@ -109,21 +109,22 @@ struct Light
     }
 };
 
-// The camera ray of the pixel, in the bench frame: through a point drawn within the
-// pixel, which antialiases the reference, or through the pixel's centre, which spares
-// the approximation the wisps' sub-pixel noise.
+// The camera ray of the pixel of an image of `size` pixels, in the bench frame: through
+// a point drawn within the pixel, which antialiases the reference, or through the
+// pixel's centre, which spares the approximation the wisps' sub-pixel noise.
 struct CameraRay
 {
     PixelSample s;
     float3 pos;
     float3 dir;
 
-    __init(uint2 thread, uint sample_index, bool pixel_jitter)
+    __init(uint2 thread, uint2 size, uint sample_index, bool pixel_jitter)
     {
         s = PixelSample(thread);
+        s.valid = all(thread < size);
         // Each accumulation keys its own samples, as either restarts alone.
         s.rng = Rng(thread, sample_index + frame.frame.w);
-        dir = camera_direction(float2(thread) + (pixel_jitter ? s.rng.next4().xy : float2(0.5)));
+        dir = camera_direction(float2(thread) + (pixel_jitter ? s.rng.next4().xy : float2(0.5)), float2(size));
         pos = to_bench(frame.camera_position.xyz);
     }
 };
@@ -138,7 +139,7 @@ float bench_extinction()
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void reference_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.samples.x, true);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, bench.samples.x, true);
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -400,7 +401,7 @@ float march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float 
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void approximation_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
     float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
@@ -635,7 +636,7 @@ static const uint POINT_CASCADE_BITS = 3;
 [require(spvGroupNonUniform, spvGroupNonUniformBallot, spvGroupNonUniformArithmetic)]
 void view_network_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
     float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
@@ -646,7 +647,7 @@ void view_network_main(uint3 thread: SV_DispatchThreadID)
     if (WaveIsFirstLane())
         InterlockedAdd(bench_point_count[0], wave_found, listed);
     uint first = WaveReadLaneFirst(listed) + WavePrefixSum(march.found);
-    uint pixel = ray.s.pixel.y * frame.frame.y + ray.s.pixel.x;
+    uint pixel = ray.s.pixel.y * bench.render.x + ray.s.pixel.x;
     for (uint k = 0; k < march.found; k++)
         bench_points[first + k] = uint4(asuint(march.points[k].xyz), pixel << POINT_CASCADE_BITS | uint(march.points[k].w));
     bench_pixel_points[3 * pixel] = uint4(asuint(march.radiance), asuint(march.transmittance));
@@ -718,7 +719,7 @@ void light_point<let MIPS : bool>(uint3 group, uint index)
     uint4 listed = bench_points[at];
     float3 pos = asfloat(listed.xyz);
     uint pixel = listed.w >> POINT_CASCADE_BITS;
-    float3 view = camera_direction(float2(pixel % frame.frame.y, pixel / frame.frame.y) + 0.5);
+    float3 view = camera_direction(float2(pixel % bench.render.x, pixel / bench.render.x) + 0.5, float2(bench.render.xy));
     Light light = Light();
     float3 radiance = 0.0;
     uint near = listed.w & ((1u << POINT_CASCADE_BITS) - 1);
@@ -752,11 +753,11 @@ void light_point<let MIPS : bool>(uint3 group, uint index)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void view_network_gather(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
     float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
-    uint pixel = ray.s.pixel.y * frame.frame.y + ray.s.pixel.x;
+    uint pixel = ray.s.pixel.y * bench.render.x + ray.s.pixel.x;
     uint4 marched = bench_pixel_points[3 * pixel];
     uint4 points = bench_pixel_points[3 * pixel + 1];
     float3 lit = 0.0;
@@ -776,7 +777,7 @@ void view_network_gather(uint3 thread: SV_DispatchThreadID)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void sphere_light_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.samples.y, false);
+    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
     if (!ray.s.valid)
         return;
     float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
@@ -797,7 +798,7 @@ static const float PREVIEW_DEPTH_MAX = 6.0;
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void preview_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, 0, false);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false);
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -836,7 +837,7 @@ bool swatch_at(uint2 pixel, uint count, out uint swatch)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void cascades_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, 0, false);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false);
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -903,7 +904,7 @@ float3 nearest_colour(float3 point, uint cascade, uint3 brick, bool parts)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void parts_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, 0, false);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false);
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -936,6 +937,27 @@ void parts_main(uint3 thread: SV_DispatchThreadID)
 static const float3 BRIGHTER_TINT = float3(1.0, 0.15, 0.1);
 static const float3 DARKER_TINT = float3(0.1, 0.35, 1.0);
 
+// The approximation's sum at the image's `pixel`, stretched bilinearly from its render
+// size. A texel with no weight is left out rather than weighed by zero, so that where
+// every pixel's centre lies on a texel's, as at the image's size, that texel is read
+// alone and as it is.
+float4 approximation_at(uint2 pixel)
+{
+    float2 size = float2(bench.render.xy);
+    float2 at = clamp((float2(pixel) + 0.5) * (size / float2(frame.frame.yz)) - 0.5, 0.0, size - 1.0);
+    uint2 low = uint2(at);
+    uint2 high = min(low + 1, bench.render.xy - 1);
+    float2 t = at - float2(low);
+    float4 bottom = stretch(bench_approximation[low], bench_approximation[uint2(high.x, low.y)], t.x);
+    float4 top = stretch(bench_approximation[uint2(low.x, high.y)], bench_approximation[high], t.x);
+    return stretch(bottom, top, t.y);
+}
+
+float4 stretch(float4 near, float4 far, float t)
+{
+    return t > 0.0 ? lerp(near, far, t) : near;
+}
+
 // Writes the view's mean into `accum`, scaled so that the display pass's division by
 // the frame count leaves it as it is.
 [shader("compute")]
@@ -946,7 +968,7 @@ void resolve_main(uint3 thread: SV_DispatchThreadID)
     if (!s.valid)
         return;
     float3 reference = bench.samples.x > 0 ? bench_reference[s.pixel].rgb / float(bench.samples.x) : float3(0.0);
-    float4 approximation = bench.samples.y > 0 ? bench_approximation[s.pixel] / float(bench.samples.y) : float4(0.0);
+    float4 approximation = bench.samples.y > 0 ? approximation_at(s.pixel) / float(bench.samples.y) : float4(0.0);
     float3 shown;
     switch (bench.options.x)
     {

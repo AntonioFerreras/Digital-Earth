@@ -76,7 +76,8 @@ blue_noise: gpu.Texture,
 atmosphere: MultipleScatteringLut,
 atmosphere_stale: bool,
 /// Null until the first frame sizes them.
-accumulations: ?Accumulations,
+reference_sums: ?ReferenceSums,
+approximation_sums: ?ApproximationSums,
 /// What the light was baked for.
 light_key: ?LightKey,
 device: gpu.Device,
@@ -201,28 +202,72 @@ pub const Run = struct {
     }
 };
 
-const Accumulations = struct {
+/// The reference's accumulation, at the image's size.
+const ReferenceSums = struct {
     size: [2]u32,
-    reference: gpu.Texture,
-    approximation: gpu.Texture,
+    sum: gpu.Texture,
+    samples: u32 = 0,
+
+    fn init(device: gpu.Device, size: [2]u32) gpu.Error!ReferenceSums {
+        return .{ .size = size, .sum = try initAccumulation(device, size, "cloud bench reference") };
+    }
+
+    fn deinit(sums: ReferenceSums) void {
+        sums.sum.deinit();
+    }
+};
+
+/// The approximation's accumulation, at its render size, and what the view network
+/// lists of its pixels.
+const ApproximationSums = struct {
+    size: [2]u32,
+    sum: gpu.Texture,
     /// The view network's points, its pixels' marches, and the points' count and
     /// groups (shaders/modes/cloud_bench.slang's `bench_points`, `bench_pixel_points`
     /// and `bench_point_count`).
     points: gpu.Buffer,
     pixel_points: gpu.Buffer,
     point_count: gpu.Buffer,
-    /// Samples in each.
-    reference_samples: u32 = 0,
-    approximation_samples: u32 = 0,
+    samples: u32 = 0,
 
-    fn deinit(accumulations: Accumulations) void {
-        accumulations.reference.deinit();
-        accumulations.approximation.deinit();
-        accumulations.points.deinit();
-        accumulations.pixel_points.deinit();
-        accumulations.point_count.deinit();
+    fn init(device: gpu.Device, size: [2]u32) gpu.Error!ApproximationSums {
+        const sum = try initAccumulation(device, size, "cloud bench approximation");
+        errdefer sum.deinit();
+        const pixels = @as(u64, size[0]) * size[1];
+        const points = try initListBuffer(device, pixels * scene.CloudBench.view_network_points_max, "cloud bench view network points");
+        errdefer points.deinit();
+        const pixel_points = try initListBuffer(device, 3 * pixels, "cloud bench view network pixels");
+        errdefer pixel_points.deinit();
+        const point_count = try gpu.Buffer.init(device, .{
+            .size = point_count_words * @sizeOf(u32),
+            .element_size = @sizeOf(u32),
+            .usage = .{ .shader_resource = true, .unordered_access = true, .indirect_arguments = true },
+            .memory = .device,
+            .label = "cloud bench view network point count",
+        }, std.mem.asBytes(&@as([point_count_words]u32, @splat(0))));
+        return .{ .size = size, .sum = sum, .points = points, .pixel_points = pixel_points, .point_count = point_count };
+    }
+
+    fn deinit(sums: ApproximationSums) void {
+        sums.sum.deinit();
+        sums.points.deinit();
+        sums.pixel_points.deinit();
+        sums.point_count.deinit();
     }
 };
+
+/// `held`, made anew at `size` where it is not already that size.
+fn sized(comptime Sums: type, device: gpu.Device, held: *?Sums, size: [2]u32) gpu.Error!*Sums {
+    if (held.*) |sums| {
+        if (std.mem.eql(u32, &sums.size, &size)) return &held.*.?;
+        // Frames in flight may still write them.
+        try device.waitIdle();
+        sums.deinit();
+        held.* = null;
+    }
+    held.* = try .init(device, size);
+    return &held.*.?;
+}
 
 /// The sky's light also depends on where it is taken.
 pub const LightKey = struct { sun_direction: [4]f32, media: [4]f32, centre: [4]f32 };
@@ -286,6 +331,7 @@ const Key = struct {
         key.frame.frame[0] = 0;
         key.bench.options[0] = 0;
         key.bench.march = @splat(0);
+        key.bench.render = @splat(0);
         return key;
     }
 };
@@ -422,7 +468,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .blue_noise = blue_noise,
         .atmosphere = atmosphere,
         .atmosphere_stale = true,
-        .accumulations = null,
+        .reference_sums = null,
+        .approximation_sums = null,
         .voxel_pixels = 0,
         .light_key = null,
         .device = device,
@@ -433,7 +480,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
 }
 
 pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
-    if (mode.accumulations) |accumulations| accumulations.deinit();
+    if (mode.approximation_sums) |sums| sums.deinit();
+    if (mode.reference_sums) |sums| sums.deinit();
     mode.laps.deinit();
     mode.blue_noise.deinit();
     mode.atmosphere.deinit();
@@ -476,16 +524,8 @@ pub fn record(
     const bench = &bench_frame.cloud_bench;
     bench.centre = clouds.centre();
     const size = frame.uniforms.frame[1..3].*;
-    if (mode.accumulations == null or !std.mem.eql(u32, &mode.accumulations.?.size, &size)) {
-        if (mode.accumulations) |previous| {
-            // Frames in flight may still write them.
-            try shared.device.waitIdle();
-            previous.deinit();
-            mode.accumulations = null;
-        }
-        mode.accumulations = try initAccumulations(shared.device, size);
-    }
-    const accumulations = &mode.accumulations.?;
+    const reference_sums = try sized(ReferenceSums, shared.device, &mode.reference_sums, size);
+    const approximation_sums = try sized(ApproximationSums, shared.device, &mode.approximation_sums, frame.cloud_bench.render[0..2].*);
     const laps = &mode.laps;
     try laps.begin(command_list);
 
@@ -506,7 +546,7 @@ pub fn record(
     }
     const key: Key = .init(&bench_frame, clouds);
     if (mode.reference_key == null or !std.meta.eql(mode.reference_key.?, key)) {
-        accumulations.reference_samples = 0;
+        reference_sums.samples = 0;
         mode.reference_key = key;
     }
 
@@ -517,7 +557,7 @@ pub fn record(
     };
     const restarted = mode.approximation_key == null or !std.meta.eql(mode.approximation_key.?, approximation_key);
     if (restarted) {
-        accumulations.approximation_samples = 0;
+        approximation_sums.samples = 0;
         mode.approximation_key = approximation_key;
     }
 
@@ -660,27 +700,28 @@ pub fn record(
     }
 
     if (referenced) {
-        bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
+        bench_frame.cloud_bench.samples = .{ reference_sums.samples, approximation_sums.samples, 0, 0 };
         try mode.dispatch(mode.reference, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, "reference");
-        accumulations.reference_samples += 1;
+        reference_sums.samples += 1;
     }
     if (view != .reference) {
-        bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
+        bench_frame.cloud_bench.samples = .{ reference_sums.samples, approximation_sums.samples, 0, 0 };
+        const render_groups = mode.kernel.kernel.groupCount(.{ approximation_sums.size[0], approximation_sums.size[1], 1 });
         // The sphere light stands in for the octaves, which one bounce has none of.
         const lit = if (flags.view_network) mode.view_network else if (flags.sphere_light and frame.cloud_bench.options[1] > 1) mode.sphere_light else mode.approximation;
-        try mode.dispatch(lit, command_list, shared, &bench_frame, pixel_groups);
+        try mode.dispatch(lit, command_list, shared, &bench_frame, render_groups);
         try laps.end(command_list, "march");
         if (flags.view_network) {
             try mode.dispatch(mode.view_network_point_groups, command_list, shared, &bench_frame, .{ 1, 1, 1 });
-            try run.dispatchIndirect(if (flags.narrow_mips) mode.view_network_points_mips else mode.view_network_points, accumulations.point_count, point_groups_offset);
+            try run.dispatchIndirect(if (flags.narrow_mips) mode.view_network_points_mips else mode.view_network_points, approximation_sums.point_count, point_groups_offset);
             try laps.end(command_list, "march: network");
-            try mode.dispatch(mode.view_network_gather, command_list, shared, &bench_frame, pixel_groups);
+            try mode.dispatch(mode.view_network_gather, command_list, shared, &bench_frame, render_groups);
             try laps.end(command_list, "march: gather");
         }
-        accumulations.approximation_samples += 1;
+        approximation_sums.samples += 1;
     }
-    bench_frame.cloud_bench.samples = .{ accumulations.reference_samples, accumulations.approximation_samples, 0, 0 };
+    bench_frame.cloud_bench.samples = .{ reference_sums.samples, approximation_sums.samples, 0, 0 };
     try mode.dispatch(.{ .mode_kernel = mode.kernel, .globals = mode.resolve_globals }, command_list, shared, &bench_frame, pixel_groups);
     try laps.end(command_list, "resolve");
 }
@@ -770,8 +811,10 @@ pub fn invalidate(mode: *CloudBench, scene_uniforms: *const uniforms.SceneUnifor
 
 /// Samples in the reference and the approximation, for display.
 pub fn sampleCounts(mode: *const CloudBench) [2]u32 {
-    const accumulations = mode.accumulations orelse return .{ 0, 0 };
-    return .{ accumulations.reference_samples, accumulations.approximation_samples };
+    return .{
+        if (mode.reference_sums) |sums| sums.samples else 0,
+        if (mode.approximation_sums) |sums| sums.samples else 0,
+    };
 }
 
 /// Dispatches `kernel` with the bench's globals it declares bound.
@@ -789,17 +832,18 @@ fn dispatch(
 
 /// The bench's globals that `kernel` declares, bound, in `buffer`.
 fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, buffer: *[binding_count_max]gpu.CommandList.Binding) []const gpu.CommandList.Binding {
-    const accumulations = &mode.accumulations.?;
+    const reference_sums = &mode.reference_sums.?;
+    const approximation_sums = &mode.approximation_sums.?;
     var bindings: std.ArrayList(gpu.CommandList.Binding) = .initBuffer(buffer);
     inline for (comptime std.enums.values(Global)) |global| {
         if (kernel.globals.bench.get(global)) |param| {
             const resource: gpu.CommandList.Binding.Resource = switch (global) {
                 .bench => .{ .data = std.mem.asBytes(&frame.cloud_bench) },
-                .bench_reference => .{ .texture = accumulations.reference },
-                .bench_approximation => .{ .texture = accumulations.approximation },
-                .bench_points => .{ .buffer = accumulations.points },
-                .bench_pixel_points => .{ .buffer = accumulations.pixel_points },
-                .bench_point_count => .{ .buffer = accumulations.point_count },
+                .bench_reference => .{ .texture = reference_sums.sum },
+                .bench_approximation => .{ .texture = approximation_sums.sum },
+                .bench_points => .{ .buffer = approximation_sums.points },
+                .bench_pixel_points => .{ .buffer = approximation_sums.pixel_points },
+                .bench_point_count => .{ .buffer = approximation_sums.point_count },
                 .bench_air, .bench_air_target => .{ .texture = mode.air },
                 .bench_sky, .bench_sky_target => .{ .texture = mode.sky },
                 .bench_sun, .bench_sun_target => .{ .texture = mode.sun },
@@ -832,26 +876,6 @@ fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
     var params: Params = undefined;
     inline for (comptime std.enums.values(Global)) |global| params.set(global, try kernel.paramOptional(@tagName(global)));
     return params;
-}
-
-fn initAccumulations(device: gpu.Device, size: [2]u32) gpu.Error!Accumulations {
-    const reference = try initAccumulation(device, size, "cloud bench reference");
-    errdefer reference.deinit();
-    const approximation = try initAccumulation(device, size, "cloud bench approximation");
-    errdefer approximation.deinit();
-    const pixels = @as(u64, size[0]) * size[1];
-    const points = try initListBuffer(device, pixels * scene.CloudBench.view_network_points_max, "cloud bench view network points");
-    errdefer points.deinit();
-    const pixel_points = try initListBuffer(device, 3 * pixels, "cloud bench view network pixels");
-    errdefer pixel_points.deinit();
-    const point_count = try gpu.Buffer.init(device, .{
-        .size = point_count_words * @sizeOf(u32),
-        .element_size = @sizeOf(u32),
-        .usage = .{ .shader_resource = true, .unordered_access = true, .indirect_arguments = true },
-        .memory = .device,
-        .label = "cloud bench view network point count",
-    }, std.mem.asBytes(&@as([point_count_words]u32, @splat(0))));
-    return .{ .size = size, .reference = reference, .approximation = approximation, .points = points, .pixel_points = pixel_points, .point_count = point_count };
 }
 
 /// `bench_point_count`'s words: the count, the groups, the count again.

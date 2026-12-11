@@ -213,7 +213,7 @@ void network_points(uint3 thread: SV_DispatchThreadID)
     for (uint attempt = 0; attempt < (grid ? 1 : ATTEMPTS) && travelled < 0.0; attempt++)
     {
         float2 pixel = grid ? (float2(index % network.grid.x, index / network.grid.x) + rng.next4().xy) / float2(network.grid.xy) : rng.next4().xy;
-        view = camera_direction(pixel * float2(frame.frame.yz));
+        view = camera_direction(pixel * float2(frame.frame.yz), float2(frame.frame.yz));
         travelled = brick_collision(camera, view, 0, collide ? extinction : transport, rng);
         pos = camera + travelled * view;
     }

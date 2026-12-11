@@ -32,9 +32,27 @@ FetchContent_Declare(dear_bindings
 
 FetchContent_MakeAvailable(slang_rhi imgui dear_bindings)
 
+# DLSS Super Resolution (src/dlss.cpp) through NVIDIA's NGX SDK, fetched here and never
+# committed: its licence keeps it out of this repository. NGX ships for Linux on x86_64.
+option(EN_DLSS "Build DLSS Super Resolution from NVIDIA's NGX SDK" ON)
+if(EN_DLSS AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"))
+    message(STATUS "DLSS left out: NGX has no ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} build")
+    set(EN_DLSS OFF)
+endif()
+if(EN_DLSS)
+    # The SDK has no CMake project; SOURCE_SUBDIR keeps FetchContent from looking for one.
+    FetchContent_Declare(dlss_sdk
+        URL https://github.com/NVIDIA/DLSS/archive/refs/tags/v310.9.16.tar.gz
+        URL_HASH SHA256=f0de83ec7045778bc9ed456229379caaae8bc81ae3b0d5fd8ec9645c71df489d
+        SOURCE_SUBDIR none)
+    FetchContent_MakeAvailable(dlss_sdk)
+    set(DLSS_SDK_LIB ${dlss_sdk_SOURCE_DIR}/lib/Linux_x86_64)
+endif()
+
 find_package(SDL3 REQUIRED CONFIG)
 
 add_library(earth_native SHARED
+    src/dlss.cpp
     src/gpu.cpp
     src/ui.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -54,6 +72,12 @@ target_compile_definitions(earth_native PRIVATE EN_BUILDING
     "CIMGUI_API=extern \"C\" __attribute__((visibility(\"default\")))"
     "CIMGUI_IMPL_API=extern \"C\" __attribute__((visibility(\"default\")))")
 target_link_libraries(earth_native PRIVATE slang-rhi SDL3::SDL3)
+if(EN_DLSS)
+    target_compile_definitions(earth_native PRIVATE EN_DLSS)
+    target_include_directories(earth_native PRIVATE ${dlss_sdk_SOURCE_DIR}/include)
+    target_link_libraries(earth_native PRIVATE slang-rhi-vulkan-headers
+        ${DLSS_SDK_LIB}/libnvsdk_ngx.a ${CMAKE_DL_LIBS})
+endif()
 set_target_properties(earth_native PROPERTIES BUILD_RPATH_USE_ORIGIN ON INSTALL_RPATH "$ORIGIN")
 # Hidden visibility misses libstdc++ template instantiations; the version script is exact.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -78,11 +102,19 @@ install(DIRECTORY ${SLANG_RHI_SLANG_BINARY_DIR}/lib/ DESTINATION lib
     PATTERN "libslang-rt*" PATTERN "slang-standard-module-*"
     PATTERN "cmake" EXCLUDE PATTERN "pkgconfig" EXCLUDE)
 install(PROGRAMS ${SLANG_RHI_SLANG_BINARY_DIR}/bin/slangc DESTINATION bin)
+# NGX loads its Super Resolution library from beside this one (dlss.cpp), in the build tree
+# as in the install.
+if(EN_DLSS)
+    set(DLSS_FEATURE ${DLSS_SDK_LIB}/rel/libnvidia-ngx-dlss.so.310.9.16)
+    add_custom_command(TARGET earth_native POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DLSS_FEATURE} $<TARGET_FILE_DIR:earth_native>)
+    install(FILES ${DLSS_FEATURE} DESTINATION lib)
+endif()
 
 option(EN_BUILD_TESTS "Build the C tests of earth_native (run with ctest)" OFF)
 if(EN_BUILD_TESTS)
     enable_testing()
-    foreach(name gpu surface)
+    foreach(name gpu surface dlss)
         add_executable(test_${name} tests/test_${name}.c)
         target_link_libraries(test_${name} PRIVATE earth_native SDL3::SDL3 m)
         # The prebuilt Slang needs a newer glibc than the conda sysroot; the host's resolves it.

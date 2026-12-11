@@ -21,7 +21,16 @@ pub const Options = struct {
     shader_search_paths: []const [*:0]const u8,
     /// Persistent shader cache directory; null disables the cache.
     shader_cache_path: ?[*:0]const u8,
+    /// Asks for DLSS Super Resolution, which takes Vulkan on an NVIDIA adapter: the first
+    /// NVIDIA one where EARTH_GPU names none. `dlss` says whether it started.
+    dlss: bool,
 };
+
+pub const DlssQuality = enum(c.en_dlss_quality) { dlaa, quality, balanced, performance, ultra_performance };
+
+comptime {
+    gpu.assertMirrorsC(DlssQuality, "EN_DLSS_");
+}
 
 /// Release with `deinit` after every object created from the device.
 pub fn init(options: Options) gpu.Error!Device {
@@ -31,6 +40,7 @@ pub fn init(options: Options) gpu.Error!Device {
         .shader_search_paths = @ptrCast(options.shader_search_paths.ptr),
         .shader_search_path_count = @intCast(options.shader_search_paths.len),
         .shader_cache_path = options.shader_cache_path,
+        .enable_dlss = @intFromBool(options.dlss),
     };
     var handle: ?*c.en_device = null;
     try gpu.check(c.en_device_create(&desc, &handle), "en_device_create");
@@ -45,6 +55,20 @@ pub fn info(device: Device) c.en_device_info {
     var result: c.en_device_info = .{};
     c.en_device_get_info(device.handle, &result);
     return result;
+}
+
+/// Whether the device runs DLSS Super Resolution, and why not.
+pub fn dlss(device: Device) c.en_dlss_info {
+    var result: c.en_dlss_info = .{};
+    c.en_dlss_get_info(device.handle, &result);
+    return result;
+}
+
+/// The render size DLSS takes for `quality` at a display of `display` pixels.
+pub fn dlssRenderSize(device: Device, quality: DlssQuality, display: [2]u32) gpu.Error![2]u32 {
+    var size: [2]u32 = undefined;
+    try gpu.check(c.en_dlss_render_size(device.handle, @backingInt(quality), display[0], display[1], &size[0], &size[1]), "en_dlss_render_size");
+    return size;
 }
 
 /// Blocks until all submitted work has finished.

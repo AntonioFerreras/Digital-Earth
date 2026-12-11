@@ -330,6 +330,9 @@ public struct CloudBenchUniforms {
     // billows' trough to crest, not a cloud of the recipe's size's; z: the share of
     // tower spheres the wisps push; w: the most of their push such a sphere takes.
     public float4 cumulus_density;
+    // xy: the approximation's size in pixels, the image's (`FrameUniforms.frame.yz`)
+    // times the render scale; zw: unused.
+    public uint4 render;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).

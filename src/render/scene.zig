@@ -119,6 +119,10 @@ pub const CloudScattering = struct {
 /// them.
 pub const CloudBench = struct {
     view: View = .split,
+    /// The approximation's pixels along each axis per pixel of the image: it marches
+    /// at the image's size times this and is stretched to it bilinearly. The reference
+    /// keeps the image's size.
+    render_scale: f64 = 1,
     /// Per metre at unit density; the default is a real cumulus's, whose droplets
     /// leave a mean free path of about ten metres.
     extinction: f64 = 0.1,
@@ -812,7 +816,7 @@ pub const CloudBench = struct {
 
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
-    pub fn benchUniforms(bench: CloudBench, single_scattering: bool) uniforms.CloudBenchUniforms {
+    pub fn benchUniforms(bench: CloudBench, single_scattering: bool, image: [2]u32) uniforms.CloudBenchUniforms {
         const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_traced or bench.sun_depth_read != .walk, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_sun_lattice = !bench.sun_traced and bench.view_network_narrow_sun == .lattice, .sun_lattice = !bench.sun_traced and bench.light == .view_network and bench.sun_depth_read == .lattice, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .narrow_mips = bench.view_network_mip_taps, .sun_trace = bench.sun_traced };
         return .{
             .medium = .{ @floatCast(if (bench.sky_side > 0 and bench.sky_shapes == .cumulus) Cumulus.extinctionMax(bench.cumulus_dilution_radii) else bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
@@ -855,7 +859,15 @@ pub const CloudBench = struct {
             .cumulus_girths = .{ @floatCast(bench.cumulus_pulse_girth), @floatCast(bench.cumulus_pulse_balls), @floatCast(bench.cumulus_pulse_rise), 0 },
             .cumulus_density = .{ @floatFromInt(@backingInt(bench.cumulus_density_fade)), @floatFromInt(@intFromBool(bench.cumulus_fringe == .sphere)), @floatCast(bench.cumulus_wisped_spheres), @floatCast(bench.cumulus_wisped_spheres_max_amount) },
             .cumulus_shreds = .{ @floatCast(bench.cumulus_fractus_lift), @floatCast(bench.cumulus_fractus_core), @floatCast(bench.cumulus_fractus_stretch), @floatCast(bench.cumulus_fractus_wisps) },
+            .render = bench.renderSize(image) ++ [2]u32{ 0, 0 },
         };
+    }
+
+    /// The approximation's size for an image of `image` pixels, a pixel at least.
+    pub fn renderSize(bench: CloudBench, image: [2]u32) [2]u32 {
+        var size: [2]u32 = undefined;
+        for (&size, image) |*axis, whole| axis.* = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(whole)) * bench.render_scale))));
+        return size;
     }
 };
 

@@ -107,6 +107,7 @@ pub const CloudBenchUniforms = extern struct {
     cumulus_pulses: [4]f32,
     cumulus_girths: [4]f32,
     cumulus_density: [4]f32,
+    render: [4]u32,
 };
 
 pub const SpherePoolUniforms = extern struct {

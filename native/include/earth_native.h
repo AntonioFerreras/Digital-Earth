@@ -71,6 +71,10 @@ typedef struct en_device_desc {
     uint32_t shader_search_path_count;
     /* Directory for the persistent shader cache; NULL disables it. */
     const char *shader_cache_path;
+    /* Nonzero asks for DLSS Super Resolution, which takes Vulkan on an NVIDIA adapter; with
+     * no adapter named by EARTH_GPU, the first NVIDIA one is used. en_dlss_get_info says
+     * whether it started, and why not. */
+    uint32_t enable_dlss;
 } en_device_desc;
 
 typedef struct en_device_info {
@@ -349,6 +353,30 @@ EN_API en_status en_surface_configure(en_surface *surface, uint32_t width, uint3
  * one was begun, and presents. Returns EN_ERR_SURFACE_OUT_OF_DATE when the surface
  * must be reconfigured. */
 EN_API en_status en_present(en_device *device, en_surface *surface, en_texture *image);
+
+/* ---------------------------------------------------------------- dlss */
+
+typedef enum en_dlss_quality {
+    EN_DLSS_DLAA = 0,
+    EN_DLSS_QUALITY = 1,
+    EN_DLSS_BALANCED = 2,
+    EN_DLSS_PERFORMANCE = 3,
+    EN_DLSS_ULTRA_PERFORMANCE = 4,
+} en_dlss_quality;
+
+typedef struct en_dlss_info {
+    /* Nonzero when the device can run DLSS Super Resolution. */
+    uint32_t available;
+    /* Otherwise, why not. */
+    char reason[256];
+} en_dlss_info;
+
+EN_API void en_dlss_get_info(const en_device *device, en_dlss_info *out);
+/* The render size DLSS takes for `quality` at a display of display_width x
+ * display_height. EN_ERR_UNSUPPORTED where DLSS is not available. */
+EN_API en_status en_dlss_render_size(const en_device *device, en_dlss_quality quality,
+                                     uint32_t display_width, uint32_t display_height,
+                                     uint32_t *out_width, uint32_t *out_height);
 
 /* ---------------------------------------------------------------- ui */
 

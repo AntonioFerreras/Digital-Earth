@@ -354,7 +354,7 @@ pub fn render(renderer: *Renderer, view: View, tone: Post.Tone) Post.RecordError
     const frame: Frame = .{
         .uniforms = frame_uniforms,
         .scene = renderer.sceneUniforms(),
-        .cloud_bench = renderer.cloud_bench.benchUniforms(renderer.single_scattering),
+        .cloud_bench = renderer.cloud_bench.benchUniforms(renderer.single_scattering, renderer.size()),
         .cloud_volumes = renderer.cloud_bench.volumes,
         .accum = renderer.accum,
     };

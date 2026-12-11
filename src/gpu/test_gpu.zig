@@ -12,6 +12,7 @@ pub fn createTestDevice() !gpu.Device {
         // Tests run with the build root as the working directory.
         .shader_search_paths = &.{"shaders"},
         .shader_cache_path = null,
+        .dlss = false,
     }) catch |err| switch (err) {
         error.Unsupported => error.SkipZigTest,
         else => err,
