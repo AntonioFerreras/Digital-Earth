@@ -569,7 +569,7 @@ pub fn record(
     mode.bricks.follow(toBench(bench, frame.uniforms.camera_position), frame.uniforms.sun_direction[0..3].*, seen, if (flags.bricks_kept) @as(u32, 1) << flags.bricks_slabs_log2 else null);
     mode.voxel_pixels = mode.bricks.voxelPixels(seen, half_height, frame.uniforms.frame[2]);
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
-    try mode.spheres.make(run);
+    try mode.spheres.make(run, @as(u32, 1) << flags.spheres_rounds_log2);
     try mode.bricks.build(run, mode.spheres.poolThreads(), cumulus);
     const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
     const referenced = view == .reference or view == .split or view == .@"error";

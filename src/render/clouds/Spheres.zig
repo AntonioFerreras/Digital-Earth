@@ -1,8 +1,8 @@
-//! The clouds' spheres on the GPU (shaders/clouds/sphere_pool.slang), made anew each
-//! frame from the clouds' records alone, the host's or those of a sky that the GPU
-//! places about the camera: shaders/modes/cloud_spheres.slang grows every cloud's
-//! spheres into its block of the pool, then measures where each one's billows may put
-//! its surface. Nothing of a frame's spheres outlives it.
+//! The clouds' spheres on the GPU (shaders/clouds/sphere_pool.slang), made from the
+//! clouds' records alone, the host's or those of a sky that the GPU places about the
+//! camera: shaders/modes/cloud_spheres.slang grows a cloud's spheres into its block of
+//! the pool and measures where each one's billows may put its surface. The host's
+//! clouds grow every frame; a sky's in rounds, and whenever their records change.
 
 const Spheres = @This();
 
@@ -24,14 +24,16 @@ bands: gpu.Buffer,
 parts: gpu.Buffer,
 towers: gpu.Buffer,
 profiles: gpu.Buffer,
+grows: gpu.Buffer,
 place_clouds: CloudBench.Kernel,
 grow: CloudBench.Kernel,
-measure_bands: CloudBench.Kernel,
 /// The host's records the GPU holds, `shared.counts[0]` of them: the config's
 /// clouds, never a sky's.
 placed: [scene.CloudBench.volume_count]Record,
 /// The clouds the pool has blocks for.
 clouds_room: u32,
+/// The frames made so far, whose count picks a sky's round.
+frames: u32,
 
 /// The clouds the pool has blocks for at most.
 pub const clouds_max = 96 * 96;
@@ -39,13 +41,6 @@ pub const clouds_max = 96 * 96;
 pub const cloud_spheres_max = 256;
 /// THREAD_ROW there.
 const thread_row = 1 << 16;
-/// BAND_PROBES in shaders/modes/cloud_spheres.slang: `measure_bands` runs a group to a
-/// sphere, a thread to each probe, and a row of threads holds whole groups.
-const band_probes = 32;
-
-comptime {
-    assert(thread_row % band_probes == 0);
-}
 
 /// CloudRecord in shaders/clouds/cloud_record.slang.
 pub const Record = extern struct {
@@ -76,6 +71,7 @@ pub const Global = enum {
     sphere_towers_target,
     cloud_profiles,
     cloud_profiles_target,
+    cloud_grows_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -115,13 +111,19 @@ pub fn init(device: gpu.Device, clouds_room: u32) gpu.Kernel.LayoutError!Spheres
     errdefer towers.deinit();
     const profiles = try initBuffer(device, clouds_room, [4]f32, "cloud profiles");
     errdefer profiles.deinit();
+    const grows: gpu.Buffer = try .init(device, .{
+        .size = clouds_room * @sizeOf(u32),
+        .element_size = @sizeOf(u32),
+        .usage = .{ .shader_resource = true, .unordered_access = true, .copy_destination = true },
+        .memory = .device,
+        .label = "cloud grows",
+    }, null);
+    errdefer grows.deinit();
     const place_clouds: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "place_clouds", &.{});
     errdefer place_clouds.deinit();
     const grow: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "grow", &.{});
-    errdefer grow.deinit();
-    const measure_bands: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "measure_bands", &.{});
     return .{
-        .shared = .{ .counts = @splat(0), .sky = @splat(0), .drift = @splat(0), .far = @splat(0), .cover = @splat(0), .sizes = @splat(0), .footprint = @splat(0), .classes = @splat(@splat(0)), .water = @splat(0), .droplets = @splat(0) },
+        .shared = .{ .counts = @splat(0), .sky = @splat(0), .drift = @splat(0), .far = @splat(0), .cover = @splat(0), .sizes = @splat(0), .footprint = @splat(0), .classes = @splat(@splat(0)), .water = @splat(0), .droplets = @splat(0), .grow = @splat(0) },
         .records = records,
         .spheres = spheres,
         .parents = parents,
@@ -131,11 +133,12 @@ pub fn init(device: gpu.Device, clouds_room: u32) gpu.Kernel.LayoutError!Spheres
         .parts = parts,
         .towers = towers,
         .profiles = profiles,
+        .grows = grows,
         .place_clouds = place_clouds,
         .grow = grow,
-        .measure_bands = measure_bands,
         .placed = undefined,
         .clouds_room = clouds_room,
+        .frames = 0,
     };
 }
 
@@ -150,9 +153,9 @@ fn initBuffer(device: gpu.Device, count: u64, comptime Element: type, label: [*:
 }
 
 pub fn deinit(spheres: Spheres) void {
-    spheres.measure_bands.deinit();
     spheres.grow.deinit();
     spheres.place_clouds.deinit();
+    spheres.grows.deinit();
     spheres.profiles.deinit();
     spheres.towers.deinit();
     spheres.parts.deinit();
@@ -226,7 +229,11 @@ pub fn place(spheres: *Spheres, device: gpu.Device, records: []const Record) gpu
     if (held.len > 0 and std.mem.eql(u8, std.mem.sliceAsBytes(held), std.mem.sliceAsBytes(records))) return;
     // Frames in flight may still read what the upload replaces.
     try device.waitIdle();
-    if (records.len > 0) try spheres.records.upload(device, 0, std.mem.sliceAsBytes(records));
+    if (records.len > 0) {
+        try spheres.records.upload(device, 0, std.mem.sliceAsBytes(records));
+        const every: [scene.CloudBench.volume_count]u32 = @splat(1);
+        try spheres.grows.upload(device, 0, std.mem.sliceAsBytes(every[0..records.len]));
+    }
     @memcpy(spheres.placed[0..records.len], records);
     spheres.shared.counts[0] = @intCast(records.len);
 }
@@ -242,10 +249,14 @@ pub fn rows(elements: u64) [3]u32 {
     return .{ @intCast(@min(elements, thread_row)), @intCast(@max(std.math.divCeil(u64, elements, thread_row) catch unreachable, 1)), 1 };
 }
 
-/// Grows every cloud's spheres and measures their billows' bands.
-pub fn make(spheres: *const Spheres, run: CloudBench.Run) gpu.Error!void {
+/// Grows the spheres of the clouds that grow this frame, a sky's in `rounds`, with
+/// their billows' bands.
+pub fn make(spheres: *Spheres, run: CloudBench.Run, rounds: u32) gpu.Error!void {
+    assert(std.math.isPowerOfTwo(rounds));
     const clouds = spheres.shared.counts[0];
     if (clouds == 0) return;
+    spheres.shared.grow = .{ spheres.frames & (rounds - 1), rounds, 0, 0 };
+    spheres.frames +%= 1;
     if (spheres.shared.counts[2] > 0) {
         try run.dispatch(spheres.place_clouds, spheres.place_clouds.groups(.{ clouds, 1, 1 }));
         try run.lap("spheres: place");
@@ -253,8 +264,6 @@ pub fn make(spheres: *const Spheres, run: CloudBench.Run) gpu.Error!void {
     // A group of threads to a cloud.
     try run.dispatch(spheres.grow, .{ clouds, 1, 1 });
     try run.lap("spheres: grow");
-    try run.dispatch(spheres.measure_bands, spheres.measure_bands.groups(rows(@as(u64, spheres.poolThreads()) * band_probes)));
-    try run.lap("spheres: bands");
 }
 
 /// What `global` binds.
@@ -270,5 +279,6 @@ pub fn resource(spheres: *const Spheres, global: Global) gpu.CommandList.Binding
         .sphere_parts, .sphere_parts_target => .{ .buffer = spheres.parts },
         .sphere_towers, .sphere_towers_target => .{ .buffer = spheres.towers },
         .cloud_profiles, .cloud_profiles_target => .{ .buffer = spheres.profiles },
+        .cloud_grows_target => .{ .buffer = spheres.grows },
     };
 }

@@ -68,7 +68,10 @@ pub const CloudBenchFlags = packed struct(u32) {
     view_average: bool = false,
     narrow_mips: bool = false,
     sun_trace: bool = false,
-    _: u7 = 0,
+    /// Read by the host alone: a sky's clouds grow their spheres in
+    /// `1 << spheres_rounds_log2` rounds (clouds/Spheres.zig).
+    spheres_rounds_log2: u3 = 0,
+    _: u4 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -120,6 +123,7 @@ pub const SpherePoolUniforms = extern struct {
     classes: [9][4]f32,
     water: [4]f32,
     droplets: [4]f32,
+    grow: [4]u32,
 };
 
 /// BILLOW_SCALES.

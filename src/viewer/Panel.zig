@@ -448,7 +448,8 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
     enumCombo(scene.CloudBench.Light, "cloud light", &bench.light);
     enumCombo(scene.CloudBench.CascadesAbout, "cascades about", &bench.cascades_about);
     enumCombo(scene.CloudBench.BricksFill, "bricks fill", &bench.bricks_fill);
-    if (bench.bricks_fill == .slabs) enumCombo(scene.CloudBench.BricksSlabs, "bricks slabs", &bench.bricks_slabs);
+    if (bench.bricks_fill == .slabs) enumCombo(scene.CloudBench.Rounds, "bricks slabs", &bench.bricks_slabs);
+    enumCombo(scene.CloudBench.Rounds, "spheres rounds", &bench.spheres_rounds);
     _ = c.ImGui_Checkbox("sun from one trace per cascade", &bench.sun_traced);
     if (bench.light != .octaves and !bench.sun_traced) enumCombo(scene.CloudBench.SunDepthRead, "sun depth read from", &bench.sun_depth_read);
     if (bench.light == .view_network) {

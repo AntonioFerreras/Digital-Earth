@@ -149,14 +149,17 @@ public float sphere_wisp(uint index)
     return hash_unit(drawn.z) < bench.cumulus_density.z ? bench.cumulus_density.w * hash_unit(drawn.w) : 0.0;
 }
 
-// The band of the pool's sphere `index` widened by as far as its cloud's wisps push
-// its edge in and out and the flow carries it, which the bricks and the spheres'
-// lists hold: the flow leaves alone what lies deeper than it reaches. The band itself
-// also holds the billows and shapes the sphere light, which the wisps leave alone.
-public float2 wisped_band(uint index)
+// The band of the pool's sphere `index` widened by as far as the wisps push its edge in
+// and out, their noise spanning `noise` (`billow_scales.wisps.xy` at most) scaled by
+// `pushed` (`sphere_wisps_move` at most), and the flow carries it, which the bricks
+// and the spheres' lists hold: the flow leaves alone what lies deeper than it
+// reaches. The band itself also holds the billows and shapes the sphere light, which
+// the wisps leave alone. A sphere that takes wisps of its own lends them as far as
+// its whole push reaches (modes/cloud_bricks.slang's `spheres_wisp`).
+public float2 wisped_band(uint index, float pushed, float2 noise)
 {
-    float pushed = sky_cumulus() ? max(sphere_wisps_move(index, sphere_parts[index]), wisps_move() * sphere_wisp(index)) : 0.0;
-    float2 band = sphere_bands[index] + pushed * billow_scales.wisps.xy;
+    float2 own = wisps_move() * sphere_wisp(index) * billow_scales.wisps.xy;
+    float2 band = sphere_bands[index] + float2(min(pushed * noise.x, own.x), max(pushed * noise.y, own.y));
     float carried = advection_reach();
     return carried > 0.0 ? float2(min(band.x, -bench.advection_edges.x), band.y + carried) : band;
 }
@@ -195,6 +198,17 @@ public int2 sky_tile(float2 xz)
     return int2(floor((xz - pool.drift.xy) / pool.sky.x));
 }
 
+// The pool's block of the cloud of the sky's `tile`: its place on the grid modulo the
+// square's side, which it keeps while it lies in the square about the camera.
+public uint sky_block(int2 tile)
+{
+    uint side = pool.counts.z;
+    // Remainders of unsigned values alone: a negative tile's counted from -1 down.
+    uint2 from_zero = uint2(select(tile < 0, -1 - tile, tile)) % side;
+    uint2 wrapped = select(tile < 0, side - 1 - from_zero, from_zero);
+    return wrapped.x + side * wrapped.y;
+}
+
 // In xyz the direction out of the cloud through `pos`, as far as the clouds' boxes
 // tell, and in w how far along it that cloud's box may reach: from the middle of the
 // box `pos` lies deepest in by the box's own size, among the clouds of its tile of the
@@ -203,7 +217,8 @@ public int2 sky_tile(float2 xz)
 public float4 cloud_outwards(float3 pos, float3 camera)
 {
     int side = int(pool.counts.z);
-    int2 tile = sky_tile(pos.xz) - sky_tile(camera.xz) + side / 2;
+    int2 low = sky_tile(camera.xz) - side / 2;
+    int2 tile = sky_tile(pos.xz);
     int reach = int(pool.sky.w);
     uint span = uint(2 * reach + 1);
     uint candidates = side > 0 ? span * span : pool.counts.x;
@@ -215,9 +230,9 @@ public float4 cloud_outwards(float3 pos, float3 camera)
         if (side > 0)
         {
             int2 at = tile + int2(k % span, k / span) - reach;
-            if (any(at < 0 || at >= side))
+            if (any(at < low || at >= low + side))
                 continue;
-            cloud = uint(at.x + side * at.y);
+            cloud = sky_block(at);
         }
         float4 box = cloud_boxes[cloud];
         float depth = distance(pos, box.xyz) / box.w;

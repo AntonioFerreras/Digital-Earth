@@ -89,6 +89,14 @@ uint3 brick_place(uint index)
     return uint3(index % side, index / side % side, index / (side * side) % side);
 }
 
+// The frame's slab of `cascade` in x, of the y it has: a cascade past the first, kept,
+// twice as many as the first, as many as its rows of groups at most.
+uint2 cascade_slab(uint cascade)
+{
+    uint count = min(bricks.refresh.w << (bricks.refresh.x != 0 ? min(cascade, 1u) : 0u), bricks.size.x / GROUP_BRICKS);
+    return uint2(bricks.refresh.z & (count - 1), count);
+}
+
 // Whether the frame makes the brick at `brick` of `cascade` anew: every brick of a
 // cascade it makes whole, those its box moved onto, and those of the frame's slab
 // (`bricks.refresh`).
@@ -100,7 +108,33 @@ bool brick_made(uint cascade, int3 brick)
         return true;
     // Corners lie on whole bricks of their cascade.
     uint along = uint(int(round(bricks.corners[cascade].z / brick_edge(cascade))) + brick.z) & (bricks.size.x - 1);
-    return along >= bricks.refresh.z && along < bricks.refresh.w;
+    uint2 slab = cascade_slab(cascade);
+    return ((along / GROUP_BRICKS) & (slab.y - 1)) == slab.x;
+}
+
+// The rows along z of `cascade`'s box that the frame may make: a group's rows from row
+// `x` on, again every `y` rows; of a cascade whose box stayed, its slab's, else all.
+int2 made_rows(uint cascade)
+{
+    int4 shift = bricks.shifts[cascade];
+    if (shift.w != 0 || any(shift.xyz != 0))
+        return int2(0, GROUP_BRICKS);
+    int along = int(round(bricks.corners[cascade].z / brick_edge(cascade)));
+    int2 slab = int2(cascade_slab(cascade));
+    int group = (slab.x - along / int(GROUP_BRICKS)) & (slab.y - 1);
+    return int2(group, slab.y) * int(GROUP_BRICKS);
+}
+
+// How many of the rows `made` gives lie below row `z`, from 0 on.
+int made_below(int2 made, int z)
+{
+    return z / made.y * int(GROUP_BRICKS) + clamp(z % made.y - made.x, 0, int(GROUP_BRICKS));
+}
+
+// The `index`-th of the rows `made` gives.
+int made_row(int2 made, int index)
+{
+    return index / int(GROUP_BRICKS) * made.y + made.x + index % int(GROUP_BRICKS);
 }
 
 void give_up(uint slot)
@@ -251,7 +285,7 @@ void sphere_cells<P : ICellPass>(uint index)
     if (!sphere_grown(index))
         return;
     float4 sphere = cloud_spheres[index];
-    float2 band = wisped_band(index);
+    float2 band = wisped_band(index, sphere_wisps_move(index, sphere_parts[index]), billow_scales.wisps.xy);
     for (uint cascade = 0; cascade < bricks.size.y; cascade++)
     {
         float reach = list_reach(sphere, band, brick_edge(cascade));
@@ -347,14 +381,14 @@ void fill_lists(uint3 thread: SV_DispatchThreadID)
 }
 
 // A sphere's bricks in a cascade that the frame makes: a box from `low`, `extent`
-// across in x and y, along z the runs of it the frame makes, which the sphere reaches
-// where a brick lies within `outer` of `centre`, from the cascade's corner, and holds
-// whole within `inner`.
+// across in x and y, along z the rows of it the frame makes, from `rows.x` up to
+// `rows.y` of those `made_rows` gives, which the sphere reaches where a brick lies
+// within `outer` of `centre`, from the cascade's corner, and holds whole within `inner`.
 struct SphereBox
 {
     int3 low;
     int2 extent;
-    int2 runs[2];
+    int2 rows;
     float3 centre;
     float outer;
     float inner;
@@ -371,29 +405,15 @@ struct SphereBox
         low = max(int3(floor((centre - outer) / edge)), 0);
         int3 high = min(int3(floor((centre + outer) / edge)) + 1, side);
         extent = high.xy - low.xy;
-        runs = { int2(low.z, high.z), int2(0, 0) };
+        int2 made = made_rows(cascade);
+        rows = int2(made_below(made, low.z), made_below(made, high.z));
         if (any(high <= low) || all(low >= covered_low && high <= covered_high))
-        {
-            runs[0] = 0;
-            return;
-        }
-        // Of a cascade whose box stayed, only its slab is made: the bricks along z
-        // from where its place in the bench frame starts the slab, wrapping past the
-        // box's side to its start.
-        int4 shift = bricks.shifts[cascade];
-        if (shift.w == 0 && all(shift.xyz == 0))
-        {
-            int along = int(round(corner.z / edge));
-            int first = (int(bricks.refresh.z) - along) & (side - 1);
-            int last = first + int(bricks.refresh.w - bricks.refresh.z);
-            runs[0] = int2(max(low.z, first), min(high.z, last));
-            runs[1] = int2(max(low.z, first - side), min(high.z, last - side));
-        }
+            rows = 0;
     }
 
-    uint run_bricks(uint run)
+    uint bricks_made()
     {
-        return uint(extent.x * extent.y * max(runs[run].y - runs[run].x, 0));
+        return uint(extent.x * extent.y * max(rows.y - rows.x, 0));
     }
 
     // The box as lane `lane` of the wave holds it.
@@ -402,8 +422,7 @@ struct SphereBox
         SphereBox box = this;
         box.low = WaveReadLaneAt(low, lane);
         box.extent = WaveReadLaneAt(extent, lane);
-        box.runs[0] = WaveReadLaneAt(runs[0], lane);
-        box.runs[1] = WaveReadLaneAt(runs[1], lane);
+        box.rows = WaveReadLaneAt(rows, lane);
         box.centre = WaveReadLaneAt(centre, lane);
         box.outer = WaveReadLaneAt(outer, lane);
         box.inner = WaveReadLaneAt(inner, lane);
@@ -412,15 +431,13 @@ struct SphereBox
 
     // Marks every `stride`-th of the bricks of `cascade` the sphere reaches from the
     // `first`-th, but those `covered`, and widens `rows` to theirs.
-    void mark(uint cascade, uint first, uint stride, int3 covered_low, int3 covered_high, inout int2 rows)
+    void mark(uint cascade, uint first, uint stride, int3 covered_low, int3 covered_high, inout int2 rows_marked)
     {
         float edge = brick_edge(cascade);
-        uint before = run_bricks(0);
-        for (uint k = first; k < before + run_bricks(1); k += stride)
+        int2 made = made_rows(cascade);
+        for (uint at = first; at < bricks_made(); at += stride)
         {
-            uint run = k < before ? 0 : 1;
-            uint at = k - (k < before ? 0 : before);
-            int3 brick = int3(low.xy, runs[run].x) + int3(at % uint(extent.x), at / uint(extent.x) % uint(extent.y), at / uint(extent.x * extent.y));
+            int3 brick = int3(low.xy + int2(at % uint(extent.x), at / uint(extent.x) % uint(extent.y)), made_row(made, rows.x + int(at / uint(extent.x * extent.y))));
             if (all(brick >= covered_low && brick < covered_high) || !brick_made(cascade, brick))
                 continue;
             // The brick's corners from the sphere's centre.
@@ -431,7 +448,7 @@ struct SphereBox
             // A cumulus's density varies within its spheres, so its bricks all have voxels.
             bool solid = !sky_cumulus() && length(max(abs(from), abs(to))) < inner;
             mark_brick(brick_index(cascade, uint3(brick)), group_index(cascade, uint3(brick) / GROUP_BRICKS), solid);
-            rows = int2(min(rows.x, brick.y), max(rows.y, brick.y + 1));
+            rows_marked = int2(min(rows_marked.x, brick.y), max(rows_marked.y, brick.y + 1));
         }
     }
 };
@@ -447,7 +464,7 @@ void sphere_bricks(uint index)
 {
     bool grown = sphere_grown(index);
     float4 sphere = grown ? cloud_spheres[index] : float4(0.0);
-    float2 band = grown ? wisped_band(index) : float2(0.0);
+    float2 band = grown ? wisped_band(index, sphere_wisps_move(index, sphere_parts[index]), billow_scales.wisps.xy) : float2(0.0);
     for (uint cascade = 0; cascade < bricks.size.y; cascade++)
     {
         int3 covered_low;
@@ -455,9 +472,9 @@ void sphere_bricks(uint index)
         left_out(cascade, covered_low, covered_high);
         SphereBox box = SphereBox(sphere, band, cascade, covered_low, covered_high);
         if (!grown)
-            box.runs = { int2(0, 0), int2(0, 0) };
+            box.rows = 0;
         int2 rows = int2(int(bricks.size.x), 0);
-        bool shared = box.run_bricks(0) + box.run_bricks(1) > BOX_SHARED;
+        bool shared = box.bricks_made() > BOX_SHARED;
         if (!shared)
             box.mark(cascade, 0, 1, covered_low, covered_high, rows);
         uint4 sharing = WaveActiveBallot(shared);
@@ -640,36 +657,118 @@ static const uint REACHING_MAX = 1024;
 // and how many do, though they be more than are kept.
 static groupshared uint reaching[REACHING_MAX];
 static groupshared uint reaching_count;
+// What every sample reads of the first of those, kept by the group so that a sample's
+// passes over them read no pool: each one's sphere, and its `Reached::reach`.
+static const uint REACHED_KEPT = 256;
+static groupshared float4 reached_spheres[REACHED_KEPT];
+static groupshared float4 reached_reaches[REACHED_KEPT];
+// Which of them take a share of the wisps' push of their own, of the first REACHED_KEPT
+// that do, and how many do.
+static groupshared uint wisping[REACHED_KEPT];
+static groupshared uint wisping_count;
+// The most of the wisps' share at a cumulus brick's bottom of the listed spheres' clouds.
+static groupshared uint wisps_share_most;
+
+// What a brick's samples read of a sphere that reaches it.
+struct Reached
+{
+    float4 sphere;
+    // x, y: its band; z: its band's outer end less the part's reach past it, the least
+    // a cumulus sample's surface can lie from it; w: its own share of the wisps'
+    // push (`sphere_wisp`).
+    float4 reach;
+};
+
+Reached reached_of_pool(uint index)
+{
+    float2 band = sphere_bands[index];
+    Reached reached = { cloud_spheres[index], float4(band, band.y - part_reach(sphere_parts[index]), sphere_wisp(index)) };
+    return reached;
+}
+
+// The `k`-th of the spheres in `reaching`.
+Reached reached_at(uint k)
+{
+    if (k >= REACHED_KEPT)
+        return reached_of_pool(reaching[k]);
+    Reached reached = { reached_spheres[k], reached_reaches[k] };
+    return reached;
+}
 // The brick's samples' densities summed for its mean, in DENSITY_STEPS steps, each
 // weighted as the trapezoid rule over the brick's voxels weights it: by half along
 // each axis it lies at an end of.
 static groupshared uint density_sum;
 // A cumulus brick's columns' base draws, for the cloud of the first of the spheres that
-// reach it, which most of its samples read: each column's threads' share of its Gaussian
-// sum.
-static groupshared float column_least[BRICK_SAMPLES * BRICK_SAMPLES * (BRICK_SAMPLES / CUMULUS_RUN)];
-static groupshared float4 column_weighed[BRICK_SAMPLES * BRICK_SAMPLES * (BRICK_SAMPLES / CUMULUS_RUN)];
+// reach it, which most of its samples read: each of DRAW_PARTS threads' share of a
+// column's Gaussian sum, and the column's draws.
+static const uint DRAW_PARTS = 3;
+static groupshared float column_least[BRICK_SAMPLES * BRICK_SAMPLES * DRAW_PARTS];
+static groupshared float4 column_weighed[BRICK_SAMPLES * BRICK_SAMPLES * DRAW_PARTS];
+static groupshared float2 column_drawn[BRICK_SAMPLES * BRICK_SAMPLES];
+// The cloud's first BASE_KEPT base spheres as its columns' draws read them: in xy where
+// it lies across, in z over the width of its Gaussian, in w its draws as halves.
+static const uint BASE_KEPT = 128;
+static groupshared float4 base_kept[BASE_KEPT];
+// How many of the cloud's spheres, its first, make its base.
+static groupshared uint base_count;
+// Which of a cumulus brick's far faces, edges and corner (`face_sample`) the next
+// brick along them gives (`fill_faces`), a bit to each offset to it.
+static groupshared uint faces_given;
 static const uint DENSITY_STEPS = 255;
 
-// From `point` to the surface of the pool's sphere `index` as its cloud's first
-// `scales_max` scales of billows displace it, leaning out by `lean`, read in units of
-// `unit` bench units, where the density fades over `fade`; `blend` of its band
-// reaches past them.
-float displaced(uint index, float3 point, float fade, uint scales_max, float unit, float blend, float lean)
+// What `displaced` reads of a sphere whose billows are read in units of `unit` bench
+// units: the same for every sample, so a brick's cumulus samples read it kept.
+struct Billowed
+{
+    // The sphere in its cloud's recipe, in units of its billows.
+    float4 sphere;
+    // xyz: where its cloud's recipe origin lies; w: units of its billows per bench unit.
+    float4 frame;
+    // xy: its cloud's turn; z: how much deeper its billows are; w: its cloud's seed.
+    float4 turn;
+    // xy: its band less the blend, in units of its billows; z: its cloud's scales; w:
+    // the unit.
+    float4 band;
+
+    // `CloudRecord.to_recipe` in units of the billows.
+    float3 to_unit(float3 pos)
+    {
+        float3 d = (pos - frame.xyz) * frame.w;
+        return float3(turn.x * d.x - turn.y * d.z, d.y, turn.y * d.x + turn.x * d.z);
+    }
+};
+
+// The pool's sphere `index` read in units of `unit` bench units, `blend` of its band
+// reaching past its billows.
+Billowed billowed_of_pool(uint index, float unit, float blend)
 {
     float4 sphere = cloud_spheres[index];
-    float2 band = sphere_bands[index] - float2(0.0, blend);
-    if (!(band.y > band.x))
-        return distance(point, sphere.xyz) - sphere.w;
     CloudRecord cloud = cloud_records[index / CLOUD_SPHERES_MAX];
     float to_unit = cloud.place.w / unit;
-    float unit_fade = fade / unit;
-    float deep = billow_deepening(unit);
+    Billowed billowed = {
+        float4(cloud.to_recipe(sphere.xyz) * to_unit, sphere.w / unit),
+        float4(cloud.place.xyz, 1.0 / unit),
+        float4(cloud.turn.xy, billow_deepening(unit), asfloat(cloud.seed.x)),
+        float4((sphere_bands[index] - float2(0.0, blend)) / unit, asfloat(cloud.seed.z), unit),
+    };
+    return billowed;
+}
+
+// From `point` to the surface of `billowed` as its cloud's first `scales_max` scales
+// of billows displace it, leaning out by `lean`, where the density fades over `fade`.
+float displaced(Billowed billowed, float3 point, float fade, uint scales_max, float lean)
+{
+    float3 at = billowed.to_unit(point);
+    float unit = billowed.band.w;
+    if (!(billowed.band.y > billowed.band.x))
+        return unit * (distance(at, billowed.sphere.xyz) - billowed.sphere.w);
+    uint scales = asuint(billowed.band.z);
+    float unit_fade = fade * billowed.frame.w;
+    float deep = billowed.turn.z;
     // The coarsest scale is held to what the band was measured from.
-    float2 rest = billow_reach(1, cloud.seed.z, lean, deep);
-    float2 held = band / unit + float2(rest.x, -rest.y);
-    float4 unit_sphere = float4(cloud.to_recipe(sphere.xyz) * to_unit, sphere.w / unit);
-    return unit * displaced_distance(cloud.to_recipe(point) * to_unit, unit_sphere, cloud.seed.x, min(billows_shown(cloud.seed.z, unit_fade, deep), scales_max), unit_fade, held, lean, deep).x;
+    float2 rest = billow_reach(1, scales, lean, deep);
+    float2 held = billowed.band.xy + float2(rest.x, -rest.y);
+    return unit * displaced_distance(at, billowed.sphere, asuint(billowed.turn.w), min(billows_shown(scales, unit_fade, deep), scales_max), unit_fade, held, lean, deep).x;
 }
 
 // The density at `point` of the union of the `reached` spheres in `reaching`, as
@@ -685,26 +784,26 @@ float union_density(float3 point, uint reached, float voxel, uint scales_max)
     bool settled = false;
     for (uint k = 0; k < reached && !settled; k++)
     {
-        uint of_pool = reaching[k];
-        float4 sphere = cloud_spheres[of_pool];
-        float gap = distance(point, sphere.xyz) - sphere.w;
+        Reached sphere = reached_at(k);
+        float gap = distance(point, sphere.sphere.xyz) - sphere.sphere.w;
         if (gap < deepest)
         {
             deepest = gap;
             holder = k;
         }
-        settled = gap < sphere_bands[of_pool].x - 0.5 * voxel;
+        settled = gap < sphere.reach.x - 0.5 * voxel;
     }
     // The deepest holder is read first: where its displaced surface holds the sample,
     // no other is read.
     for (uint n = 0; n < reached && !settled; n++)
     {
-        uint of_pool = reaching[n == 0 ? holder : n <= holder ? n - 1 : n];
-        float4 sphere = cloud_spheres[of_pool];
+        uint k = n == 0 ? holder : n <= holder ? n - 1 : n;
+        Reached sphere = reached_at(k);
         // Farther than a surface already read, even were it displaced the most.
-        if (distance(point, sphere.xyz) - sphere.w - sphere_bands[of_pool].y > min(nearest, 0.5 * voxel))
+        if (distance(point, sphere.sphere.xyz) - sphere.sphere.w - sphere.reach.y > min(nearest, 0.5 * voxel))
             continue;
-        nearest = min(nearest, displaced(of_pool, point, voxel, scales_max, cloud_records[of_pool / CLOUD_SPHERES_MAX].place.w, 0.0, billow_scales.stretch.w));
+        uint of_pool = reaching[k];
+        nearest = min(nearest, displaced(billowed_of_pool(of_pool, cloud_records[of_pool / CLOUD_SPHERES_MAX].place.w, 0.0), point, voxel, scales_max, billow_scales.stretch.w));
         settled = nearest < -0.5 * voxel;
     }
     return settled ? 1.0 : saturate(0.5 - nearest / voxel);
@@ -748,16 +847,29 @@ float edge_thinning(uint index, float4 part, float y)
 // across it, as far as the base's `billowy` share there, so that a base is billowed
 // in places and wispy in others. A tower's billows lean out less where its age thins
 // it, as a spent turret loses its cauliflower.
-float part_displaced(uint index, float4 part, float3 point, float fade, uint scales_max, float billowy)
+// The wisps' shift a sample read last, which every base sphere of the same cloud in the
+// same units reads again.
+struct WispShift
 {
-    float4 sphere = cloud_spheres[index];
+    uint seed;
+    float unit;
+    float shift;
+};
+
+float part_displaced(uint index, float4 sphere, Billowed billows, float4 part, float3 point, float fade, uint scales_max, float billowy, inout WispShift wisps)
+{
     float billowed = part.w == SPHERE_BASE ? billowy * saturate(0.5 + 0.5 * (point.y - sphere.y) / sphere.w) : 1.0;
     float lean = billow_scales.stretch.w * (part.w == SPHERE_BASE ? 1.0 : 1.0 - edge_thinning(index, part, point.y));
-    float shifted = billowed > 0.0 ? displaced(index, point, fade, scales_max, part.z, part_reach(part), lean) : 0.0;
+    float shifted = billowed > 0.0 ? displaced(billows, point, fade, scales_max, lean) : 0.0;
     if (billowed >= 1.0)
         return shifted;
-    CloudRecord cloud = cloud_records[index / CLOUD_SPHERES_MAX];
-    float wisped = distance(point, sphere.xyz) - sphere.w - part.z * wisp_shift(cloud.seed.x, cloud.to_recipe(point) * (cloud.place.w / part.z), min(cloud.seed.z, scales_max), billow_deepening(part.z));
+    uint seed = asuint(billows.turn.w);
+    if (wisps.seed != seed || wisps.unit != part.z)
+    {
+        WispShift read = { seed, part.z, wisp_shift(seed, billows.to_unit(point), min(asuint(billows.band.z), scales_max), billows.turn.z) };
+        wisps = read;
+    }
+    float wisped = distance(point, sphere.xyz) - sphere.w - part.z * wisps.shift;
     return lerp(wisped, shifted, billowed);
 }
 
@@ -837,6 +949,28 @@ float2 base_draws(float3 point, uint cloud)
     return drawn_share(weighed);
 }
 
+// The base sphere `index` of a cloud of seed `seed` as `base_kept` keeps it.
+float4 base_of_pool(uint index, uint seed)
+{
+    float4 sphere = cloud_spheres[index];
+    uint4 drawn = pcg4d(uint4(index % CLOUD_SPHERES_MAX, seed, 0, 0));
+    return float4(sphere.xz, 1.0 / (bench.bases.z * sphere.w), asfloat(f32tof16(bench.bases.y * (2.0 * hash_unit(drawn.x) - 1.0)) | f32tof16(hash_unit(drawn.y)) << 16));
+}
+
+// `weigh_base_draws` over every DRAW_PARTS-th of the cloud's `base_count` base spheres
+// from `first`, the first BASE_KEPT as `base_kept` keeps them.
+void weigh_kept_draws(float2 across_at, uint cloud, uint first, inout float least, inout float4 weighed)
+{
+    uint seed = cloud_records[cloud].seed.x;
+    for (uint k = first; k < base_count; k += DRAW_PARTS)
+    {
+        float4 base = k < BASE_KEPT ? base_kept[k] : base_of_pool(cloud * CLOUD_SPHERES_MAX + k, seed);
+        float2 across = (across_at - base.xy) * base.z;
+        uint drawn = asuint(base.w);
+        weigh_gaussian(least, weighed, dot(across, across), float4(f16tof32(drawn), f16tof32(drawn >> 16), 0.0, 1.0));
+    }
+}
+
 // `base_draws`' Gaussian sum, as `weigh_gaussian` keeps it, over every `stride`-th of
 // the cloud's base spheres from `first`.
 void weigh_base_draws(float2 across_at, uint cloud, uint first, uint stride, inout float least, inout float4 weighed)
@@ -894,7 +1028,7 @@ NearestTwo nearest_two(float3 point, uint reached)
     NearestTwo two = { float2(FLOAT_MAX), uint2(0) };
     for (uint k = 0; k < reached; k++)
     {
-        float4 sphere = cloud_spheres[reaching[k]];
+        float4 sphere = reached_at(k).sphere;
         float gap = distance(point, sphere.xyz) - sphere.w;
         if (gap < two.gaps.x)
         {
@@ -915,7 +1049,7 @@ NearestTwo nearest_two(float3 point, uint reached)
 // steps nowhere.
 float parts_mixed(NearestTwo two, uint reached)
 {
-    float narrower = min(cloud_spheres[reaching[two.slots.x]].w, reached > 1 ? cloud_spheres[reaching[two.slots.y]].w : FLOAT_MAX);
+    float narrower = min(reached_at(two.slots.x).sphere.w, reached > 1 ? reached_at(two.slots.y).sphere.w : FLOAT_MAX);
     return smooth_min(two.gaps.x, two.gaps.y, narrower).y;
 }
 
@@ -961,8 +1095,8 @@ float4 advected(float3 point, uint reached, float voxel)
     float beyond = FLOAT_MAX;
     for (uint k = 0; k < reached; k++)
     {
-        float4 sphere = cloud_spheres[reaching[k]];
-        beyond = min(beyond, distance(point, sphere.xyz) - sphere.w - sphere_bands[reaching[k]].y);
+        Reached sphere = reached_at(k);
+        beyond = min(beyond, distance(point, sphere.sphere.xyz) - sphere.sphere.w - sphere.reach.y);
     }
     // A sphere's cloud lies within its band, its wisps' push and half a voxel.
     if (beyond > reach + wisps_move() * billow_scales.wisps.y + 0.5 * voxel)
@@ -1004,14 +1138,14 @@ float spheres_wisp(float3 point, uint reached)
     float most = 0.0;
     if (reach <= 0.0 || bench.cumulus_density.z <= 0.0)
         return most;
-    for (uint k = 0; k < reached; k++)
+    bool listed = wisping_count <= REACHED_KEPT;
+    for (uint n = 0; n < (listed ? wisping_count : reached); n++)
     {
-        uint of_pool = reaching[k];
-        float own = sphere_wisp(of_pool);
+        Reached sphere = reached_at(listed ? wisping[n] : n);
+        float own = sphere.reach.w;
         if (own <= most)
             continue;
-        float4 sphere = cloud_spheres[of_pool];
-        float beyond = distance(point, sphere.xyz) - sphere.w - sphere_bands[of_pool].y;
+        float beyond = distance(point, sphere.sphere.xyz) - sphere.sphere.w - sphere.reach.y;
         most = max(most, own * saturate(1.0 - beyond / (own * reach)));
     }
     return most;
@@ -1046,8 +1180,8 @@ float cumulus_density(float3 point, float height, uint reached, float voxel, uin
     // A cloud's underside is smooth, flat where the air condenses, and its wisps fray
     // its flanks: they fade as far as its edge faces down, the nearest two spheres'
     // facings blended, to `edges.w`'s power.
-    float4 nearer = cloud_spheres[reaching[two.slots.x]];
-    float4 farther = cloud_spheres[reaching[two.slots.y]];
+    float4 nearer = reached_at(two.slots.x).sphere;
+    float4 farther = reached_at(two.slots.y).sphere;
     float down = lerp(saturate((farther.y - point.y) / max(distance(point, farther.xyz), FLOAT_MIN)), saturate((nearer.y - point.y) / max(distance(point, nearer.xyz), FLOAT_MIN)), weight);
     float wisped = max(wisp_share(point.y - profile.x, cloud_records[cloud].shape.z), spheres_wisp(point, reached));
     float pushed = wisps_move() * wisped * (1.0 - pow(down, bench.edges.w));
@@ -1059,28 +1193,35 @@ float cumulus_density(float3 point, float height, uint reached, float voxel, uin
     // How far past its surface a sphere's or the blend's distance settles the point:
     // whole past the fade, unthinned, and in past the wisps.
     float settle = min(-0.5 * fade, 0.5 * fade - thinning) + swing.x;
+    float2 drawn = bases.at(point, cloud);
+    // What the loop below leaves to the end is worked out first, so that as little as
+    // may stays held through it.
     float mixed = parts_mixed(two, reached);
     float mixing = 1.0 / lerp(1.0 / second.x, 1.0 / first.x, mixed);
-    float metres = bench.origin.w;
-    float2 drawn = bases.at(point, cloud);
     float start = profile.x - bench.bases.x + drawn.x;
-    float extinction = min(cumulus_extinction((height - start) * metres, mixing * metres, profile, bench.bases.w * metres) / bench.medium.x, 1.0);
+    uint2 nearest = uint2(reaching[two.slots.x], reaching[two.slots.y]);
     float2 distances = FLOAT_MAX;
     bool settled = false;
+    WispShift wisps = { ~0u, 0.0, 0.0 };
     for (uint n = 0; n < reached && !settled; n++)
     {
-        uint of_pool = reaching[n == 0 ? two.slots.x : n <= two.slots.x ? n - 1 : n];
-        float4 sphere = cloud_spheres[of_pool];
-        float2 band = sphere_bands[of_pool];
-        float4 part = sphere_parts[of_pool];
-        float gap = distance(point, sphere.xyz) - sphere.w;
-        settled = gap < band.x + settle;
-        if (settled || gap - (band.y - part_reach(part)) > min(min(distances.y, distances.x + width), 0.5 * fade + MIX_REACH * width + swing.y))
+        uint k = n == 0 ? two.slots.x : n <= two.slots.x ? n - 1 : n;
+        Reached sphere = reached_at(k);
+        float gap = distance(point, sphere.sphere.xyz) - sphere.sphere.w;
+        settled = gap < sphere.reach.x + settle;
+        if (settled || gap - sphere.reach.z > min(min(distances.y, distances.x + width), 0.5 * fade + MIX_REACH * width + swing.y))
             continue;
-        float shifted = part_displaced(of_pool, part, point, fade, scales_max, drawn.y);
+        uint of_pool = reaching[k];
+        float4 part = sphere_parts[of_pool];
+        float shifted = part_displaced(of_pool, sphere.sphere, billowed_of_pool(of_pool, part.z, part_reach(part)), part, point, fade, scales_max, drawn.y, wisps);
         distances = shifted < distances.x ? float2(shifted, distances.x) : float2(distances.x, min(distances.y, shifted));
         settled = distances.x < settle;
     }
+    // No surface read near enough to give any density.
+    if (!settled && distances.x == FLOAT_MAX)
+        return 0.0;
+    float metres = bench.origin.w;
+    float extinction = min(cumulus_extinction((height - start) * metres, mixing * metres, cloud_profiles[nearest.x / CLOUD_SPHERES_MAX], bench.bases.w * metres) / bench.medium.x, 1.0);
     if (settled)
         return extinction;
     float edge = smooth_min(distances.x, distances.y, width).x;
@@ -1092,7 +1233,7 @@ float cumulus_density(float3 point, float height, uint reached, float voxel, uin
         return density;
     // In from where the fade ends, the measured thinning: little deep in, fast near
     // the edge.
-    float strength = parts_thinning(two, mixed, point.y);
+    float strength = lerp(edge_thinning(nearest.y, sphere_parts[nearest.y], point.y), edge_thinning(nearest.x, sphere_parts[nearest.x], point.y), mixed);
     float outside = 1.0 - saturate((0.5 * fade - edge) / thinning);
     return density * eroded(point, 1.0 - strength * outside * outside, voxel);
 }
@@ -1105,7 +1246,7 @@ static const uint DENSITY_FADE_OUTSIDE = 2;
 // leaves a thread; past them it spills, which slows the fill and loses the device a
 // few seconds into the viewer. A thread to a run of this many samples along y has room,
 // and its samples share the base's draws under them.
-static const uint CUMULUS_RUN = 3;
+static const uint CUMULUS_RUN = 2;
 
 // A group to a slot the frame fills, a thread to a run of `RUN` samples along y, read
 // as a cumulus sky's where `CUMULUS` and as the union of the spheres' displaced
@@ -1114,9 +1255,10 @@ static const uint CUMULUS_RUN = 3;
 // brick; each then reads its samples' densities off those alone and adds them to the
 // brick's mean, by which a brick whose samples all came out cloud, or all air, is
 // marked as such and read no more.
-void fill<let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint thread)
+void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint thread)
 {
-    static_assert(BRICK_SAMPLES % RUN == 0, "runs split a brick's samples along y evenly");
+    static_assert(SIDE % RUN == 0, "runs split a brick's samples along y evenly");
+    const uint threads = SIDE * SIDE * (SIDE / RUN);
     uint fresh = group.y * GROUP_ROW + group.x;
     if (fresh >= brick_cursor[6])
         return;
@@ -1134,7 +1276,11 @@ void fill<let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint
     if (thread == 0)
     {
         reaching_count = 0;
+        wisping_count = 0;
+        wisps_share_most = 0;
         density_sum = 0;
+        faces_given = 0;
+        base_count = CLOUD_SPHERES_MAX;
     }
     if (thread < LIST_LEVELS)
     {
@@ -1143,10 +1289,30 @@ void fill<let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint
         listed_count[thread] = list_spheres_target[list];
     }
     GroupMemoryBarrierWithGroupSync();
+    // A point's wisps push as its nearest sphere's cloud's share at its height has them,
+    // so in a cumulus brick no further than the most of the listed spheres' clouds' at
+    // its bottom.
+    if (CUMULUS)
+    {
+        float most = 0.0;
+        uint level = 0;
+        uint before = 0;
+        for (uint listed = thread;; listed += threads)
+        {
+            while (level < LIST_LEVELS && listed - before >= listed_count[level])
+                before += listed_count[level++];
+            if (level == LIST_LEVELS)
+                break;
+            uint cloud = list_spheres_target[listed_first[level] + listed - before] / CLOUD_SPHERES_MAX;
+            most = max(most, wisp_share(low.y - cloud_profiles[cloud].x, cloud_records[cloud].shape.z));
+        }
+        InterlockedMax(wisps_share_most, asuint(most));
+        GroupMemoryBarrierWithGroupSync();
+    }
     // The listed spheres are shared out among the threads, level after level.
     uint level = 0;
     uint before = 0;
-    for (uint listed = thread;; listed += BRICK_SAMPLES * BRICK_SAMPLES * (BRICK_SAMPLES / RUN))
+    for (uint listed = thread;; listed += threads)
     {
         while (level < LIST_LEVELS && listed - before >= listed_count[level])
             before += listed_count[level++];
@@ -1155,7 +1321,8 @@ void fill<let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint
         uint of_pool = list_spheres_target[listed_first[level] + listed - before];
         float4 sphere = cloud_spheres[of_pool];
         float3 from = low - sphere.xyz;
-        if (length(clamp(float3(0.0), from, from + edge)) <= sphere_reach(sphere, wisped_band(of_pool), edge))
+        float pushed = CUMULUS ? wisps_move() * asfloat(wisps_share_most) : sphere_wisps_move(of_pool, sphere_parts[of_pool]);
+        if (length(clamp(float3(0.0), from, from + edge)) <= sphere_reach(sphere, wisped_band(of_pool, pushed, billow_scales.wisps.xy), edge))
         {
             uint place;
             InterlockedAdd(reaching_count, 1, place);
@@ -1165,46 +1332,103 @@ void fill<let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint
     }
     GroupMemoryBarrierWithGroupSync();
     uint reached = min(reaching_count, REACHING_MAX);
-    uint scales_max = brick_scales(cascade, low, edge);
-    uint weighed = 0;
-    BaseDraws bases = { ~0u, 0.0, 0.0 };
-    // A column's threads share its draws, each weighing a third of the base's spheres.
+    // A cumulus grows its base's spheres first.
     if (CUMULUS && reached > 0)
     {
-        uint runs = BRICK_SAMPLES / RUN;
-        uint column = runs * (run_start.x + BRICK_SAMPLES * run_start.y);
-        bases.cloud = reaching[0] / CLOUD_SPHERES_MAX;
-        bases.across = (low + float3(run_start.x, 0.0, run_start.y) * voxel).xz;
-        float least = FLOAT_MAX;
-        float4 weighed = 0.0;
-        weigh_base_draws(bases.across, bases.cloud, run_start.z, runs, least, weighed);
-        column_least[column + run_start.z] = least;
-        column_weighed[column + run_start.z] = weighed;
-        GroupMemoryBarrierWithGroupSync();
-        float lowest = FLOAT_MAX;
-        for (uint part = 0; part < runs; part++)
-            lowest = min(lowest, column_least[column + part]);
-        float4 whole = 0.0;
-        for (uint part = 0; part < runs; part++)
-            if (column_least[column + part] < FLOAT_MAX)
-                whole += column_weighed[column + part] * exp(lowest - column_least[column + part]);
-        bases.drawn = drawn_share(whole);
+        uint cloud = reaching[0] / CLOUD_SPHERES_MAX;
+        for (uint k = thread; k < CLOUD_SPHERES_MAX; k += threads)
+        {
+            uint index = cloud * CLOUD_SPHERES_MAX + k;
+            if (k >= cloud_sizes[cloud] || sphere_parts[index].w != SPHERE_BASE)
+                InterlockedMin(base_count, k);
+            else if (k < BASE_KEPT)
+                base_kept[k] = base_of_pool(index, cloud_records[cloud].seed.x);
+        }
     }
-    for (uint run = 0; run < RUN; run++)
+    for (uint k = thread; k < reached; k += threads)
+    {
+        if (CUMULUS && sphere_wisp(reaching[k]) > 0.0)
+        {
+            uint place;
+            InterlockedAdd(wisping_count, 1, place);
+            if (place < REACHED_KEPT)
+                wisping[place] = k;
+        }
+        if (k >= REACHED_KEPT)
+            continue;
+        Reached kept = reached_of_pool(reaching[k]);
+        reached_spheres[k] = kept.sphere;
+        reached_reaches[k] = kept.reach;
+    }
+    uint scales_max = brick_scales(cascade, low, edge);
+    // A cumulus brick reads its far faces off the next bricks along them that the frame
+    // fills with as many scales of billows: the same samples, worked out once.
+    if (CUMULUS && thread > 0 && thread < 8)
+    {
+        uint3 offset = uint3(thread, thread >> 1, thread >> 2) & 1;
+        if (face_given(cascade, brick + offset, scales_max))
+            InterlockedOr(faces_given, 1u << thread);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint weighed = 0;
+    BaseDraws bases = { ~0u, 0.0, 0.0 };
+    uint cloud = CUMULUS && reached > 0 ? reaching[0] / CLOUD_SPHERES_MAX : ~0u;
+    // Each column's draws, DRAW_PARTS threads each weighing a share of the base's spheres.
+    if (CUMULUS && reached > 0)
+    {
+        const uint columns = BRICK_SAMPLES * BRICK_SAMPLES;
+        if (thread < columns * DRAW_PARTS)
+        {
+            uint column = thread % columns;
+            float least = FLOAT_MAX;
+            float4 weighed = 0.0;
+            weigh_kept_draws((low + float3(column % BRICK_SAMPLES, 0.0, column / BRICK_SAMPLES) * voxel).xz, cloud, thread / columns, least, weighed);
+            column_least[thread] = least;
+            column_weighed[thread] = weighed;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (thread < columns)
+        {
+            float lowest = FLOAT_MAX;
+            for (uint part = 0; part < DRAW_PARTS; part++)
+                lowest = min(lowest, column_least[thread + part * columns]);
+            float4 whole = 0.0;
+            for (uint part = 0; part < DRAW_PARTS; part++)
+                if (column_least[thread + part * columns] < FLOAT_MAX)
+                    whole += column_weighed[thread + part * columns] * exp(lowest - column_least[thread + part * columns]);
+            column_drawn[thread] = drawn_share(whole);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    // The thread's run, then, in a cumulus brick, a sample of its far faces that the
+    // next bricks do not give.
+    for (uint run = 0; run <= RUN; run++)
     {
         uint3 sample = uint3(run_start.x, run_start.z * RUN + run, run_start.y);
+        if (run == RUN)
+        {
+            if (!CUMULUS || thread >= FACE_SAMPLES)
+                break;
+            sample = face_sample(thread);
+            if (((faces_given >> face_offset(sample)) & 1) != 0)
+                break;
+        }
         float3 point = low + float3(sample) * voxel;
         float density = 0.0;
         if (CUMULUS)
         {
+            if (any(point.xz != bases.across))
+            {
+                BaseDraws column = { cloud, point.xz, reached > 0 ? column_drawn[sample.x + BRICK_SAMPLES * sample.z] : 0.0 };
+                bases = column;
+            }
             float4 from = bench.advection.x > 0.0 ? advected(point, reached, voxel) : float4(point, 1.0);
             density = from.w > 0.0 ? cumulus_density(from.xyz, point.y, reached, voxel, scales_max, bases) : 0.0;
         }
         else
             density = union_density(point, reached, voxel, scales_max);
         brick_voxels_target[slot_texel(slot) + sample] = sqrt(density);
-        uint3 weights = select(sample == 0 || sample == BRICK_VOXELS, uint3(1), uint3(2));
-        weighed += weights.x * weights.y * weights.z * uint(density * float(DENSITY_STEPS) + 0.5);
+        weighed += sample_weight(sample) * uint(density * float(DENSITY_STEPS) + 0.5);
     }
     InterlockedAdd(density_sum, weighed);
     GroupMemoryBarrierWithGroupSync();
@@ -1212,7 +1436,101 @@ void fill<let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint
     {
         if (reaching_count > REACHING_MAX)
             InterlockedMax(brick_cursor[2], reaching_count);
-        brick_detail[slot] = scales_max;
+        brick_detail[slot] = scales_max | faces_given << DETAIL_FACES_SHIFT;
+        // `fill_faces` adds the far faces the next bricks give.
+        brick_means_target[slot] = asfloat(density_sum);
+    }
+}
+
+// Where `brick_detail` keeps, from `fill` to `fill_faces`, the faces the next bricks give.
+static const uint DETAIL_FACES_SHIFT = 8;
+// A brick's samples on its far faces, edges and corner: those past its voxels.
+static const uint FACE_SAMPLES = BRICK_SAMPLES * BRICK_SAMPLES * BRICK_SAMPLES - BRICK_VOXELS * BRICK_VOXELS * BRICK_VOXELS;
+
+// The `n`-th of a brick's FACE_SAMPLES: the faces past x, y and z, then the edges past
+// x and y, x and z, y and z, then the corner.
+uint3 face_sample(uint n)
+{
+    const uint face = BRICK_VOXELS * BRICK_VOXELS;
+    const uint far = BRICK_VOXELS;
+    if (n < 3 * face)
+    {
+        uint2 across = uint2(n % BRICK_VOXELS, n / BRICK_VOXELS % BRICK_VOXELS);
+        uint axis = n / face;
+        return axis == 0 ? uint3(far, across) : axis == 1 ? uint3(across.x, far, across.y) : uint3(across, far);
+    }
+    uint along = (n - 3 * face) % BRICK_VOXELS;
+    uint axis = (n - 3 * face) / BRICK_VOXELS;
+    return axis == 0 ? uint3(far, far, along) : axis == 1 ? uint3(far, along, far) : axis == 2 ? uint3(along, far, far) : uint3(far);
+}
+
+// The bit of the offset to the brick whose near samples are the far sample `sample`.
+uint face_offset(uint3 sample)
+{
+    uint3 past = uint3(sample == BRICK_VOXELS);
+    return past.x | past.y << 1 | past.z << 2;
+}
+
+// The trapezoid rule's weight of a brick's sample: half along each axis it lies at an
+// end of.
+uint sample_weight(uint3 sample)
+{
+    uint3 weights = select(sample == 0 || sample == BRICK_VOXELS, uint3(1), uint3(2));
+    return weights.x * weights.y * weights.z;
+}
+
+// Whether the brick at `brick` of `cascade` gives the samples it shares with the
+// brick before it: the frame fills it, from the same spheres with the same
+// `scales_max` scales of billows, so that its samples are those the brick before would
+// read. A brick held whole has no samples; one that came into view is filled again
+// though the frame does not make it, and is read as not given.
+bool face_given(uint cascade, uint3 brick, uint scales_max)
+{
+    uint side = bricks.size.x;
+    if (any(brick >= side))
+        return false;
+    uint word = brick_table_target[brick_index(cascade, brick)];
+    float edge = brick_edge(cascade);
+    return (word >> BRICK_SLOT_SHIFT) != 0 && (word & BRICK_SOLID) == 0 && brick_made(cascade, int3(brick)) && brick_scales(cascade, bricks.corners[cascade].xyz + float3(brick) * edge, edge) == scales_max;
+}
+
+// A group to a slot the frame filled: its far samples the next bricks give, read off
+// them now that they are filled, and with them its mean, by which a brick whose samples
+// all came out cloud, or all air, is marked as such and read no more. A next brick
+// that has given its slot up came out all air.
+[shader("compute")]
+[numthreads(BRICK_VOXELS * BRICK_VOXELS * BRICK_VOXELS / 2, 1, 1)]
+void fill_faces(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    uint fresh = group.y * GROUP_ROW + group.x;
+    if (fresh >= brick_cursor[6])
+        return;
+    uint slot = brick_fresh[fresh];
+    uint index = brick_slots[slot];
+    if ((brick_table_target[index] & BRICK_SOLID) != 0)
+        return;
+    if (thread == 0)
+        density_sum = asuint(brick_means_target[slot]);
+    GroupMemoryBarrierWithGroupSync();
+    uint detail = brick_detail[slot];
+    if (thread < FACE_SAMPLES)
+    {
+        uint3 sample = face_sample(thread);
+        uint bit = face_offset(sample);
+        if (((detail >> (DETAIL_FACES_SHIFT + bit)) & 1) != 0)
+        {
+            uint side = bricks.size.x;
+            uint3 offset = uint3(bit, bit >> 1, bit >> 2) & 1;
+            uint word = brick_table_target[brick_index(index / (side * side * side), brick_place(index) + offset)];
+            float root = (word >> BRICK_SLOT_SHIFT) != 0 ? brick_voxels_target[slot_texel((word >> BRICK_SLOT_SHIFT) - 1) + sample - BRICK_VOXELS * offset] : 0.0;
+            brick_voxels_target[slot_texel(slot) + sample] = root;
+            InterlockedAdd(density_sum, sample_weight(sample) * uint(root * root * float(DENSITY_STEPS) + 0.5));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0)
+    {
+        brick_detail[slot] = detail & ((1u << DETAIL_FACES_SHIFT) - 1);
         // A brick filled again had a mean of its own before.
         uint word = brick_table_target[index] & ~(BRICK_MEAN_STEPS << BRICK_MEAN_SHIFT);
         uint whole = 8 * BRICK_VOXELS * BRICK_VOXELS * BRICK_VOXELS * DENSITY_STEPS;
@@ -1234,14 +1552,20 @@ void fill<let RUN : uint, let CUMULUS : bool>(uint3 group, uint3 run_start, uint
 [numthreads(BRICK_SAMPLES, BRICK_SAMPLES, BRICK_SAMPLES)]
 void fill_bricks(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID, uint thread: SV_GroupIndex)
 {
-    fill<1, false>(group, sample, thread);
+    fill<BRICK_SAMPLES, 1, false>(group, sample, thread);
 }
 
 [shader("compute")]
-[numthreads(BRICK_SAMPLES, BRICK_SAMPLES, BRICK_SAMPLES / CUMULUS_RUN)]
-void fill_cumulus_bricks(uint3 group: SV_GroupID, uint3 run_start: SV_GroupThreadID, uint thread: SV_GroupIndex)
+[numthreads(BRICK_VOXELS, BRICK_VOXELS, BRICK_VOXELS / CUMULUS_RUN)]
+void fill_cumulus_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
 {
-    fill<CUMULUS_RUN, true>(group, run_start, thread);
+    // A wave to a block of the brick's samples as near a cube as it holds, so that its
+    // threads read the same surfaces: 4 across, 4 deep and two runs of 2 up.
+    uint wave = thread / 32;
+    uint lane = thread % 32;
+    uint3 block = 4 * uint3(wave & 1, wave >> 2 & 1, wave >> 1 & 1);
+    uint3 run_start = uint3(block.x + (lane & 3), block.y + (lane >> 2 & 3), block.z / CUMULUS_RUN + (lane >> 4 & 1));
+    fill<BRICK_VOXELS, CUMULUS_RUN, true>(group, run_start, thread);
 }
 
 // Each column's largest root of the density.

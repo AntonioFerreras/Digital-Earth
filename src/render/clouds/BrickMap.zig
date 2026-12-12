@@ -150,8 +150,9 @@ comptime {
 /// `shift_kernel` after each; a thread to a cell of the lists, which are more than the table's bricks;
 /// a thread to a cell that may list any sphere; a thread to a place of the
 /// sphere pool; one thread; a group to a group of bricks the frame's spheres marked; or
-/// a group to a slot the frame fills.
-const steps = [_]struct { entry: [*:0]const u8, over: enum { pool, moved, cells, listed_cells, spheres, once, claims, fresh }, lap: ?[]const u8 }{
+/// a group to a slot the frame fills, in a cumulus sky with `cumulus_fill`; or a group to
+/// a slot the frame filled, whatever the sky.
+const steps = [_]struct { entry: [*:0]const u8, over: enum { pool, moved, cells, listed_cells, spheres, once, claims, fresh, filled }, lap: ?[]const u8 }{
     .{ .entry = "release_bricks", .over = .pool, .lap = "bricks: release" },
     .{ .entry = "keep_bricks", .over = .moved, .lap = "bricks: shift" },
     .{ .entry = "clear_bricks", .over = .cells, .lap = "bricks: clear" },
@@ -164,6 +165,7 @@ const steps = [_]struct { entry: [*:0]const u8, over: enum { pool, moved, cells,
     .{ .entry = "review_bricks", .over = .pool, .lap = "bricks: review" },
     .{ .entry = "count_bricks", .over = .once, .lap = null },
     .{ .entry = "fill_bricks", .over = .fresh, .lap = "bricks: fill" },
+    .{ .entry = "fill_faces", .over = .filled, .lap = "bricks: faces" },
 };
 
 pub const Settings = struct {
@@ -471,7 +473,7 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .shared = .{
             .size = .{ settings.bricks, settings.cascades, slot_count, settings.pool_side },
             .lists = .{ settings.list_words, listedCells(settings.list_words), ray_side, 0 },
-            .refresh = .{ 0, 1, 0, settings.bricks },
+            .refresh = .{ 0, 1, 0, 1 },
             .edge = .{ settings.edge, 0, 0, 0 },
             .texel = .{
                 1 / @as(f32, @floatFromInt(voxels.desc.width)),
@@ -685,9 +687,9 @@ pub fn forget(map: *BrickMap) void {
 /// leaving out those the cascade before each covers only where `slabs` is null. Else
 /// it keeps the bricks of earlier frames and makes those a box moved onto, all of a
 /// cascade whose box moved by its side or more, and the next of `slabs` slabs of
-/// each cascade, the bricks whose place along z in the bench frame falls in that
-/// share of every cascade's side, so that each brick is made anew every `slabs`
-/// frames. A cascade that is kept may come to lie partly outside the next, and the
+/// each cascade, the bricks whose row of groups along z in the bench frame is the
+/// slab's of every `slabs`, so that each brick is made anew every `slabs` frames and
+/// each frame's share of the clouds is spread over the box. A cascade that is kept may come to lie partly outside the next, and the
 /// cascade before may move off bricks it covered when they were made, so a frame
 /// that keeps any leaves none out.
 ///
@@ -728,8 +730,8 @@ pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32, view: ?View, slabs: ?
     if (slabs != null and map.placed) {
         const count = slabs.?;
         assert(std.math.isPowerOfTwo(count) and count * group_bricks <= sides);
-        const slab = map.slab % count;
-        map.shared.refresh = .{ 1, 0, slab * sides / count, (slab + 1) * sides / count };
+        const slab = map.slab % (sides / group_bricks);
+        map.shared.refresh = .{ 1, 0, slab, count };
         map.slab = slab + 1;
         for (wanted[0..cascades], map.shared.corners[0..cascades], map.shared.shifts[0..cascades], 0..) |want, corner, *shift, cascade| {
             const edge = @as(f64, map.shared.edge[0]) * @as(f64, @floatFromInt(@as(u32, 1) << @intCast(cascade)));
@@ -741,7 +743,7 @@ pub fn follow(map: *BrickMap, camera: [3]f32, sun: [3]f32, view: ?View, slabs: ?
             shift[3] = whole;
         }
     } else {
-        map.shared.refresh = .{ 0, @intFromBool(slabs == null), 0, sides };
+        map.shared.refresh = .{ 0, @intFromBool(slabs == null), 0, 1 };
         map.shared.shifts = @splat(.{ 0, 0, 0, 1 });
         map.placed = slabs != null;
     }
@@ -826,6 +828,7 @@ pub fn build(map: *BrickMap, run: CloudBench.Run, pool_threads: u32, cumulus: bo
             .once => try run.dispatch(kernel, .{ 1, 1, 1 }),
             .claims => try run.dispatchIndirect(kernel, map.claim_arguments, 0),
             .fresh => try run.dispatchIndirect(if (cumulus) map.cumulus_fill else kernel, map.fill_arguments, 0),
+            .filled => try run.dispatchIndirect(kernel, map.fill_arguments, 0),
         }
         if (step.lap) |name| try run.lap(name);
     }
