@@ -152,6 +152,21 @@ pub fn copyBufferToTexture(
     );
 }
 
+/// Records `feature`'s evaluation of `inputs`.
+pub fn dlss(command_list: CommandList, feature: gpu.DlssFeature, inputs: gpu.DlssFeature.Inputs) gpu.Error!void {
+    const native: c.en_dlss_inputs = .{
+        .color = inputs.color.handle,
+        .depth = inputs.depth.handle,
+        .motion = inputs.motion.handle,
+        .exposure = inputs.exposure.handle,
+        .output = inputs.output.handle,
+        .jitter_x = inputs.jitter[0],
+        .jitter_y = inputs.jitter[1],
+        .reset = @intFromBool(inputs.reset),
+    };
+    try gpu.check(c.en_cmd_dlss(command_list.handle, feature.handle, &native), "en_cmd_dlss");
+}
+
 /// Submits the list; with `signal`, its fence reaches the value once the work completes.
 pub fn submit(command_list: CommandList, signal: ?gpu.Fence.Signal) gpu.Error!void {
     const fence = if (signal) |s| s.fence.handle else null;

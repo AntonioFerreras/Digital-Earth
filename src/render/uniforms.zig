@@ -68,7 +68,9 @@ pub const CloudBenchFlags = packed struct(u32) {
     view_average: bool = false,
     narrow_mips: bool = false,
     sun_trace: bool = false,
-    _: u7 = 0,
+    /// Read by the host alone: the approximation's rays and noise change every frame.
+    jitter: bool = false,
+    _: u6 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -108,6 +110,12 @@ pub const CloudBenchUniforms = extern struct {
     cumulus_girths: [4]f32,
     cumulus_density: [4]f32,
     render: [4]u32,
+    jitter: [4]f32,
+    previous_forward: [4]f32,
+    previous_right: [4]f32,
+    previous_up: [4]f32,
+    motion: [4]f32,
+    exposure: [4]f32,
 };
 
 pub const SpherePoolUniforms = extern struct {

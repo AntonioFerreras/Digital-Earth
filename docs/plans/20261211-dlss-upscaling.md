@@ -257,6 +257,21 @@ Each step ends in a check before the next starts.
    direction). The frame index keys the step phases while upscaling.
    - Check: at scale 1 with jitter, our own accumulation of a still frame converges
      to an anti-aliased image within the noise of the reference.
+   - Done 2026-12-11. A `jitter` checkbox under `render scale`, off by default. The
+     host hands the shaders the frame's offset of the rays from their pixels' centres
+     (`CloudBenchUniforms.jitter`). The offset is the Halton (2, 3) point less a half,
+     cycling over 8 phases for each image pixel a render pixel covers. The host also
+     hands a noise key (`render.z`): the frame count while jittering, else the
+     accumulated samples as before. Toggling the jitter restarts the approximation
+     only.
+   - H100, the sky preset's approximation at 1280×720 and 64 spp: with the jitter
+     off, the image matches the previous build within its run-to-run noise (mean
+     relative difference 2.61e-3 against a floor of 2.59e-3). Against the
+     unjittered approximation at 2× size, box-filtered down, the jitter cuts the
+     error on the 5% sharpest-edged pixels from 1.85e-2 to 1.68e-2 and leaves the
+     rest the same. The cumulus edges are soft, so there is little aliasing to
+     remove. A side-by-side crop shows the jittered edges as smooth as the
+     target's.
 4. **Depth and motion.** The march writes depth and motion. The host passes the
    previous camera and the drift's change, and the inputs are written top row first.
    New views `depth` and `motion` show them.
@@ -265,6 +280,18 @@ Each step ends in a check before the next starts.
      by the motion vectors and shows its difference from the current frame. It
      should be dark on the sky and on cloud bodies, with residuals only at cloud
      edges and on refreshed brick slabs.
+   - Done 2026-12-11, not yet checked in the viewer. The march kernels write
+     their hit distance to `bench_depth`. The host passes the previous frame's camera
+     basis and the camera's move against the clouds (its f64 step from `Renderer`, less
+     the sky's drift since the previous frame) in `CloudBenchUniforms`.
+     `motion_of` projects each unjittered pixel centre with the previous camera: a
+     cloud point if the pixel's coverage reaches `motion cloud coverage` (0.25), else
+     the sky's direction. The new `depth`, `motion` and `reprojection` views show
+     them; depth and motion are shown at unit exposure.
+   - H100, a still camera: the default image is unchanged (2.61e-3 against a floor of
+     2.59e-3), motion is zero to within 2e-4 pixels, and the nearest cloud reads
+     about 4.3 km. The panning check, with the wind still and blowing, is left to the
+     viewer.
 5. **DLSS evaluate.** The approximation views go through DLSS, with the settings and
    reset rules above. Use the `dev` library first:
    - The jitter overlay (Ctrl+Alt+F12) shows the sequence in range and with enough
@@ -273,6 +300,39 @@ Each step ends in a check before the next starts.
    - The motion-vector overlay is clean on the sky.
    - On Linux, Ctrl+Alt+F-keys switch virtual terminals. Remap them in
      `~/ngx/settings.ngxconfig` first.
+   - Built 2026-12-11. `en_dlss_feature_create` and `en_cmd_dlss` run NGX inside
+     slang-rhi's `executeCallback`. Creation blocks on its own command list;
+     evaluation copies plain image handles into the list, and a failure surfaces on
+     the next call. DLSS clears its output, so the output also needs copy-destination
+     usage.
+   - `upscale_inputs_main` writes this frame's colour (rgba16f, clamped at the half
+     float's maximum), reversed depth with the near plane a bench unit away, and
+     motion, all top row first, plus the exposure texel from Post's stops. The resolve
+     reads `bench_upscaled` flipped. The approximation stops accumulating on our side.
+   - The feature is made anew for a new quality, preset or size, and its history
+     resets with it. Beyond that it resets only on a cut: another view, atmosphere,
+     set of named clouds, or sky of a new size or seed. Resetting on any approximation
+     restart (the first build) reset it on every sun drag and slider move. The guide
+     keeps resets for scene transitions and warns they cause flicker (§3.13).
+   - Ghosting on the sky where a cloud passes (2026-12-11, in the viewer). The guide
+     confirms the sky inputs (§3.6, §3.8): far depth is 0 when inverted, and the sky's
+     motion comes from rotation alone. In the sky preset, 12% of cloud pixels have
+     coverage between 1% and 25%. Below `motion cloud coverage` they get the sky's
+     motion and depth, and DLSS dilates motion by about a pixel only, so that fringe
+     moves with the sky. Lowering the setting towards 0 tests this.
+   - Defaults since (the user's call): `motion cloud coverage` 0, any cloud moving
+     with the cloud, and preset M. The guide takes the exposure texture for presets J
+     and K only, so with M DLSS measures exposure itself.
+   - Jitter handed to NGX is the negative of the rays' offset (x right, y down), per
+     the plan. That sign is still to be confirmed with the development library's
+     jitter overlay. `-DEN_DLSS_DEV=ON` installs that library in place of the release
+     one.
+   - `native/tests/test_dlss.c` on the 4090 with validation on: a Balanced 1080p
+     feature upscales a constant 0.5 grey to 0.499 to 0.5 over two evaluations, with
+     no validation errors.
+   - Viewer: `upscaler` (off / dlss), `dlss quality` (Balanced) and `dlss preset`
+     under the bench's view; render scale and jitter show only with the upscaler off.
+     The laps show `dlss` apart from the march.
 6. **Judge in the viewer.**
    - Look: split and error views against the reference for presets K, L and M at
      Quality and Performance, still and in motion, with the wind still and blowing

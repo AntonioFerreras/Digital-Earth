@@ -53,6 +53,7 @@ pub const ranges = struct {
     pub const bench_view_steps: Range = .{ .min = 0.05, .max = 1 };
     /// Down to DLSS's Ultra Performance, a third of the image along each axis.
     pub const bench_render_scale: Range = .{ .min = 1.0 / 3.0, .max = 1 };
+    pub const bench_motion_cloud_coverage: Range = .{ .min = 0, .max = 1 };
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_cell_depth: Range = .{ .min = 1.5, .max = 10 };
@@ -380,7 +381,17 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
         else => {},
     }
     enumCombo(scene.CloudBench.View, "view", &bench.view);
-    slider("render scale", &bench.render_scale, ranges.bench_render_scale);
+    enumCombo(scene.CloudBench.Upscaler, "upscaler", &bench.upscaling.upscaler);
+    if (bench.upscaling.upscaler == .dlss) {
+        const dlss = renderer.shared.device.dlss();
+        if (dlss.available == 0) c.ImGui_TextDisabled("DLSS is off: %s", &dlss.reason);
+        enumCombo(scene.CloudBench.DlssQuality, "dlss quality", &bench.upscaling.dlss_quality);
+        enumCombo(scene.CloudBench.DlssPreset, "dlss preset", &bench.upscaling.dlss_preset);
+    } else {
+        slider("render scale", &bench.render_scale, ranges.bench_render_scale);
+        _ = c.ImGui_Checkbox("jitter", &bench.jitter);
+    }
+    slider("motion cloud coverage", &bench.motion_cloud_coverage, ranges.bench_motion_cloud_coverage);
     _ = c.ImGui_Checkbox("sun", &bench.sun);
     _ = c.ImGui_Checkbox("sky", &bench.sky);
     if (bench.sky) {
@@ -724,6 +735,7 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .bench_bounce_limit = @as(f64, @floatFromInt(defaults.cloud_bench.bounce_limit)),
         .bench_view_steps = defaults.cloud_bench.view_steps,
         .bench_render_scale = defaults.cloud_bench.render_scale,
+        .bench_motion_cloud_coverage = defaults.cloud_bench.motion_cloud_coverage,
         .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
         .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
         .bench_volume_base_altitude_m = defaults.cloud_bench.volumes[0].base_altitude_m,

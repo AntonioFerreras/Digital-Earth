@@ -331,8 +331,24 @@ public struct CloudBenchUniforms {
     // tower spheres the wisps push; w: the most of their push such a sphere takes.
     public float4 cumulus_density;
     // xy: the approximation's size in pixels, the image's (`FrameUniforms.frame.yz`)
-    // times the render scale; zw: unused.
+    // times the render scale; z: what keys its noise, the frame while it jitters, else
+    // its samples before this frame; w: nonzero where DLSS upscales it into
+    // `bench_upscaled`.
     public uint4 render;
+    // xy: the offset of the approximation's rays from their pixels' centres, its
+    // pixels; zw: unused.
+    public float4 jitter;
+    // The previous frame's camera, as `FrameUniforms`' camera_forward, camera_right and
+    // camera_up are this frame's.
+    public float4 previous_forward;
+    public float4 previous_right;
+    public float4 previous_up;
+    // xyz: how far the camera moved against the clouds since the previous frame, bench
+    // units; w: the cloud coverage of a pixel from which it moves with the cloud rather
+    // than with the sky.
+    public float4 motion;
+    // x: Post's exposure stops (`PostUniforms.tone.x`); yzw: unused.
+    public float4 exposure;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).
@@ -461,6 +477,14 @@ public static const uint CLOUD_BENCH_VIEW_COVERAGE = 4;
 // (modes/cloud_bench.slang's `parts_main`).
 public static const uint CLOUD_BENCH_VIEW_CLASSES = 7;
 public static const uint CLOUD_BENCH_VIEW_PARTS = 8;
+// The approximation's hit distance, 1 at the camera and 1/2 a kilometre away, black on
+// the sky; its motion since the previous frame, render pixels mapped by m / (1 + |m|)
+// from 0 to 1 in red (x) and green (y), blue where it moves with the cloud; both shown
+// as at no exposure. And how far the previous frame, carried by that motion, differs
+// from this one.
+public static const uint CLOUD_BENCH_VIEW_DEPTH = 9;
+public static const uint CLOUD_BENCH_VIEW_MOTION = 10;
+public static const uint CLOUD_BENCH_VIEW_REPROJECTION = 11;
 
 // Tile layout of each Earth map (src/assets/TilePlan.zig), one field per
 // assets.EarthMaps.Role: x map width, y map height, z tile width, w apron.

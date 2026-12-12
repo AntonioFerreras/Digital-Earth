@@ -35,6 +35,7 @@ FetchContent_MakeAvailable(slang_rhi imgui dear_bindings)
 # DLSS Super Resolution (src/dlss.cpp) through NVIDIA's NGX SDK, fetched here and never
 # committed: its licence keeps it out of this repository. NGX ships for Linux on x86_64.
 option(EN_DLSS "Build DLSS Super Resolution from NVIDIA's NGX SDK" ON)
+option(EN_DLSS_DEV "Ship NGX's development DLSS library: watermark, overlays and debug hotkeys" OFF)
 if(EN_DLSS AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"))
     message(STATUS "DLSS left out: NGX has no ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} build")
     set(EN_DLSS OFF)
@@ -105,7 +106,11 @@ install(PROGRAMS ${SLANG_RHI_SLANG_BINARY_DIR}/bin/slangc DESTINATION bin)
 # NGX loads its Super Resolution library from beside this one (dlss.cpp), in the build tree
 # as in the install.
 if(EN_DLSS)
-    set(DLSS_FEATURE ${DLSS_SDK_LIB}/rel/libnvidia-ngx-dlss.so.310.9.16)
+    if(EN_DLSS_DEV)
+        set(DLSS_FEATURE ${DLSS_SDK_LIB}/dev/libnvidia-ngx-dlss.so.310.9.16)
+    else()
+        set(DLSS_FEATURE ${DLSS_SDK_LIB}/rel/libnvidia-ngx-dlss.so.310.9.16)
+    endif()
     add_custom_command(TARGET earth_native POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DLSS_FEATURE} $<TARGET_FILE_DIR:earth_native>)
     install(FILES ${DLSS_FEATURE} DESTINATION lib)

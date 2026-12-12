@@ -378,6 +378,53 @@ EN_API en_status en_dlss_render_size(const en_device *device, en_dlss_quality qu
                                      uint32_t display_width, uint32_t display_height,
                                      uint32_t *out_width, uint32_t *out_height);
 
+/* The model DLSS runs; the default is NGX's choice for the quality. */
+typedef enum en_dlss_preset {
+    EN_DLSS_PRESET_DEFAULT = 0,
+    EN_DLSS_PRESET_K = 1,
+    EN_DLSS_PRESET_L = 2,
+    EN_DLSS_PRESET_M = 3,
+} en_dlss_preset;
+
+typedef struct en_dlss_feature en_dlss_feature;
+
+typedef struct en_dlss_feature_desc {
+    en_dlss_quality quality;
+    en_dlss_preset preset;
+    uint32_t render_width, render_height;
+    uint32_t display_width, display_height;
+} en_dlss_feature_desc;
+
+/* Blocking: creates the feature on the GPU and waits for it. The feature takes HDR
+ * colour, render-size motion vectors at unjittered pixel centres, reversed depth and
+ * an exposure texture. */
+EN_API en_status en_dlss_feature_create(en_device *device, const en_dlss_feature_desc *desc,
+                                        en_dlss_feature **out);
+/* Only once no submitted work uses it. */
+EN_API void en_dlss_feature_destroy(en_dlss_feature *feature);
+
+/* Every image has row 0 at the top. Colour, depth (r32f) and motion (rg16f, from a
+ * pixel to where it was a frame ago, in render pixels) are render size, exposure 1x1
+ * (r32f, the multiplier the image is shown at), and output display size; inputs need
+ * EN_TEXTURE_SHADER_RESOURCE, output EN_TEXTURE_UNORDERED_ACCESS and, as DLSS clears it,
+ * EN_TEXTURE_COPY_DESTINATION. */
+typedef struct en_dlss_inputs {
+    en_texture *color;
+    en_texture *depth;
+    en_texture *motion;
+    en_texture *exposure;
+    en_texture *output;
+    /* The rays' offset from their pixels' centres, render pixels, x right and y down. */
+    float jitter_x, jitter_y;
+    /* Nonzero drops the history, as after a cut. */
+    uint32_t reset;
+} en_dlss_inputs;
+
+/* Records the feature's evaluation. A failure of an earlier evaluation, which runs when
+ * its list is submitted, is raised here. */
+EN_API en_status en_cmd_dlss(en_cmd *cmd, en_dlss_feature *feature,
+                             const en_dlss_inputs *inputs);
+
 /* ---------------------------------------------------------------- ui */
 
 /* One ImGui context per process. sdl_window is an SDL_Window*. Widgets use the

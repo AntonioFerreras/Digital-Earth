@@ -76,8 +76,8 @@ blue_noise: gpu.Texture,
 atmosphere: MultipleScatteringLut,
 atmosphere_stale: bool,
 /// Null until the first frame sizes them.
-reference_sums: ?ReferenceSums,
-approximation_sums: ?ApproximationSums,
+image_targets: ?ImageTargets,
+render_targets: ?RenderTargets,
 /// What the light was baked for.
 light_key: ?LightKey,
 device: gpu.Device,
@@ -90,7 +90,23 @@ approximation_key: ?struct {
     key: Key,
     scene: uniforms.SceneUniforms,
     march: [4]f32,
+    jitter: bool,
 },
+/// The frames that have marched the approximation, which key its noise and its rays'
+/// offsets while it jitters.
+approximation_frames: u32,
+/// The camera and the sky's drift of the last frame recorded, which the motion of this
+/// one's pixels is taken from.
+previous: ?Previous,
+/// What DLSS shows the image at (shaders/modes/cloud_bench.slang's
+/// `bench_dlss_exposure`).
+exposure: gpu.Texture,
+/// DLSS as the last upscaled frame ran it; null until a frame upscales.
+dlss: ?Dlss,
+/// Marching the approximation for DLSS's inputs, and keeping it for the next frame's
+/// reprojection view.
+upscale_inputs: Kernel,
+keep_previous: Kernel,
 
 /// The bench's globals that a kernel may declare, named as in the shaders.
 const Global = enum {
@@ -100,6 +116,13 @@ const Global = enum {
     bench_points,
     bench_pixel_points,
     bench_point_count,
+    bench_depth,
+    bench_previous,
+    bench_dlss_color,
+    bench_dlss_depth,
+    bench_dlss_motion,
+    bench_dlss_exposure,
+    bench_upscaled,
     bench_air,
     bench_air_target,
     bench_sky,
@@ -202,37 +225,65 @@ pub const Run = struct {
     }
 };
 
-/// The reference's accumulation, at the image's size.
-const ReferenceSums = struct {
+/// At the image's size: the reference's accumulation and the approximation as DLSS
+/// upscales it.
+const ImageTargets = struct {
     size: [2]u32,
     sum: gpu.Texture,
+    upscaled: gpu.Texture,
     samples: u32 = 0,
 
-    fn init(device: gpu.Device, size: [2]u32) gpu.Error!ReferenceSums {
-        return .{ .size = size, .sum = try initAccumulation(device, size, "cloud bench reference") };
+    fn init(device: gpu.Device, size: [2]u32) gpu.Error!ImageTargets {
+        const sum = try initTarget(device, size, .rgba32_float, "cloud bench reference");
+        errdefer sum.deinit();
+        // DLSS clears what it writes.
+        const upscaled: gpu.Texture = try .init(device, .{
+            .kind = .@"2d",
+            .format = .rgba16_float,
+            .width = size[0],
+            .height = size[1],
+            .depth_or_layers = 1,
+            .usage = .{ .shader_resource = true, .unordered_access = true, .copy_destination = true },
+            .label = "cloud bench upscaled",
+        });
+        return .{ .size = size, .sum = sum, .upscaled = upscaled };
     }
 
-    fn deinit(sums: ReferenceSums) void {
-        sums.sum.deinit();
+    fn deinit(targets: ImageTargets) void {
+        targets.sum.deinit();
+        targets.upscaled.deinit();
     }
 };
 
-/// The approximation's accumulation, at its render size, and what the view network
-/// lists of its pixels.
-const ApproximationSums = struct {
+/// At the approximation's render size: its accumulation, its hit distances, its last
+/// frame's mean, DLSS's inputs, and what the view network lists of its pixels
+/// (shaders/modes/cloud_bench.slang's globals of the same names).
+const RenderTargets = struct {
     size: [2]u32,
     sum: gpu.Texture,
-    /// The view network's points, its pixels' marches, and the points' count and
-    /// groups (shaders/modes/cloud_bench.slang's `bench_points`, `bench_pixel_points`
-    /// and `bench_point_count`).
+    depth: gpu.Texture,
+    previous: gpu.Texture,
+    dlss_color: gpu.Texture,
+    dlss_depth: gpu.Texture,
+    dlss_motion: gpu.Texture,
     points: gpu.Buffer,
     pixel_points: gpu.Buffer,
     point_count: gpu.Buffer,
     samples: u32 = 0,
 
-    fn init(device: gpu.Device, size: [2]u32) gpu.Error!ApproximationSums {
-        const sum = try initAccumulation(device, size, "cloud bench approximation");
+    fn init(device: gpu.Device, size: [2]u32) gpu.Error!RenderTargets {
+        const sum = try initTarget(device, size, .rgba32_float, "cloud bench approximation");
         errdefer sum.deinit();
+        const depth = try initTarget(device, size, .r32_float, "cloud bench depth");
+        errdefer depth.deinit();
+        const previous = try initTarget(device, size, .rgba32_float, "cloud bench previous");
+        errdefer previous.deinit();
+        const dlss_color = try initTarget(device, size, .rgba16_float, "cloud bench dlss colour");
+        errdefer dlss_color.deinit();
+        const dlss_depth = try initTarget(device, size, .r32_float, "cloud bench dlss depth");
+        errdefer dlss_depth.deinit();
+        const dlss_motion = try initTarget(device, size, .rg16_float, "cloud bench dlss motion");
+        errdefer dlss_motion.deinit();
         const pixels = @as(u64, size[0]) * size[1];
         const points = try initListBuffer(device, pixels * scene.CloudBench.view_network_points_max, "cloud bench view network points");
         errdefer points.deinit();
@@ -245,24 +296,43 @@ const ApproximationSums = struct {
             .memory = .device,
             .label = "cloud bench view network point count",
         }, std.mem.asBytes(&@as([point_count_words]u32, @splat(0))));
-        return .{ .size = size, .sum = sum, .points = points, .pixel_points = pixel_points, .point_count = point_count };
+        return .{ .size = size, .sum = sum, .depth = depth, .previous = previous, .dlss_color = dlss_color, .dlss_depth = dlss_depth, .dlss_motion = dlss_motion, .points = points, .pixel_points = pixel_points, .point_count = point_count };
     }
 
-    fn deinit(sums: ApproximationSums) void {
-        sums.sum.deinit();
-        sums.points.deinit();
-        sums.pixel_points.deinit();
-        sums.point_count.deinit();
+    fn deinit(targets: RenderTargets) void {
+        targets.sum.deinit();
+        targets.depth.deinit();
+        targets.previous.deinit();
+        targets.dlss_color.deinit();
+        targets.dlss_depth.deinit();
+        targets.dlss_motion.deinit();
+        targets.points.deinit();
+        targets.pixel_points.deinit();
+        targets.point_count.deinit();
     }
 };
 
+const Previous = struct { uniforms: uniforms.FrameUniforms, drift: [2]f32 };
+
+/// DLSS's feature, and the scene its history holds. A cut resets the history: another
+/// view, atmosphere, set of named clouds, or sky of a new size or seed. Lighting and
+/// look settings do not, as DLSS follows a change of shading by itself and a reset
+/// leaves it aliased and flickering while it lasts.
+const Dlss = struct {
+    feature: gpu.DlssFeature,
+    desc: gpu.DlssFeature.Desc,
+    history: ?History,
+
+    const History = struct { view: u32, media: [4]f32, clouds: Clouds, sky: [2]f32 };
+};
+
 /// `held`, made anew at `size` where it is not already that size.
-fn sized(comptime Sums: type, device: gpu.Device, held: *?Sums, size: [2]u32) gpu.Error!*Sums {
-    if (held.*) |sums| {
-        if (std.mem.eql(u32, &sums.size, &size)) return &held.*.?;
+fn sized(comptime Targets: type, device: gpu.Device, held: *?Targets, size: [2]u32) gpu.Error!*Targets {
+    if (held.*) |targets| {
+        if (std.mem.eql(u32, &targets.size, &size)) return &held.*.?;
         // Frames in flight may still write them.
         try device.waitIdle();
-        sums.deinit();
+        targets.deinit();
         held.* = null;
     }
     held.* = try .init(device, size);
@@ -332,6 +402,10 @@ const Key = struct {
         key.bench.options[0] = 0;
         key.bench.march = @splat(0);
         key.bench.render = @splat(0);
+        key.bench.motion = @splat(0);
+        var flags: uniforms.CloudBenchFlags = @bitCast(key.bench.options[2]);
+        flags.jitter = false;
+        key.bench.options[2] = @bitCast(flags);
         return key;
     }
 };
@@ -370,6 +444,10 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer view_network_gather.deinit();
     const preview: Kernel = try .init(device, "modes/cloud_bench", "preview_main", &.{});
     errdefer preview.deinit();
+    const upscale_inputs: Kernel = try .init(device, "modes/cloud_bench", "upscale_inputs_main", &.{});
+    errdefer upscale_inputs.deinit();
+    const keep_previous: Kernel = try .init(device, "modes/cloud_bench", "keep_previous_main", &.{});
+    errdefer keep_previous.deinit();
     const cascades: Kernel = try .init(device, "modes/cloud_bench", "cascades_main", &.{});
     errdefer cascades.deinit();
     const parts: Kernel = try .init(device, "modes/cloud_bench", "parts_main", &.{});
@@ -435,6 +513,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     });
     errdefer blue_noise.deinit();
     try blue_noise.upload(device, .{ .x = 0, .y = 0, .z = 0, .width = BlueNoise.size, .height = BlueNoise.size, .depth = 1 }, &BlueNoise.generate(1), BlueNoise.size * BlueNoise.channels);
+    const exposure = try initTarget(device, .{ 1, 1 }, .r32_float, "cloud bench dlss exposure");
+    errdefer exposure.deinit();
     const laps: GpuLaps = try .init(device);
 
     return .{
@@ -468,20 +548,28 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .blue_noise = blue_noise,
         .atmosphere = atmosphere,
         .atmosphere_stale = true,
-        .reference_sums = null,
-        .approximation_sums = null,
+        .image_targets = null,
+        .render_targets = null,
         .voxel_pixels = 0,
         .light_key = null,
         .device = device,
         .laps = laps,
         .reference_key = null,
         .approximation_key = null,
+        .approximation_frames = 0,
+        .previous = null,
+        .exposure = exposure,
+        .dlss = null,
+        .upscale_inputs = upscale_inputs,
+        .keep_previous = keep_previous,
     };
 }
 
 pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
-    if (mode.approximation_sums) |sums| sums.deinit();
-    if (mode.reference_sums) |sums| sums.deinit();
+    if (mode.dlss) |dlss| dlss.feature.deinit();
+    mode.exposure.deinit();
+    if (mode.render_targets) |targets| targets.deinit();
+    if (mode.image_targets) |targets| targets.deinit();
     mode.laps.deinit();
     mode.blue_noise.deinit();
     mode.atmosphere.deinit();
@@ -500,6 +588,8 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.air_bake.deinit();
     mode.parts.deinit();
     mode.cascades.deinit();
+    mode.keep_previous.deinit();
+    mode.upscale_inputs.deinit();
     mode.preview.deinit();
     mode.view_network_gather.deinit();
     mode.view_network_points.deinit();
@@ -524,8 +614,12 @@ pub fn record(
     const bench = &bench_frame.cloud_bench;
     bench.centre = clouds.centre();
     const size = frame.uniforms.frame[1..3].*;
-    const reference_sums = try sized(ReferenceSums, shared.device, &mode.reference_sums, size);
-    const approximation_sums = try sized(ApproximationSums, shared.device, &mode.approximation_sums, frame.cloud_bench.render[0..2].*);
+    const upscaling = frame.cloud_upscaling;
+    const upscaled = upscaling.upscaler == .dlss and shared.device.dlss().available != 0;
+    if (upscaled) bench.render[0..2].* = try shared.device.dlssRenderSize(@fromBackingInt(@intCast(@backingInt(upscaling.dlss_quality))), size);
+    bench.render[3] = @intFromBool(upscaled);
+    const image_targets = try sized(ImageTargets, shared.device, &mode.image_targets, size);
+    const render_targets = try sized(RenderTargets, shared.device, &mode.render_targets, bench.render[0..2].*);
     const laps = &mode.laps;
     try laps.begin(command_list);
 
@@ -546,7 +640,7 @@ pub fn record(
     }
     const key: Key = .init(&bench_frame, clouds);
     if (mode.reference_key == null or !std.meta.eql(mode.reference_key.?, key)) {
-        reference_sums.samples = 0;
+        image_targets.samples = 0;
         mode.reference_key = key;
     }
 
@@ -554,10 +648,11 @@ pub fn record(
         .key = key,
         .scene = frame.scene,
         .march = frame.cloud_bench.march,
+        .jitter = @as(uniforms.CloudBenchFlags, @bitCast(frame.cloud_bench.options[2])).jitter or upscaled,
     };
     const restarted = mode.approximation_key == null or !std.meta.eql(mode.approximation_key.?, approximation_key);
     if (restarted) {
-        approximation_sums.samples = 0;
+        render_targets.samples = 0;
         mode.approximation_key = approximation_key;
     }
 
@@ -699,31 +794,122 @@ pub fn record(
         return;
     }
 
+    const previous = mode.previous orelse Previous{ .uniforms = frame.uniforms, .drift = sky[2..4].* };
+    mode.previous = .{ .uniforms = frame.uniforms, .drift = sky[2..4].* };
+    bench.previous_forward = previous.uniforms.camera_forward;
+    bench.previous_right = previous.uniforms.camera_right;
+    bench.previous_up = previous.uniforms.camera_up;
+    const units = bench.origin[3];
+    bench.motion[0..3].* = .{
+        frame.camera_step[0] / units - (sky[2] - previous.drift[0]),
+        frame.camera_step[1] / units,
+        frame.camera_step[2] / units - (sky[3] - previous.drift[1]),
+    };
+    bench.exposure[0] = frame.exposure;
+
     if (referenced) {
-        bench_frame.cloud_bench.samples = .{ reference_sums.samples, approximation_sums.samples, 0, 0 };
+        bench_frame.cloud_bench.samples = .{ image_targets.samples, render_targets.samples, 0, 0 };
         try mode.dispatch(mode.reference, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, "reference");
-        reference_sums.samples += 1;
+        image_targets.samples += 1;
     }
     if (view != .reference) {
-        bench_frame.cloud_bench.samples = .{ reference_sums.samples, approximation_sums.samples, 0, 0 };
-        const render_groups = mode.kernel.kernel.groupCount(.{ approximation_sums.size[0], approximation_sums.size[1], 1 });
+        // DLSS's history accumulates the upscaled approximation in our place.
+        if (upscaled) render_targets.samples = 0;
+        bench_frame.cloud_bench.samples = .{ image_targets.samples, render_targets.samples, 0, 0 };
+        const jittered = flags.jitter or upscaled;
+        bench_frame.cloud_bench.render[2] = if (jittered) mode.approximation_frames else render_targets.samples;
+        bench_frame.cloud_bench.jitter = if (jittered) jitterOffset(mode.approximation_frames, size, render_targets.size) else @splat(0);
+        mode.approximation_frames +%= 1;
+        const render_groups = mode.kernel.kernel.groupCount(.{ render_targets.size[0], render_targets.size[1], 1 });
         // The sphere light stands in for the octaves, which one bounce has none of.
         const lit = if (flags.view_network) mode.view_network else if (flags.sphere_light and frame.cloud_bench.options[1] > 1) mode.sphere_light else mode.approximation;
         try mode.dispatch(lit, command_list, shared, &bench_frame, render_groups);
         try laps.end(command_list, "march");
         if (flags.view_network) {
             try mode.dispatch(mode.view_network_point_groups, command_list, shared, &bench_frame, .{ 1, 1, 1 });
-            try run.dispatchIndirect(if (flags.narrow_mips) mode.view_network_points_mips else mode.view_network_points, approximation_sums.point_count, point_groups_offset);
+            try run.dispatchIndirect(if (flags.narrow_mips) mode.view_network_points_mips else mode.view_network_points, render_targets.point_count, point_groups_offset);
             try laps.end(command_list, "march: network");
             try mode.dispatch(mode.view_network_gather, command_list, shared, &bench_frame, render_groups);
             try laps.end(command_list, "march: gather");
         }
-        approximation_sums.samples += 1;
+        render_targets.samples += 1;
+        if (upscaled) {
+            try mode.dispatch(mode.upscale_inputs, command_list, shared, &bench_frame, render_groups);
+            try mode.upscale(command_list, upscaling, .{
+                .view = frame.cloud_bench.options[0],
+                .media = frame.scene.media,
+                .clouds = clouds,
+                .sky = .{ sky[0], frame.cloud_bench.sky_sizes[3] },
+            }, bench_frame.cloud_bench.jitter);
+            try laps.end(command_list, "dlss");
+        }
     }
-    bench_frame.cloud_bench.samples = .{ reference_sums.samples, approximation_sums.samples, 0, 0 };
+    bench_frame.cloud_bench.samples = .{ image_targets.samples, render_targets.samples, 0, 0 };
     try mode.dispatch(.{ .mode_kernel = mode.kernel, .globals = mode.resolve_globals }, command_list, shared, &bench_frame, pixel_groups);
     try laps.end(command_list, "resolve");
+    if (view == .reprojection) try mode.dispatch(mode.keep_previous, command_list, shared, &bench_frame, mode.kernel.kernel.groupCount(.{ render_targets.size[0], render_targets.size[1], 1 }));
+}
+
+/// Records DLSS's evaluation of this frame's inputs into the image's `upscaled`, making
+/// its feature anew for a new quality, preset or size. Its history restarts with the
+/// feature and with a cut to another `history`.
+fn upscale(mode: *CloudBench, command_list: gpu.CommandList, upscaling: scene.CloudBench.Upscaling, history: Dlss.History, jitter: [4]f32) gpu.Error!void {
+    const render_targets = &mode.render_targets.?;
+    const image_targets = &mode.image_targets.?;
+    const desc: gpu.DlssFeature.Desc = .{
+        .quality = @fromBackingInt(@intCast(@backingInt(upscaling.dlss_quality))),
+        .preset = @fromBackingInt(@intCast(@backingInt(upscaling.dlss_preset))),
+        .render = render_targets.size,
+        .display = image_targets.size,
+    };
+    if (mode.dlss) |dlss| if (!std.meta.eql(dlss.desc, desc)) {
+        // Frames in flight may still evaluate it.
+        try mode.device.waitIdle();
+        dlss.feature.deinit();
+        mode.dlss = null;
+    };
+    if (mode.dlss == null) mode.dlss = .{ .feature = try .init(mode.device, desc), .desc = desc, .history = null };
+    const dlss = &mode.dlss.?;
+    const reset = dlss.history == null or !std.meta.eql(dlss.history.?, history);
+    dlss.history = history;
+    try command_list.dlss(dlss.feature, .{
+        .color = render_targets.dlss_color,
+        .depth = render_targets.dlss_depth,
+        .motion = render_targets.dlss_motion,
+        .exposure = mode.exposure,
+        .output = image_targets.upscaled,
+        .jitter = .{ jitter[0], -jitter[1] },
+        .reset = reset,
+    });
+}
+
+comptime {
+    for (std.enums.values(scene.CloudBench.DlssQuality), std.enums.values(gpu.Device.DlssQuality)) |ours, native| std.debug.assert(std.mem.eql(u8, @tagName(ours), @tagName(native)));
+    for (std.enums.values(scene.CloudBench.DlssPreset), std.enums.values(gpu.DlssFeature.Preset)) |ours, native| std.debug.assert(std.mem.eql(u8, @tagName(ours), @tagName(native)));
+}
+
+/// The offset of the approximation's rays from their pixels' centres in its `frame`th
+/// frame, in its pixels: the Halton (2, 3) points from the second on, less a half,
+/// cycling over 8 for each pixel of the image a pixel of the approximation covers, the
+/// phases DLSS's programming guide asks of its jitter.
+fn jitterOffset(frame: u32, image: [2]u32, render: [2]u32) [4]f32 {
+    const covered = @as(f64, @floatFromInt(image[0] * image[1])) / @as(f64, @floatFromInt(render[0] * render[1]));
+    const phases: u32 = @intFromFloat(@ceil(8 * covered));
+    const index = frame % phases + 1;
+    return .{ halton(index, 2) - 0.5, halton(index, 3) - 0.5, 0, 0 };
+}
+
+/// The `index`th point of the van der Corput sequence in `base`.
+fn halton(index: u32, base: u32) f32 {
+    var point: f64 = 0;
+    var digit_weight: f64 = 1;
+    var rest = index;
+    while (rest > 0) : (rest /= base) {
+        digit_weight /= @floatFromInt(base);
+        point += digit_weight * @as(f64, @floatFromInt(rest % base));
+    }
+    return @floatCast(point);
 }
 
 /// The bench frame's position of `world`, planet-centred metres
@@ -812,8 +998,8 @@ pub fn invalidate(mode: *CloudBench, scene_uniforms: *const uniforms.SceneUnifor
 /// Samples in the reference and the approximation, for display.
 pub fn sampleCounts(mode: *const CloudBench) [2]u32 {
     return .{
-        if (mode.reference_sums) |sums| sums.samples else 0,
-        if (mode.approximation_sums) |sums| sums.samples else 0,
+        if (mode.image_targets) |sums| sums.samples else 0,
+        if (mode.render_targets) |sums| sums.samples else 0,
     };
 }
 
@@ -832,18 +1018,25 @@ fn dispatch(
 
 /// The bench's globals that `kernel` declares, bound, in `buffer`.
 fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, buffer: *[binding_count_max]gpu.CommandList.Binding) []const gpu.CommandList.Binding {
-    const reference_sums = &mode.reference_sums.?;
-    const approximation_sums = &mode.approximation_sums.?;
+    const image_targets = &mode.image_targets.?;
+    const render_targets = &mode.render_targets.?;
     var bindings: std.ArrayList(gpu.CommandList.Binding) = .initBuffer(buffer);
     inline for (comptime std.enums.values(Global)) |global| {
         if (kernel.globals.bench.get(global)) |param| {
             const resource: gpu.CommandList.Binding.Resource = switch (global) {
                 .bench => .{ .data = std.mem.asBytes(&frame.cloud_bench) },
-                .bench_reference => .{ .texture = reference_sums.sum },
-                .bench_approximation => .{ .texture = approximation_sums.sum },
-                .bench_points => .{ .buffer = approximation_sums.points },
-                .bench_pixel_points => .{ .buffer = approximation_sums.pixel_points },
-                .bench_point_count => .{ .buffer = approximation_sums.point_count },
+                .bench_reference => .{ .texture = image_targets.sum },
+                .bench_approximation => .{ .texture = render_targets.sum },
+                .bench_points => .{ .buffer = render_targets.points },
+                .bench_pixel_points => .{ .buffer = render_targets.pixel_points },
+                .bench_point_count => .{ .buffer = render_targets.point_count },
+                .bench_depth => .{ .texture = render_targets.depth },
+                .bench_previous => .{ .texture = render_targets.previous },
+                .bench_dlss_color => .{ .texture = render_targets.dlss_color },
+                .bench_dlss_depth => .{ .texture = render_targets.dlss_depth },
+                .bench_dlss_motion => .{ .texture = render_targets.dlss_motion },
+                .bench_dlss_exposure => .{ .texture = mode.exposure },
+                .bench_upscaled => .{ .texture = image_targets.upscaled },
                 .bench_air, .bench_air_target => .{ .texture = mode.air },
                 .bench_sky, .bench_sky_target => .{ .texture = mode.sky },
                 .bench_sun, .bench_sun_target => .{ .texture = mode.sun },
@@ -894,10 +1087,10 @@ fn initListBuffer(device: gpu.Device, elements: u64, label: [*:0]const u8) gpu.E
     }, null);
 }
 
-fn initAccumulation(device: gpu.Device, size: [2]u32, label: [*:0]const u8) gpu.Error!gpu.Texture {
+fn initTarget(device: gpu.Device, size: [2]u32, format: gpu.Texture.Format, label: [*:0]const u8) gpu.Error!gpu.Texture {
     return .init(device, .{
         .kind = .@"2d",
-        .format = .rgba32_float,
+        .format = format,
         .width = size[0],
         .height = size[1],
         .depth_or_layers = 1,

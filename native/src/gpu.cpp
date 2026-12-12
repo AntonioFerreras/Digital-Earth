@@ -119,11 +119,6 @@ struct en_kernel {
     uint32_t group_size[3];
 };
 
-struct en_cmd {
-    en_device *device;
-    ComPtr<rhi::ICommandEncoder> encoder;
-};
-
 struct en_fence {
     ComPtr<rhi::IFence> fence;
 };

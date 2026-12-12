@@ -123,6 +123,18 @@ pub const CloudBench = struct {
     /// at the image's size times this and is stretched to it bilinearly. The reference
     /// keeps the image's size.
     render_scale: f64 = 1,
+    /// Whether DLSS Super Resolution upscales the approximation, in the viewer alone,
+    /// and how. Upscaled, the approximation marches at the size DLSS's quality asks,
+    /// jitters, and lets DLSS's history accumulate it.
+    upscaling: Upscaling = .{},
+    /// The cloud coverage of a pixel from which its motion is the cloud's rather than
+    /// the sky's: at 0 any cloud, so that DLSS carries no thin fringe with the sky.
+    motion_cloud_coverage: f64 = 0,
+    /// Whether the approximation changes every frame, as an upscaler needs: each frame's
+    /// rays pass through their pixels' centres shifted by the next Halton (2, 3) point,
+    /// and its noise is keyed by the frame rather than by the samples accumulated, which
+    /// a moving camera or the wind restarts every frame.
+    jitter: bool = false,
     /// Per metre at unit density; the default is a real cumulus's, whose droplets
     /// leave a mean free path of about ten metres.
     extinction: f64 = 0.1,
@@ -620,7 +632,17 @@ pub const CloudBench = struct {
     /// them; `cascades` colours them by the cascade the view reads them from, the
     /// colours' swatches from the first cascade on in the image's bottom left corner:
     /// neither accumulation runs for these two.
-    pub const View = enum { reference, approximation, split, @"error", coverage, preview, cascades, classes, parts };
+    pub const View = enum { reference, approximation, split, @"error", coverage, preview, cascades, classes, parts, depth, motion, reprojection };
+
+    pub const Upscaling = struct {
+        upscaler: Upscaler = .off,
+        dlss_quality: DlssQuality = .balanced,
+        dlss_preset: DlssPreset = .m,
+    };
+    pub const Upscaler = enum { off, dlss };
+    /// As `gpu.Device.DlssQuality` and `gpu.DlssFeature.Preset`.
+    pub const DlssQuality = enum { dlaa, quality, balanced, performance, ultra_performance };
+    pub const DlssPreset = enum { default, k, l, m };
 
     /// The clouds the config names at most, and its name for a slot that holds one.
     pub const volume_count = 4;
@@ -817,7 +839,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool, image: [2]u32) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_traced or bench.sun_depth_read != .walk, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_sun_lattice = !bench.sun_traced and bench.view_network_narrow_sun == .lattice, .sun_lattice = !bench.sun_traced and bench.light == .view_network and bench.sun_depth_read == .lattice, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .narrow_mips = bench.view_network_mip_taps, .sun_trace = bench.sun_traced };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .sun_rays = bench.sun_traced or bench.sun_depth_read != .walk, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_sun_lattice = !bench.sun_traced and bench.view_network_narrow_sun == .lattice, .sun_lattice = !bench.sun_traced and bench.light == .view_network and bench.sun_depth_read == .lattice, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .narrow_mips = bench.view_network_mip_taps, .sun_trace = bench.sun_traced, .jitter = bench.jitter };
         return .{
             .medium = .{ @floatCast(if (bench.sky_side > 0 and bench.sky_shapes == .cumulus) Cumulus.extinctionMax(bench.cumulus_dilution_radii) else bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
             .origin = origin,
@@ -860,6 +882,12 @@ pub const CloudBench = struct {
             .cumulus_density = .{ @floatFromInt(@backingInt(bench.cumulus_density_fade)), @floatFromInt(@intFromBool(bench.cumulus_fringe == .sphere)), @floatCast(bench.cumulus_wisped_spheres), @floatCast(bench.cumulus_wisped_spheres_max_amount) },
             .cumulus_shreds = .{ @floatCast(bench.cumulus_fractus_lift), @floatCast(bench.cumulus_fractus_core), @floatCast(bench.cumulus_fractus_stretch), @floatCast(bench.cumulus_fractus_wisps) },
             .render = bench.renderSize(image) ++ [2]u32{ 0, 0 },
+            .jitter = @splat(0),
+            .previous_forward = @splat(0),
+            .previous_right = @splat(0),
+            .previous_up = @splat(0),
+            .motion = .{ 0, 0, 0, @floatCast(bench.motion_cloud_coverage) },
+            .exposure = @splat(0),
         };
     }
 

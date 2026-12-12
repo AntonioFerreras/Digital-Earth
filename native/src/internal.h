@@ -129,3 +129,8 @@ struct en_device {
 struct en_texture {
     rhi::ComPtr<rhi::ITexture> texture;
 };
+
+struct en_cmd {
+    en_device *device;
+    rhi::ComPtr<rhi::ICommandEncoder> encoder;
+};

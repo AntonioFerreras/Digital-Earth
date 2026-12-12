@@ -7,11 +7,13 @@
 #include <vulkan/vulkan.h>
 
 #include <nvsdk_ngx_helpers.h>
+#include <nvsdk_ngx_helpers_vk.h>
 #include <nvsdk_ngx_vk.h>
 
 #include <dlfcn.h>
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +31,64 @@ constexpr uint32_t nvidia_vendor_id = 0x10de;
 
 std::string describe(NVSDK_NGX_Result result) {
     return std::format("NGX result {:#x}", uint32_t(result));
+}
+
+NVSDK_NGX_PerfQuality_Value perf_quality(en_dlss_quality quality) {
+    static constexpr NVSDK_NGX_PerfQuality_Value values[] = {
+        NVSDK_NGX_PerfQuality_Value_DLAA, NVSDK_NGX_PerfQuality_Value_MaxQuality,
+        NVSDK_NGX_PerfQuality_Value_Balanced, NVSDK_NGX_PerfQuality_Value_MaxPerf,
+        NVSDK_NGX_PerfQuality_Value_UltraPerformance};
+    if (uint32_t(quality) >= std::size(values))
+        raise(EN_ERR_INVALID_ARGUMENT, "unknown en_dlss_quality");
+    return values[quality];
+}
+
+NVSDK_NGX_DLSS_Hint_Render_Preset render_preset(en_dlss_preset preset) {
+    static constexpr NVSDK_NGX_DLSS_Hint_Render_Preset presets[] = {
+        NVSDK_NGX_DLSS_Hint_Render_Preset_Default, NVSDK_NGX_DLSS_Hint_Render_Preset_K,
+        NVSDK_NGX_DLSS_Hint_Render_Preset_L, NVSDK_NGX_DLSS_Hint_Render_Preset_M};
+    if (uint32_t(preset) >= std::size(presets))
+        raise(EN_ERR_INVALID_ARGUMENT, "unknown en_dlss_preset");
+    return presets[preset];
+}
+
+// An image as NGX reads it. Taken when the evaluation is recorded and copied into the
+// command list, so it holds no pointers to the recording's stack.
+struct Image {
+    VkImage image;
+    VkImageView view;
+    VkFormat format;
+    uint32_t width, height;
+};
+
+VkFormat vulkan_format(rhi::Format format) {
+    switch (format) {
+    case rhi::Format::RGBA16Float: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case rhi::Format::RGBA32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case rhi::Format::RG16Float: return VK_FORMAT_R16G16_SFLOAT;
+    case rhi::Format::R32Float: return VK_FORMAT_R32_SFLOAT;
+    case rhi::Format::R16Float: return VK_FORMAT_R16_SFLOAT;
+    default: raise(EN_ERR_INVALID_ARGUMENT, "DLSS takes float textures only");
+    }
+}
+
+Image image_of(rhi::ITexture &texture) {
+    rhi::NativeHandle image, view;
+    check(texture.getNativeHandle(&image), "getNativeHandle");
+    check(texture.getDefaultView()->getNativeHandle(&view), "getNativeHandle");
+    const rhi::TextureDesc &desc = texture.getDesc();
+    return {reinterpret_cast<VkImage>(image.value), reinterpret_cast<VkImageView>(view.value),
+            vulkan_format(desc.format), desc.size.width, desc.size.height};
+}
+
+NVSDK_NGX_Resource_VK resource(const Image &image, bool written) {
+    return NVSDK_NGX_Create_ImageView_Resource_VK(image.view, image.image,
+                                                  {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                                                  image.format, image.width, image.height, written);
+}
+
+VkCommandBuffer command_buffer(const rhi::ExecuteCallbackContext *context) {
+    return reinterpret_cast<VkCommandBuffer>(context->nativeHandle.value);
 }
 
 // Where NGX writes its logs and keeps downloaded models: it must be writable, or NGX fails
@@ -274,9 +334,139 @@ std::unique_ptr<Dlss, DlssDeleter> start_dlss(rhi::IDevice &device, DlssRequest 
 
 } // namespace en
 
-#else
+struct en_dlss_feature {
+    NVSDK_NGX_Parameter *parameters = nullptr;
+    NVSDK_NGX_Handle *handle = nullptr;
+    // The result of an evaluation that failed, which runs where no caller can be told:
+    // the next en_cmd_dlss raises it.
+    std::atomic<uint32_t> failure{0};
+
+    en_dlss_feature() = default;
+    en_dlss_feature(const en_dlss_feature &) = delete;
+    en_dlss_feature &operator=(const en_dlss_feature &) = delete;
+    ~en_dlss_feature() {
+        if (handle)
+            NVSDK_NGX_VULKAN_ReleaseFeature(handle);
+        if (parameters)
+            NVSDK_NGX_VULKAN_DestroyParameters(parameters);
+    }
+};
 
 namespace en {
+
+void create_feature(en_device &device, const en_dlss_feature_desc &desc,
+                    en_dlss_feature &feature) {
+    NVSDK_NGX_Result result = NVSDK_NGX_VULKAN_AllocateParameters(&feature.parameters);
+    if (NVSDK_NGX_FAILED(result))
+        raise(EN_ERR_INTERNAL, "NGX's feature parameters: " + describe(result));
+    const NVSDK_NGX_DLSS_Hint_Render_Preset preset = render_preset(desc.preset);
+    for (const char *hint : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance})
+        NVSDK_NGX_Parameter_SetUI(feature.parameters, hint, preset);
+    // Motion is at render size and from unjittered centres; depth is reversed. Our own
+    // exposure is handed over in a texture rather than measured by DLSS.
+    struct Creation {
+        en_dlss_feature *feature;
+        NVSDK_NGX_DLSS_Create_Params params;
+        NVSDK_NGX_Result result;
+    } creation{&feature, {}, NVSDK_NGX_Result_Fail};
+    creation.params.Feature = {desc.render_width, desc.render_height, desc.display_width,
+                               desc.display_height, perf_quality(desc.quality)};
+    creation.params.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+                                           NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+                                           NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+    rhi::ComPtr<rhi::ICommandEncoder> encoder;
+    check(device.queue->createCommandEncoder(encoder.writeRef()), "createCommandEncoder");
+    // The callback runs before the wait below, so it may write the creation on this stack.
+    Creation *const pointer = &creation;
+    rhi::ExecuteCallbackDesc call;
+    call.userData = &pointer;
+    call.userDataSize = sizeof pointer;
+    call.callback = [](const rhi::ExecuteCallbackContext *context, void *, const void *data,
+                       rhi::Size) {
+        Creation *held;
+        std::memcpy(&held, data, sizeof held);
+        auto &c = *held;
+        c.result = NGX_VULKAN_CREATE_DLSS_EXT(command_buffer(context), 1, 1, &c.feature->handle,
+                                              c.feature->parameters, &c.params);
+    };
+    encoder->executeCallback(call);
+    submit(device, *encoder);
+    check(device.queue->waitOnHost(), "waitOnHost");
+    if (NVSDK_NGX_FAILED(creation.result))
+        raise(EN_ERR_INTERNAL, "DLSS's feature was not created: " + describe(creation.result));
+}
+
+void record_dlss(en_cmd &cmd, en_dlss_feature &feature, const en_dlss_inputs &inputs) {
+    if (const uint32_t failure = feature.failure.exchange(0))
+        raise(EN_ERR_INTERNAL,
+              "an earlier DLSS evaluation failed: " + describe(NVSDK_NGX_Result(failure)));
+    struct Evaluation {
+        en_dlss_feature *feature;
+        Image color, depth, motion, exposure, output;
+        float jitter[2];
+        int reset;
+    };
+    rhi::ITexture *read[] = {deref(inputs.color, "color").texture,
+                             deref(inputs.depth, "depth").texture,
+                             deref(inputs.motion, "motion").texture,
+                             deref(inputs.exposure, "exposure").texture};
+    rhi::ITexture &written = *deref(inputs.output, "output").texture;
+    const Evaluation evaluation{&feature,
+                                image_of(*read[0]),
+                                image_of(*read[1]),
+                                image_of(*read[2]),
+                                image_of(*read[3]),
+                                image_of(written),
+                                {inputs.jitter_x, inputs.jitter_y},
+                                inputs.reset != 0};
+    for (rhi::ITexture *texture : read)
+        cmd.encoder->setTextureState(texture, rhi::ResourceState::ShaderResource);
+    cmd.encoder->setTextureState(&written, rhi::ResourceState::UnorderedAccess);
+    rhi::ExecuteCallbackDesc call;
+    call.userData = &evaluation;
+    call.userDataSize = sizeof evaluation;
+    call.callback = [](const rhi::ExecuteCallbackContext *context, void *, const void *data,
+                       rhi::Size) {
+        Evaluation e;
+        std::memcpy(&e, data, sizeof e);
+        NVSDK_NGX_Resource_VK color = resource(e.color, false), depth = resource(e.depth, false),
+                              motion = resource(e.motion, false),
+                              exposure = resource(e.exposure, false),
+                              output = resource(e.output, true);
+        NVSDK_NGX_VK_DLSS_Eval_Params params{};
+        params.Feature.pInColor = &color;
+        params.Feature.pInOutput = &output;
+        params.pInDepth = &depth;
+        params.pInMotionVectors = &motion;
+        params.pInExposureTexture = &exposure;
+        // NGX takes the pixel's centre from the ray, the negative of the ray's offset.
+        params.InJitterOffsetX = -e.jitter[0];
+        params.InJitterOffsetY = -e.jitter[1];
+        params.InRenderSubrectDimensions = {e.color.width, e.color.height};
+        params.InReset = e.reset;
+        const NVSDK_NGX_Result result = NGX_VULKAN_EVALUATE_DLSS_EXT(
+            command_buffer(context), e.feature->handle, e.feature->parameters, &params);
+        if (NVSDK_NGX_FAILED(result))
+            e.feature->failure = uint32_t(result);
+    };
+    cmd.encoder->executeCallback(call);
+}
+
+} // namespace en
+
+#else
+
+struct en_dlss_feature {};
+
+namespace en {
+
+void create_feature(en_device &, const en_dlss_feature_desc &, en_dlss_feature &) {}
+
+void record_dlss(en_cmd &, en_dlss_feature &, const en_dlss_inputs &) {}
 
 class Dlss {};
 
@@ -308,19 +498,39 @@ en_status en_dlss_render_size(const en_device *device, en_dlss_quality quality,
         if (!d.dlss)
             en::raise(EN_ERR_UNSUPPORTED, "DLSS is not available: " + d.dlss_reason);
 #if defined(EN_DLSS)
-        static constexpr NVSDK_NGX_PerfQuality_Value values[] = {
-            NVSDK_NGX_PerfQuality_Value_DLAA, NVSDK_NGX_PerfQuality_Value_MaxQuality,
-            NVSDK_NGX_PerfQuality_Value_Balanced, NVSDK_NGX_PerfQuality_Value_MaxPerf,
-            NVSDK_NGX_PerfQuality_Value_UltraPerformance};
-        if (uint32_t(quality) >= std::size(values))
-            en::raise(EN_ERR_INVALID_ARGUMENT, "unknown en_dlss_quality");
         unsigned int max_width = 0, max_height = 0, min_width = 0, min_height = 0;
         float sharpness = 0;
         const NVSDK_NGX_Result result = NGX_DLSS_GET_OPTIMAL_SETTINGS(
-            &d.dlss->capabilities(), display_width, display_height, values[quality], &width,
+            &d.dlss->capabilities(), display_width, display_height, en::perf_quality(quality), &width,
             &height, &max_width, &max_height, &min_width, &min_height, &sharpness);
         if (NVSDK_NGX_FAILED(result))
             en::raise(EN_ERR_INTERNAL, "DLSS's render size query failed: " + en::describe(result));
 #endif
+    });
+}
+
+en_status en_dlss_feature_create(en_device *device, const en_dlss_feature_desc *desc,
+                                 en_dlss_feature **out) {
+    return en::guard([&] {
+        auto &d = en::deref(device, "device");
+        const auto &f = en::deref(desc, "desc");
+        en::deref(out, "out") = nullptr;
+        if (!d.dlss)
+            en::raise(EN_ERR_UNSUPPORTED, "DLSS is not available: " + d.dlss_reason);
+        if (!f.render_width || !f.render_height || f.render_width > f.display_width ||
+            f.render_height > f.display_height)
+            en::raise(EN_ERR_INVALID_ARGUMENT, "the render size must lie within the display's");
+        auto feature = std::make_unique<en_dlss_feature>();
+        en::create_feature(d, f, *feature);
+        *out = feature.release();
+    });
+}
+
+void en_dlss_feature_destroy(en_dlss_feature *feature) { delete feature; }
+
+en_status en_cmd_dlss(en_cmd *cmd, en_dlss_feature *feature, const en_dlss_inputs *inputs) {
+    return en::guard([&] {
+        en::record_dlss(en::deref(cmd, "cmd"), en::deref(feature, "feature"),
+                        en::deref(inputs, "inputs"));
     });
 }

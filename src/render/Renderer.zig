@@ -116,6 +116,8 @@ image: gpu.Texture,
 /// The uniforms of the last frame, except that `frame[0]` already counts it: it is the
 /// number of samples in `accum` and the index of the next frame.
 frame_uniforms: uniforms.FrameUniforms,
+/// The last frame's camera position, null before the first.
+previous_position: ?View.Vec3,
 
 /// Resources every mode reads and none owns.
 pub const Shared = struct {
@@ -147,6 +149,12 @@ pub const Frame = struct {
     /// of each in `Shared.cloud_volumes`.
     cloud_bench: uniforms.CloudBenchUniforms,
     cloud_volumes: [scene.CloudBench.volume_count]scene.CloudBench.Placement = @splat(.{}),
+    cloud_upscaling: scene.CloudBench.Upscaling = .{},
+    /// How far the camera moved since the previous frame, metres, taken from its f64
+    /// positions.
+    camera_step: [3]f32 = @splat(0),
+    /// Post's exposure stops, `Post.Tone.exposure`.
+    exposure: f32 = 0,
     /// Sums of the samples so far; rows count from the bottom of the image.
     accum: gpu.Texture,
 };
@@ -306,6 +314,7 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
         .accum = accum,
         .image = image,
         .frame_uniforms = resetUniforms(options.size, options.seed),
+        .previous_position = null,
     };
 }
 
@@ -356,8 +365,12 @@ pub fn render(renderer: *Renderer, view: View, tone: Post.Tone) Post.RecordError
         .scene = renderer.sceneUniforms(),
         .cloud_bench = renderer.cloud_bench.benchUniforms(renderer.single_scattering, renderer.size()),
         .cloud_volumes = renderer.cloud_bench.volumes,
+        .cloud_upscaling = renderer.cloud_bench.upscaling,
+        .camera_step = if (renderer.previous_position) |previous| @as(@Vector(3, f32), @floatCast(view.position - previous)) else @splat(0),
+        .exposure = @floatCast(tone.exposure),
         .accum = renderer.accum,
     };
+    renderer.previous_position = view.position;
     const command_list: gpu.CommandList = try .begin(renderer.shared.device);
     const streamer = if (renderer.tile_streamer) |*streamer| streamer else null;
     const recorded = switch (renderer.mode) {

@@ -14,6 +14,7 @@ pub const CommandList = @import("gpu/CommandList.zig");
 pub const Fence = @import("gpu/Fence.zig");
 pub const Timer = @import("gpu/Timer.zig");
 pub const Surface = @import("gpu/Surface.zig");
+pub const DlssFeature = @import("gpu/DlssFeature.zig");
 
 const log = std.log.scoped(.gpu);
 

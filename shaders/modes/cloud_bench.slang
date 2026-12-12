@@ -23,12 +23,33 @@ import common.sampling;
 import common.spherical_harmonics;
 import shared.bindings;
 import shared.uniforms;
+import spectral.cie;
 
 [format("rgba32f")]
 RWTexture2D<float4> bench_reference;
 // rgb: radiance; a: the cloud's opacity along the view.
 [format("rgba32f")]
 RWTexture2D<float4> bench_approximation;
+// At the approximation's size: this frame's hit distance along the view, bench units, or
+// -1 where the view hits no cloud; and the previous frame's approximation, which the
+// reprojection view carries forward.
+[format("r32f")]
+RWTexture2D<float> bench_depth;
+[format("rgba32f")]
+RWTexture2D<float4> bench_previous;
+// What DLSS reads, row 0 at the top (src/gpu/DlssFeature.zig): the colour, depth and
+// motion at the approximation's size and the exposure; and what it writes, at the
+// image's size.
+[format("rgba16f")]
+RWTexture2D<float4> bench_dlss_color;
+[format("r32f")]
+RWTexture2D<float> bench_dlss_depth;
+[format("rg16f")]
+RWTexture2D<float2> bench_dlss_motion;
+[format("r32f")]
+RWTexture2D<float> bench_dlss_exposure;
+[format("rgba16f")]
+RWTexture2D<float4> bench_upscaled;
 // modes/cloud_bench_sky.slang's: at x 0 the sun's irradiance, from x 1 on the
 // harmonics of the sky's radiance; and the sky by direction, for the light.
 Texture2D<float4> bench_sun;
@@ -43,11 +64,10 @@ static const float MARCH_STEP_VOXELS = 0.5;
 // Where along its length each of the approximation's steps is read, in [0, 1), in y
 // where along theirs the steps of its first step's walk towards the sun are, and in z
 // where along theirs the air's are: with CLOUD_BENCH_BLUE_NOISE channels of the blue
-// noise tile at the pixel, each shifted
-// per accumulated sample by a step of the R4 sequence (Roberts 2018), so that the
-// phases of a sample stay blue across the screen while a pixel's samples stratify; the
-// shift wraps in 32-bit fixed point, which no sample count degrades. Without it, the
-// hash.
+// noise tile at the pixel, each shifted per `sample`, an accumulated sample or a
+// frame, by a step of the R4 sequence (Roberts 2018), so that the phases of a sample
+// stay blue across the screen while a pixel's samples stratify; the shift wraps in
+// 32-bit fixed point, which no sample count degrades. Without it, the hash.
 float3 step_phases(uint2 pixel, uint sample, Rng rng)
 {
     if ((bench.options.z & CLOUD_BENCH_BLUE_NOISE) == 0)
@@ -111,23 +131,31 @@ struct Light
 
 // The camera ray of the pixel of an image of `size` pixels, in the bench frame: through
 // a point drawn within the pixel, which antialiases the reference, or through the
-// pixel's centre, which spares the approximation the wisps' sub-pixel noise.
+// pixel's centre shifted by `offset`, which spares the approximation the wisps'
+// sub-pixel noise within a frame.
 struct CameraRay
 {
     PixelSample s;
     float3 pos;
     float3 dir;
 
-    __init(uint2 thread, uint2 size, uint sample_index, bool pixel_jitter)
+    __init(uint2 thread, uint2 size, uint sample_index, bool pixel_jitter, float2 offset)
     {
         s = PixelSample(thread);
         s.valid = all(thread < size);
         // Each accumulation keys its own samples, as either restarts alone.
         s.rng = Rng(thread, sample_index + frame.frame.w);
-        dir = camera_direction(float2(thread) + (pixel_jitter ? s.rng.next4().xy : float2(0.5)), float2(size));
+        dir = camera_direction(float2(thread) + (pixel_jitter ? s.rng.next4().xy : 0.5 + offset), float2(size));
         pos = to_bench(frame.camera_position.xyz);
     }
 };
+
+// The approximation's ray of the thread's pixel at its render size, keyed and shifted
+// as the bench says for this frame.
+CameraRay approximation_ray(uint2 thread)
+{
+    return CameraRay(thread, bench.render.xy, bench.render.z, false, bench.jitter.xy);
+}
 
 // What the clouds extinguish per bench unit at full density.
 float bench_extinction()
@@ -139,7 +167,7 @@ float bench_extinction()
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void reference_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, bench.samples.x, true);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, bench.samples.x, true, float2(0.0));
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -401,15 +429,16 @@ float march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float 
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void approximation_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
+    CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     ViewMarch march = ViewMarch(ray.pos, ray.dir, bench.options.y > 1);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
     float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
+    bench_depth[ray.s.pixel] = depth;
 }
 
 // The sphere light's march along the view (clouds/sphere_graph.slang). The sun's beam
@@ -636,10 +665,10 @@ static const uint POINT_CASCADE_BITS = 3;
 [require(spvGroupNonUniform, spvGroupNonUniformBallot, spvGroupNonUniformArithmetic)]
 void view_network_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
+    CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     NetworkMarch march = NetworkMarch(ray.dir, phases.y, ray.s.rng.next4().x, phases.x);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
     uint wave_found = WaveActiveSum(march.found);
@@ -719,7 +748,7 @@ void light_point<let MIPS : bool>(uint3 group, uint index)
     uint4 listed = bench_points[at];
     float3 pos = asfloat(listed.xyz);
     uint pixel = listed.w >> POINT_CASCADE_BITS;
-    float3 view = camera_direction(float2(pixel % bench.render.x, pixel / bench.render.x) + 0.5, float2(bench.render.xy));
+    float3 view = camera_direction(float2(pixel % bench.render.x, pixel / bench.render.x) + 0.5 + bench.jitter.xy, float2(bench.render.xy));
     Light light = Light();
     float3 radiance = 0.0;
     uint near = listed.w & ((1u << POINT_CASCADE_BITS) - 1);
@@ -728,7 +757,7 @@ void light_point<let MIPS : bool>(uint3 group, uint index)
     {
         if ((bench.options.z & CLOUD_BENCH_VIEW_AVERAGE) != 0)
         {
-            Rng rng = Rng(uint2(pixel, at), bench.samples.y + frame.frame.w);
+            Rng rng = Rng(uint2(pixel, at), bench.render.z + frame.frame.w);
             pos = averaged_point(pos, near, walk, rng);
         }
         float towards = walk.sun_depth(pos, bench_extinction(), FLOAT_MAX, 0.5);
@@ -753,10 +782,10 @@ void light_point<let MIPS : bool>(uint3 group, uint index)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void view_network_gather(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
+    CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     uint pixel = ray.s.pixel.y * bench.render.x + ray.s.pixel.x;
     uint4 marched = bench_pixel_points[3 * pixel];
     uint4 points = bench_pixel_points[3 * pixel + 1];
@@ -765,9 +794,11 @@ void view_network_gather(uint3 thread: SV_DispatchThreadID)
         lit += asfloat(bench_points[points.y + k].xyz);
     float3 radiance = asfloat(marched.xyz) + lit / float(clamp(bench.detail.w, 1, VIEW_NETWORK_POINTS_MAX));
     float transmittance = asfloat(marched.w);
-    radiance = Light().through_air(ray.dir, radiance, float3(transmittance), asfloat(points.x), phases.z);
+    float depth = asfloat(points.x);
+    radiance = Light().through_air(ray.dir, radiance, float3(transmittance), depth, phases.z);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - transmittance);
+    bench_depth[ray.s.pixel] = depth;
 }
 
 // The approximation by the sphere light. The rescaled medium counts the light the
@@ -777,15 +808,16 @@ void view_network_gather(uint3 thread: SV_DispatchThreadID)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void sphere_light_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, bench.render.xy, bench.samples.y, false);
+    CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.samples.y + frame.frame.w, ray.s.rng);
+    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     LightMarch march = LightMarch(ray.dir, phases.y);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
     float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);
     float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
     bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - exp(-march.view_depth));
+    bench_depth[ray.s.pixel] = depth;
 }
 
 // The optical depth along the view past which the preview shows the cloud opaque.
@@ -798,7 +830,7 @@ static const float PREVIEW_DEPTH_MAX = 6.0;
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void preview_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false, float2(0.0));
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -837,7 +869,7 @@ bool swatch_at(uint2 pixel, uint count, out uint swatch)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void cascades_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false, float2(0.0));
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -904,7 +936,7 @@ float3 nearest_colour(float3 point, uint cascade, uint3 brick, bool parts)
 [numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
 void parts_main(uint3 thread: SV_DispatchThreadID)
 {
-    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false);
+    CameraRay ray = CameraRay(thread.xy, frame.frame.yz, 0, false, float2(0.0));
     if (!ray.s.valid)
         return;
     Light light = Light();
@@ -937,20 +969,84 @@ void parts_main(uint3 thread: SV_DispatchThreadID)
 static const float3 BRIGHTER_TINT = float3(1.0, 0.15, 0.1);
 static const float3 DARKER_TINT = float3(0.1, 0.35, 1.0);
 
-// The approximation's sum at the image's `pixel`, stretched bilinearly from its render
-// size. A texel with no weight is left out rather than weighed by zero, so that where
-// every pixel's centre lies on a texel's, as at the image's size, that texel is read
-// alone and as it is.
-float4 approximation_at(uint2 pixel)
+// `texture` of the approximation's size at `at`, in its texels from their centres,
+// bilinearly and clamped to its edges. A texel with no weight is left out rather than
+// weighed by zero, so that at a texel's centre that texel is read alone and as it is.
+float4 bilinear(RWTexture2D<float4> texture, float2 at)
 {
     float2 size = float2(bench.render.xy);
-    float2 at = clamp((float2(pixel) + 0.5) * (size / float2(frame.frame.yz)) - 0.5, 0.0, size - 1.0);
-    uint2 low = uint2(at);
+    float2 inside = clamp(at, 0.0, size - 1.0);
+    uint2 low = uint2(inside);
     uint2 high = min(low + 1, bench.render.xy - 1);
-    float2 t = at - float2(low);
-    float4 bottom = stretch(bench_approximation[low], bench_approximation[uint2(high.x, low.y)], t.x);
-    float4 top = stretch(bench_approximation[uint2(low.x, high.y)], bench_approximation[high], t.x);
+    float2 t = inside - float2(low);
+    float4 bottom = stretch(texture[low], texture[uint2(high.x, low.y)], t.x);
+    float4 top = stretch(texture[uint2(low.x, high.y)], texture[high], t.x);
     return stretch(bottom, top, t.y);
+}
+
+// Where the image's `pixel` centre lies in the approximation's texels, from their
+// centres: on a texel's centre at the image's size.
+float2 render_point(uint2 pixel)
+{
+    return (float2(pixel) + 0.5) * (float2(bench.render.xy) / float2(frame.frame.yz)) - 0.5;
+}
+
+// Whether the approximation's pixel moves with its cloud: one it hits at `depth` and
+// covers by `coverage`, as `motion.w` asks.
+bool moves_with_cloud(float depth, float coverage)
+{
+    return depth >= 0.0 && coverage >= bench.motion.w;
+}
+
+// Where the centre of the approximation's `pixel` was in the previous frame, from where
+// it is now, its pixels. A point of cloud `depth` along the view was where the camera's
+// move against the clouds leaves it; the sky is as far as a direction.
+float2 motion_of(uint2 pixel, float depth, float coverage)
+{
+    float2 size = float2(bench.render.xy);
+    float2 centre = float2(pixel) + 0.5;
+    float3 dir = camera_direction(centre, size);
+    float3 seen = moves_with_cloud(depth, coverage) ? depth * dir + bench.motion.xyz : dir;
+    float ahead = dot(seen, bench.previous_forward.xyz);
+    float half_height = bench.previous_forward.w;
+    float2 plane = float2(dot(seen, bench.previous_right.xyz) / (half_height * bench.previous_right.w), dot(seen, bench.previous_up.xyz) / half_height) / ahead;
+    return 0.5 * (plane + 1.0) * size - centre;
+}
+
+// The largest finite half float, past which DLSS's rgba16f colour would be infinite.
+static const float HALF_MAX = 65504.0;
+
+// DLSS's inputs for the approximation's pixel, this frame's alone, row 0 at the top: its
+// colour, its reversed depth with the near plane a bench unit away, 0 on the sky (DLSS
+// only compares depths, so where that plane lies is free), and its motion; and from the
+// first thread, the exposure Post shows the image at.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void upscale_inputs_main(uint3 thread: SV_DispatchThreadID)
+{
+    if (all(thread.xy == 0))
+        bench_dlss_exposure[uint2(0, 0)] = exp2(bench.exposure.x + ORIGINAL_ESTIMATOR_STOPS);
+    uint2 pixel = thread.xy;
+    if (any(pixel >= bench.render.xy))
+        return;
+    uint2 from_top = uint2(pixel.x, bench.render.y - 1 - pixel.y);
+    float4 approximation = bench_approximation[pixel];
+    float depth = bench_depth[pixel];
+    bench_dlss_color[from_top] = float4(min(approximation.rgb, HALF_MAX), 1.0);
+    float along = depth * dot(camera_direction(float2(pixel) + 0.5, float2(bench.render.xy)), frame.camera_forward.xyz);
+    bench_dlss_depth[from_top] = moves_with_cloud(depth, approximation.a) ? min(1.0 / along, 1.0) : 0.0;
+    float2 motion = motion_of(pixel, depth, approximation.a);
+    bench_dlss_motion[from_top] = float2(motion.x, -motion.y);
+}
+
+// Keeps the approximation's mean for the next frame's reprojection view.
+[shader("compute")]
+[numthreads(MODE_GROUP_SIZE, MODE_GROUP_SIZE, 1)]
+void keep_previous_main(uint3 thread: SV_DispatchThreadID)
+{
+    if (any(thread.xy >= bench.render.xy))
+        return;
+    bench_previous[thread.xy] = bench_approximation[thread.xy] / float(bench.samples.y);
 }
 
 float4 stretch(float4 near, float4 far, float t)
@@ -968,7 +1064,13 @@ void resolve_main(uint3 thread: SV_DispatchThreadID)
     if (!s.valid)
         return;
     float3 reference = bench.samples.x > 0 ? bench_reference[s.pixel].rgb / float(bench.samples.x) : float3(0.0);
-    float4 approximation = bench.samples.y > 0 ? approximation_at(s.pixel) / float(bench.samples.y) : float4(0.0);
+    float4 approximation = bench.samples.y > 0 ? bilinear(bench_approximation, render_point(s.pixel)) / float(bench.samples.y) : float4(0.0);
+    if (bench.render.w != 0)
+        approximation.rgb = bench_upscaled[uint2(s.pixel.x, frame.frame.z - 1 - s.pixel.y)].rgb;
+    // The approximation's pixel under the image's.
+    uint2 under = min(uint2(render_point(s.pixel) + 0.5), bench.render.xy - 1);
+    // What undoes Post's exposure, for the views of values rather than of light.
+    float unexposed = exp2(-(bench.exposure.x + ORIGINAL_ESTIMATOR_STOPS));
     float3 shown;
     switch (bench.options.x)
     {
@@ -990,6 +1092,27 @@ void resolve_main(uint3 thread: SV_DispatchThreadID)
         float error = clamp(log2(dot(approximation.rgb, REC709_LUMINANCE) / luminance), -1.0, 1.0);
         float3 tint = lerp(float3(1.0), error > 0.0 ? BRIGHTER_TINT : DARKER_TINT, abs(error));
         shown = luminance > 0.0 ? luminance * tint : float3(0.0);
+        break;
+    }
+    case CLOUD_BENCH_VIEW_DEPTH:
+    {
+        float depth = bench_depth[under];
+        shown = (depth >= 0.0 ? 1.0 / (1.0 + depth * bench.origin.w / 1000.0) : 0.0) * unexposed;
+        break;
+    }
+    case CLOUD_BENCH_VIEW_MOTION:
+    {
+        float depth = bench_depth[under];
+        float coverage = bench_approximation[under].a / float(max(bench.samples.y, 1));
+        float2 motion = motion_of(under, depth, coverage);
+        shown = float3(0.5 + 0.5 * motion / (1.0 + abs(motion)), moves_with_cloud(depth, coverage) ? 1.0 : 0.0) * unexposed;
+        break;
+    }
+    case CLOUD_BENCH_VIEW_REPROJECTION:
+    {
+        float4 current = bench_approximation[under] / float(max(bench.samples.y, 1));
+        float2 motion = motion_of(under, bench_depth[under], current.a);
+        shown = abs(current.rgb - bilinear(bench_previous, float2(under) + motion).rgb);
         break;
     }
     default:
