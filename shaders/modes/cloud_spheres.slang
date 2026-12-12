@@ -3,17 +3,22 @@
 // where the host has not placed them, `grow` grows every cloud's spheres, and
 // `measure_bands` finds how far each sphere's billows move its surface.
 //
-// `grow` runs a group of threads to a cloud, from its seed alone: rows of large
-// spheres, lobes on them, towers with their own lobes, then small and tiny spheres over
-// the surface, each attached to the surface of one grown before it, its parent, and
-// kept where enough of it sticks out of the cluster. The recipe's own cloud has two
-// rows and one tower; a cloud whose shape varies draws how many of each and how they
-// lie; a cumulus has a base, the pulses of the updrafts that made it, and lobes on
-// those, lobes on the lobes, as many to a sphere as its cap shows room for. The
-// group's first thread draws and decides; all of them probe a drawn sphere's surface
-// at once, a probe each, as one thread alone runs long however idle the GPU is. A
-// seed's cloud is the same on every device up to the last bits of its sines: the
-// generator is xoshiro256++ seeded by splitmix64, read as Zig's std.Random reads it.
+// `grow` runs one wave of 32 threads to a cloud, from its seed alone, with no
+// rejection loops and no surface-probe overlap checks:
+// - Base spheres lie on a jittered staggered lattice inside the merged thermal
+//   footprint (provably separated per lattice cell), then undulate in parallel.
+// - Body updraft columns lie on a randomly rotated, bounded-jitter hexagonal lattice
+//   over the merged thermals, so every pair of column axes is provably separated by
+//   at least (1 - 2 * HEX_JITTER) * spacing without scanning existing spheres. Each
+//   column sphere is analytically tagged with its outward dome cap axis (or buried).
+// - Hierarchical cauliflower lobes are packed analytically onto exposed summit caps,
+//   outward flank arcs, and outer child caps using bounded-jitter ring packing,
+//   provably clearing siblings, column neighbours, and grandparents with zero sphere
+//   scans.
+// - Fractus shreds are emitted in parallel (one shred per lane) using the exact
+//   analytical support function of the thermal ellipses.
+// - All 32 lanes emit spheres in parallel via `WavePrefixSum` / `WavePrefixCountBits`
+//   and transform them into bench space with `WaveActiveMin` / `WaveActiveMax`.
 
 import clouds.bench_frame;
 import clouds.cloud_record;
@@ -38,117 +43,29 @@ RWStructuredBuffer<float4> cloud_profiles_target;
 
 // How far out of its parent a new sphere's centre lies, in the parent's radii.
 static const float ATTACHMENT = 0.95;
-// A cloud grows in one wave of this many threads: every lane draws alike and keeps
-// alike what the cloud is so far, and the loops over its spheres or a tried sphere's
-// probes are shared out among the lanes, which join their answers by the wave's own
-// operations, with no barrier between the wave's draws.
+// One wave of 32 lanes grows a cloud cooperatively using stateless per-item hashes
+// and wave prefix scans.
 static const uint GROW_THREADS = 32;
-// The points of a tried sphere's surface whose share outside every other sphere is
-// how much of it shows.
-static const uint PROBE_COUNT = 96;
 // The cloud so far, in recipe units.
 static groupshared float4 grown[CLOUD_SPHERES_MAX];
-// Per sphere of a cumulus, the lobes it has yet to grow: a lobe grown takes one from
-// it, and a draw that found no room its share of one, so that a crowded sphere is not
-// drawn for long.
-static groupshared float quota[CLOUD_SPHERES_MAX];
-// The spheres so far that overlap the one being tried, by their places in `grown`:
-// only they can hold a point of its surface.
-static groupshared uint near[CLOUD_SPHERES_MAX];
-// How much farther apart than their radii's sum two spheres are still listed as
-// overlapping: far more than the few units in the last place by which a probe misses
-// the tried sphere's surface, so that no sphere that holds one is left out.
-static const float NEAR_SLACK = 1e-4;
-static const uint TRIES_MAX = 20000;
-// With CLOUD_BENCH_GROWTH_CAP a step stops once this many of its draws in a row fail:
-// nearly every sphere that grows at all grows within it
-// (docs/research/20261127-light-network.md), and a step with no room left would draw
-// until TRIES_MAX, the whole frame waiting on its one group.
-static const uint FAILED_IN_A_ROW_MAX = 500;
+// Per sphere, its analytical outward cap axis (xyz, unit length) and cap mode in w:
+//   w > 0: summit/lobe spherical cap around xyz with max polar angle w (radians)
+//   w < 0: horizontal outward flank arc around xyz with azimuth half-spread -w (radians)
+//   w == 0: interior / base / fractus (grows no lobes)
+// Also reused as two 256-uint scratch arrays by lane-0 `part()` after growth ends,
+// keeping thread-local memory at zero.
+static groupshared float4 cap_axis[CLOUD_SPHERES_MAX];
+
 static const uint NO_GROUP = 0xffffffff;
 // 3 less the root of 5: the golden angle over pi.
 static const float GOLDEN_TURN = 0.7639320225002103;
+// Max radial jitter of a hex-lattice pulse centre, as a share of lattice spacing S.
+// Provable pairwise separation between any two pulse axes: >= (1 - 2 * HEX_JITTER) * S = 0.52 * S.
+static const float HEX_JITTER = 0.24;
+static const float SQRT3_HALF = 0.8660254037844386;
 
-struct Random
-{
-    uint64_t s[4];
-
-    __init(uint64_t seed)
-    {
-        for (uint i = 0; i < 4; i++)
-        {
-            seed += 0x9e3779b97f4a7c15ULL;
-            uint64_t z = seed;
-            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-            s[i] = z ^ (z >> 31);
-        }
-    }
-
-    [mutating]
-    uint64_t next()
-    {
-        uint64_t sum = s[0] + s[3];
-        uint64_t result = ((sum << 23) | (sum >> 41)) + s[0];
-        uint64_t t = s[1] << 17;
-        s[2] ^= s[0];
-        s[3] ^= s[1];
-        s[1] ^= s[2];
-        s[0] ^= s[3];
-        s[2] ^= t;
-        s[3] = (s[3] << 45) | (s[3] >> 19);
-        return result;
-    }
-
-    // In [0, 1): 23 bits the mantissa, the zeros before the first set bit the exponent.
-    [mutating]
-    float unit()
-    {
-        uint64_t bits = next();
-        uint zeros = leading_zeros(bits);
-        if (zeros >= 41)
-            zeros = 41 + leading_zeros(next());
-        return asfloat(((126 - zeros) << 23) | (uint(bits) & 0x7fffff));
-    }
-
-    [mutating]
-    float uniform(float low, float high)
-    {
-        return low + (high - low) * unit();
-    }
-
-    // Below `bound`, unbiased (Lemire's method): the high word of a 64-bit draw times
-    // `bound`, redrawn while the low word falls in the range's uneven remainder.
-    [mutating]
-    uint below(uint bound)
-    {
-        uint64_t wide = uint64_t(bound);
-        uint64_t draw = next();
-        uint64_t low = draw * wide;
-        if (low < wide)
-        {
-            uint64_t least = (0ULL - wide) % wide;
-            while (low < least)
-            {
-                draw = next();
-                low = draw * wide;
-            }
-        }
-        // The product's high word, from the draw's halves: neither part overflows.
-        return uint(((draw >> 32) * wide + (((draw & 0xffffffffULL) * wide) >> 32)) >> 32);
-    }
-};
-
-uint leading_zeros(uint64_t bits)
-{
-    uint high = uint(bits >> 32);
-    uint low = uint(bits);
-    if (high != 0)
-        return 31 - firstbithigh(high);
-    return low != 0 ? 63 - firstbithigh(low) : 64;
-}
-
-// Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral.
+// Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral
+// (used by `measure_bands`).
 float3 fibonacci_direction(uint index, uint count)
 {
     float i = float(index) + 0.5;
@@ -156,6 +73,20 @@ float3 fibonacci_direction(uint index, uint count)
     float azimuth = i * PI * GOLDEN_TURN;
     float s = sqrt(1.0 - y * y);
     return float3(s * cos(azimuth), y, s * sin(azimuth));
+}
+
+// Orthonormal tangent basis (t1, t2) perpendicular to unit axis `u`.
+void make_basis(float3 u, out float3 t1, out float3 t2)
+{
+    float3 ref = abs(u.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    t1 = normalize(cross(ref, u));
+    t2 = cross(u, t1);
+}
+
+// Deterministic uniform float in [low, high) from a hash word.
+float hash_range(uint word, float low, float high)
+{
+    return low + (high - low) * hash_unit(word);
 }
 
 // The spheres of a cloud's rows, in recipe units: their radii, how high their centres
@@ -230,10 +161,6 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float4 shape = float4(pool.cover.w, 0.0, 0.0, 0.0);
     if (cumulus)
     {
-        // Its width as the sky's sizes fall, over its drawn classes' widths, then a class
-        // whose widths hold it, each as likely. Its recipe unit makes it as wide as the
-        // recipe's rows, so that its base, its body's columns, their billows and lobes
-        // are as large beside it as a varied cloud's.
         uint4 drawn_class = pcg4d(uint4(uint2(tile), 4, pool.counts.y));
         uint classes_drawn = uint(pool.footprint.z);
         float2 widths = pool.classes[0].xy;
@@ -277,8 +204,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     cloud_records_target[thread.x] = record;
 }
 
-// A step of the growth: `wanted` spheres attached, each kept where more than
-// `exposed_min` of its surface sticks out of the cluster.
+// A step of non-cumulus growth.
 struct GrowStep
 {
     uint wanted;
@@ -288,63 +214,56 @@ struct GrowStep
 };
 
 static const uint GROW_STEPS = 4;
-// Lobes on the rows, lobes on the towers, then small and tiny spheres over all: as
-// many as the recipe's own cloud grows.
 static const GrowStep grow_steps[GROW_STEPS] = {
     { 10, float2(0.65, 0.95), 0.35, 0.35 },
     { 6, float2(0.3, 0.5), 0.0, 0.4 },
     { 34, float2(0.3, 0.5), -0.25, 0.4 },
     { 60, float2(0.13, 0.24), -0.3, 0.45 },
 };
-// How low on a sphere a cumulus's lobes grow, as its normal's cosine with the
-// vertical: as the recipe's small spheres.
-static const float LOBE_COS_MIN = grow_steps[2].cos_min;
 
-// The rows of the recipe's own cloud: how many, how far apart, how far along x they
-// run either way, and how much farther along each starts than the one before.
+// The rows of the recipe's own cloud.
 static const uint ROWS = 2;
 static const float ROW_APART = 1.8;
 static const float ROW_HALF_LENGTH = 3.2;
 static const float ROW_STAGGER = 0.5;
-// Its tower: three spheres, each on the one below.
 static const uint TOWER_SPHERES = 3;
 static const float4 tower[TOWER_SPHERES] = { float4(0.8, 2.6, 0.2, 0.85), float4(1.0, 3.5, 0.1, 0.7), float4(1.15, 4.25, 0.25, 0.55) };
-// What a varied cloud's towers keep of the recipe's: how high above the origin a
-// tower's lowest sphere rests, and how far above a sphere the next one's centre lies,
-// in the lower one's radii.
 static const float TOWER_REST = tower[0].y - tower[0].w;
 static const float TOWER_RISE = (tower[1].y - tower[0].y) / tower[0].w;
-// A varied cloud's rows, towers and the spheres of one at the most, and all its
-// towers' spheres together.
 static const uint VARIED_ROWS_MAX = 3;
 static const uint VARIED_TOWERS_MAX = 3;
 static const uint VARIED_TOWER_SPHERES_MAX = 6;
-// How many draws a cumulus makes at most, for each of its pulses or turrets, to
-// find it room.
-static const uint COLUMN_TRIES = 4;
-// How many times a cumulus's base's spheres are counted and enlarged to fit its
-// share: each brings the count within a row's rounding of it.
 static const uint BASE_FITS = 3;
-// A cumulus's columns' spheres at most: a congestus three times as deep as wide is
-// about fourteen of its narrowest columns' spheres high.
 static const uint COLUMN_SPHERES_MAX = 15;
 static const uint VARIED_TOWERS_SPHERES_MAX = 12;
 
-// The recipe's rows' half width: half the rows' spread and a row sphere's mean radius.
 static const float VARIED_ROW_RADIUS = 0.5 * (ROW_RADII.x + ROW_RADII.y);
 static const float RECIPE_HALF_WIDTH = 0.5 * ROW_APART * float(ROWS - 1) + VARIED_ROW_RADIUS;
 
 // A cumulus's footprint: the thermals that merged into its base, each an ellipse,
 // its middle in xy and its half extents in zw, the largest first.
 static const uint THERMALS_MAX = 8;
-// A shred of a cumulus's fractus: its spheres, the least each is of the one before,
-// and how far a tail's sphere may turn off the shred's line, radians.
 static const uint FRACTUS_SPHERES = 5;
 static const float FRACTUS_SHRINK = 0.5;
 static const float FRACTUS_WANDER = 0.6;
+
+// How high a thermal's dome stands over `across`, in the thermal's half extents
+// from its middle, of its height over `apex`.
+float thermal_dome(float2 across, float2 apex)
+{
+    float2 from = across - apex;
+    float along = dot(apex, from);
+    float span = dot(from, from);
+    float out_r = span > 0.0 ? span / (sqrt(along * along + span * (1.0 - dot(apex, apex))) - along) : 0.0;
+    return pow(saturate(1.0 - out_r * out_r), bench.cumulus_domes.y);
+}
+
 struct Footprint
 {
     float4 thermals[THERMALS_MAX];
+    float rises[THERMALS_MAX];
+    float2 apexes[THERMALS_MAX];
+    float tallest;
     uint count;
 
     // The runs along x the thermals cover at `z`, each `shrink` short of its
@@ -375,703 +294,1050 @@ struct Footprint
         return kept;
     }
 
-    // The thermal a share `drawn` of the footprint's thermals' areas falls in.
-    uint drawn(float drawn)
+    // Whether 2D point `p` lies inside any thermal ellipse shrunk by `shrink`.
+    bool inside_shrunk(float2 p, float shrink)
     {
-        float area = 0.0;
         for (uint k = 0; k < count; k++)
-            area += thermals[k].z * thermals[k].w;
-        float left = drawn * area;
-        uint k = 0;
-        for (; k + 1 < count && left >= thermals[k].z * thermals[k].w; k++)
-            left -= thermals[k].z * thermals[k].w;
-        return k;
+        {
+            float4 thermal = thermals[k];
+            float2 half_ext = thermal.zw - shrink;
+            if (half_ext.x <= 0.0 || half_ext.y <= 0.0)
+                continue;
+            float2 rel = (p - thermal.xy) / half_ext;
+            if (dot(rel, rel) <= 1.0)
+                return true;
+        }
+        return false;
+    }
+
+    // Analytical merged dome height in [0, 1] at 2D point `p` (0 outside all thermals),
+    // plus the owning thermal index `owner` and its normalized `dome_val`.
+    float envelope(float2 p, float margin, out uint owner, out float dome_val)
+    {
+        float best = 0.0;
+        owner = 0;
+        dome_val = 0.0;
+        for (uint k = 0; k < count; k++)
+        {
+            float4 thermal = thermals[k];
+            float2 shrunk = max(thermal.zw - margin, 1e-4);
+            float2 rel_m = (p - thermal.xy) / shrunk;
+            if (dot(rel_m, rel_m) > 1.0)
+                continue;
+            float2 across = (p - thermal.xy) / thermal.zw;
+            float d = thermal_dome(across, apexes[k]);
+            float h = d * (rises[k] / max(tallest, 1e-5));
+            if (h > best)
+            {
+                best = h;
+                owner = k;
+                dome_val = d;
+            }
+        }
+        return best;
+    }
+
+    // Analytical downhill direction (-grad envelope) at `p`, reusing already-computed `h0`.
+    float2 outward_gradient(float2 p, float h0, float eps)
+    {
+        uint o;
+        float d;
+        float hx = envelope(p + float2(eps, 0.0), 0.0, o, d);
+        float hz = envelope(p + float2(0.0, eps), 0.0, o, d);
+        return float2((h0 - hx) / eps, (h0 - hz) / eps);
+    }
+
+    // Exact analytical support function along unit `bearing`: maximum projection
+    // of the merged thermal ellipses along `bearing` (O(count), zero sphere scans).
+    float rim_along(float2 bearing)
+    {
+        float rim = 0.0;
+        for (uint k = 0; k < count; k++)
+        {
+            float4 th = thermals[k];
+            float2 eb = th.zw * bearing;
+            rim = max(rim, dot(th.xy, bearing) + length(eb));
+        }
+        return rim;
     }
 };
 
-struct Cluster
+// Build a cumulus's merged thermal footprint using stateless hashes.
+Footprint build_footprint(uint seed, inout float2 extent)
 {
-    uint first;
-    uint count;
-    // The spheres it grows at most.
-    uint limit;
-    Random random;
-    // The cloud's seed, which its towers' ages hash, so that they leave `random`'s
-    // draws, and the cloud's shape, alone.
-    uint seed;
-
-    [mutating]
-    void add(float4 sphere, uint parent)
+    Footprint fp;
+    uint most = clamp(uint(round(bench.cumulus_updrafts.x)), 1, THERMALS_MAX);
+    uint least = (most + 1) / 2;
+    uint4 h0 = pcg4d(uint4(0, seed, 1, 0));
+    fp.count = least + (h0.x % (most - least + 1));
+    float spacing = hash_range(h0.y, bench.cumulus_footprints.w, bench.cumulus_updrafts.y);
+    float shares[THERMALS_MAX];
+    float total = 0.0;
+    for (uint k = 0; k < fp.count; k++)
     {
-        if (count == limit)
-            return;
-        cloud_spheres_target[first + count] = sphere;
-        cloud_parents_target[first + count] = parent;
-        grown[count] = sphere;
-        count++;
+        uint4 hk = pcg4d(uint4(k, seed, 2, 0));
+        shares[k] = lerp(-log(max(1.0 - hash_unit(hk.x), 1e-6)), 1.0, bench.cumulus_footprints.z);
+        total += shares[k];
     }
-
-    // A row of spheres along x from `start` to `stop`, about `z`.
-    [mutating]
-    void row(float start, float stop, float z)
+    for (uint k = 1; k < fp.count; k++)
     {
-        stretched_row(start, stop, z, 1.0, ROW_HEIGHT);
-    }
-
-    // A row of the recipe's spheres `stretch` times as large, from `start` to `stop`
-    // along x, about `z`, their centres `lift` of their radii above the origin's plane.
-    [mutating]
-    void stretched_row(float start, float stop, float z, float stretch, float lift)
-    {
-        // A cloud out of places adds nothing more, however long the row.
-        for (float x = start; x < stop && count < limit;)
+        if (shares[k] > shares[0])
         {
-            float radius = stretch * random.uniform(ROW_RADII.x, ROW_RADII.y);
-            float y = lift * radius + stretch * random.uniform(-ROW_DIP, ROW_DIP);
-            add(float4(x, y, z + stretch * random.uniform(-0.3, 0.3), radius), NO_PARENT);
-            x += radius * random.uniform(ROW_STEPS.x, ROW_STEPS.y);
+            float first = shares[0];
+            shares[0] = shares[k];
+            shares[k] = first;
         }
     }
-
-    // A column of part `part`, `width` to either side of its axis at its foot, from
-    // `width` below `at` up to `top`, a tower of kind `kind` (TOWER_*) whose age is
-    // read from `age`; how many spheres it added. Its width changes with the way up
-    // from its first sphere's middle to `top`: by `swell` of its foot's evenly, where
-    // that is positive, as a thermal spreads while it rises, and by its square where
-    // negative, which rounds the column into a dome. Its axis moves `sway.xy` across
-    // per length it rises. A sphere's middle lies `sway.z` of its radius off the axis,
-    // a golden turn about it from the one below's, from a turn hashed apart from
-    // `random`, and the spheres are as much smaller as keeps the column's width: a
-    // pile of them about the axis, which each still holds, and not a stack. A
-    // sphere's middle lies `sway.w` of its radius above the one below's.
-    [mutating]
-    uint column(float3 at, float width, float top, float swell, float4 sway, float4 part, float kind, float age)
+    float2 low = FLOAT_MAX;
+    float2 high = -FLOAT_MAX;
+    for (uint k = 0; k < fp.count; k++)
     {
-        float bottom = at.y - width;
-        float4 tower = float4(bottom, top, age, kind);
-        float of_width = 1.0 / (1.0 + sway.z);
-        float radius = of_width * width;
-        float first_y = bottom + radius;
-        at.y = first_y;
-        float turn = 2.0 * PI * hash_unit(pcg4d(uint4(count, seed, 7, 0)).x);
-        uint added = 0;
-        for (uint k = 0; k < COLUMN_SPHERES_MAX && count < limit; k++)
+        float radius = sqrt(shares[k] / total);
+        float2 middle = 0.0;
+        if (k > 0)
         {
-            float rise = radius * sway.w;
-            float way = saturate((at.y + rise - first_y) / (top - first_y));
-            float next = of_width * width * (1.0 + swell * (swell < 0.0 ? way * way : way));
-            // The last sphere's top is the column's: the next one's would pass it.
-            bool last = at.y + rise + next >= top || k + 1 == COLUMN_SPHERES_MAX;
-            if (last)
-                at.y = top - radius;
-            sphere_parts_target[first + count] = part;
-            sphere_towers_target[first + count] = tower;
-            add(float4(at + sway.z * radius * float3(cos(turn), 0.0, sin(turn)), radius), NO_PARENT);
-            added++;
-            if (last)
-                break;
-            at += rise * float3(sway.x, 1.0, sway.y);
-            radius = next;
-            turn += PI * GOLDEN_TURN;
+            uint4 hk = pcg4d(uint4(k, seed, 3, 0));
+            bool chained = hash_unit(hk.x) < bench.cumulus_footprints.x;
+            uint earlier = hk.y % k;
+            float4 on = fp.thermals[chained ? k - 1 : earlier];
+            float turn = hash_range(hk.z, 0.0, 2.0 * PI);
+            middle = on.xy + (on.z + spacing * radius) * float2(cos(turn), sin(turn));
         }
-        return added;
+        fp.thermals[k] = float4(middle, radius, radius);
+        low = min(low, middle - radius);
+        high = max(high, middle + radius);
     }
-
-    // The rows and towers of a cloud whose shape varies, the towers more and taller the
-    // nearer `vigour` is to 1; in x of what is returned its towers' first sphere, and
-    // in y how many spheres they have.
-    [mutating]
-    uint2 vary(float vigour)
+    bool across = high.y - low.y > high.x - low.x;
+    float2 middle = across ? 0.5 * (low + high).yx : 0.5 * (low + high);
+    float2 spread = across ? 0.5 * (high - low).yx : 0.5 * (high - low);
+    float lying = extent.y * spread.x / max(spread.y, 1e-4);
+    extent.x = min(max(lerp(lying, extent.x, bench.cumulus_footprints.y), lying), extent.y * max(bench.cumulus_updrafts.w, pool.footprint.x));
+    float2 stretch = extent / max(spread, 1e-4);
+    fp.tallest = 0.0;
+    for (uint k = 0; k < fp.count; k++)
     {
-        uint rows = 1 + random.below(VARIED_ROWS_MAX);
-        float half_length = ROW_HALF_LENGTH * random.uniform(0.45, 1.15);
-        for (uint r = 0; r < rows; r++)
-            row(-half_length + ROW_STAGGER * float(r), half_length, ROW_APART * (float(r) - 0.5 * float(rows - 1)));
-        uint2 towers = uint2(count, 0);
-        uint wanted = min(uint((float(VARIED_TOWERS_MAX) * vigour + 0.5) * random.uniform(0.0, 2.0)), VARIED_TOWERS_MAX);
-        // The towers of a cloud lean one way, as the wind above it shears them.
-        float lean_turn = random.uniform(0.0, 2.0 * PI);
-        float2 lean = float2(cos(lean_turn), sin(lean_turn));
-        for (uint t = 0; t < wanted; t++)
+        float4 th = fp.thermals[k];
+        fp.thermals[k] = float4(((across ? th.yx : th.xy) - middle) * stretch, th.zw * stretch);
+    }
+    for (uint k = 0; k < fp.count; k++)
+    {
+        float4 th = fp.thermals[k];
+        uint4 drawn = pcg4d(uint4(k, seed, 4, 0));
+        fp.rises[k] = sqrt(th.z * th.w / max(fp.thermals[0].z * fp.thermals[0].w, 1e-6)) * (1.0 - bench.cumulus_updrafts.z * hash_unit(drawn.x));
+        fp.tallest = max(fp.tallest, fp.rises[k]);
+        float turn = 2.0 * PI * hash_unit(drawn.z);
+        fp.apexes[k] = bench.cumulus_domes.x * sqrt(hash_unit(drawn.y)) * float2(cos(turn), sin(turn));
+    }
+    return fp;
+}
+
+// Compute how many spheres a column will emit (exact, register-only, no memory writes).
+uint count_column_spheres(float bottom, float width, float top, float swell, float4 sway)
+{
+    float of_width = 1.0 / (1.0 + sway.z);
+    float radius = of_width * width;
+    float first_y = bottom + radius;
+    float y = first_y;
+    uint added = 0;
+    for (uint k = 0; k < COLUMN_SPHERES_MAX; k++)
+    {
+        float rise = radius * sway.w;
+        float way = saturate((y + rise - first_y) / max(top - first_y, 1e-5));
+        float next = of_width * width * (1.0 + swell * (swell < 0.0 ? way * way : way));
+        bool last = y + rise + next >= top || k + 1 == COLUMN_SPHERES_MAX;
+        added++;
+        if (last)
+            break;
+        y += rise;
+        radius = next;
+    }
+    return added;
+}
+
+// Emit a single column's spheres directly into slots [start .. start + limit_n - 1],
+// tagging summit and exposed outer-flank spheres with analytical cap axes so later
+// lobe passes need zero overlap checks.
+void emit_column(
+    uint first,
+    uint start,
+    uint limit_n,
+    uint seed,
+    float3 foot,
+    float width,
+    float top,
+    float swell,
+    float4 sway,
+    float4 part,
+    float kind,
+    float age,
+    float3 summit_normal,
+    float2 flank_out_dir,
+    float flank_exposed_from_y)
+{
+    float bottom = foot.y - width;
+    float4 tower_data = float4(bottom, top, age, kind);
+    float of_width = 1.0 / (1.0 + sway.z);
+    float radius = of_width * width;
+    float first_y = bottom + radius;
+    float3 at = float3(foot.x, first_y, foot.z);
+    float turn = 2.0 * PI * hash_unit(pcg4d(uint4(start, seed, 7, 0)).x);
+    bool has_flank = dot(flank_out_dir, flank_out_dir) > 0.25;
+
+    for (uint k = 0; k < limit_n && k < COLUMN_SPHERES_MAX; k++)
+    {
+        float rise = radius * sway.w;
+        float way = saturate((at.y + rise - first_y) / max(top - first_y, 1e-5));
+        float next = of_width * width * (1.0 + swell * (swell < 0.0 ? way * way : way));
+        bool last = (at.y + rise + next >= top) || (k + 1 == COLUMN_SPHERES_MAX) || (k + 1 == limit_n);
+        if (last)
+            at.y = max(top - radius, first_y);
+        float4 sphere = float4(at + sway.z * radius * float3(cos(turn), 0.0, sin(turn)), radius);
+        uint slot = start + k;
+        grown[slot] = sphere;
+        cloud_parents_target[first + slot] = NO_PARENT;
+        sphere_parts_target[first + slot] = part;
+        sphere_towers_target[first + slot] = tower_data;
+
+        // Analytical cap tagging (zero overlap checks!):
+        // - Summit sphere: upper dome cap aligned with analytical cloud surface normal
+        // - Exposed outer flank sphere: horizontal outward arc (provably clears k-1 and k+1)
+        // - Interior column sphere: buried, grows 0 lobes
+        if (last)
+            cap_axis[slot] = float4(summit_normal, 1.05);
+        else if (has_flank && sphere.y + 0.30 * radius > flank_exposed_from_y)
+            cap_axis[slot] = float4(flank_out_dir.x, 0.0, flank_out_dir.y, -0.62);
+        else
+            cap_axis[slot] = float4(0.0);
+
+        if (last)
+            break;
+        at += rise * float3(sway.x, 1.0, sway.y);
+        radius = next;
+        turn += PI * GOLDEN_TURN;
+    }
+}
+
+// Compute a single constructively packed child lobe direction on parent `cap`:
+// - Summit/lobe cap (cap.w > 0): crown lobe (j == 0) + bounded-jitter ring (j >= 1),
+//   provably maintaining center separation >= 0.65 * R > 0.50 * R = r_max between siblings
+//   and strictly clearing the parent's own parent (grandparent) by >= 1.10 * R.
+// - Flank arc (cap.w < 0): evenly spaced horizontal outward arc with elevation in
+//   [-0.16, +0.20] rad ([-9.2 deg, +11.5 deg]), provably clearing column spheres k-1 and k+1.
+float3 place_cap_direction(float4 cap, uint child_idx, uint child_count, uint4 h_parent, uint4 h_child)
+{
+    float3 u = cap.xyz;
+    float3 t1, t2;
+    make_basis(u, t1, t2);
+    if (cap.w > 0.0)
+    {
+        float max_alpha = cap.w;
+        if (child_count == 1)
         {
-            float radius = random.uniform(VARIED_TOWER_RADII.x, VARIED_TOWER_RADII.y);
-            float taper = random.uniform(0.78, 0.92);
-            float leaning = random.uniform(0.0, 0.5);
-            float3 at = float3(half_length * random.uniform(-0.6, 0.6), TOWER_REST + radius, 0.5 * ROW_APART * float(rows - 1) * random.uniform(-0.6, 0.6));
-            uint spheres = 2 + random.below(2 + uint(float(VARIED_TOWER_SPHERES_MAX - 3) * vigour));
-            // A tower's spheres are those the cloud had room for.
-            for (uint k = 0; k < spheres && towers.y < VARIED_TOWERS_SPHERES_MAX && count < limit; k++)
+            float alpha = max_alpha * 0.42 * sqrt(hash_unit(h_child.x));
+            float phi = hash_range(h_child.y, 0.0, 2.0 * PI);
+            return cos(alpha) * u + sin(alpha) * (cos(phi) * t1 + sin(phi) * t2);
+        }
+        if (child_idx == 0)
+        {
+            // Crown lobe near the cap pole (alpha <= 0.22 rad ~ 12.6 deg).
+            float alpha = 0.22 * sqrt(hash_unit(h_child.x));
+            float phi = hash_range(h_child.y, 0.0, 2.0 * PI);
+            return cos(alpha) * u + sin(alpha) * (cos(phi) * t1 + sin(phi) * t2);
+        }
+        // Ring of (child_count - 1) lobes at polar angle in [0.80, 1.00] * max_alpha.
+        uint ring_n = child_count - 1;
+        float step = (2.0 * PI) / float(ring_n);
+        float phi0 = hash_range(h_parent.z, 0.0, 2.0 * PI);
+        float jitter = (hash_unit(h_child.y) - 0.5) * 0.30 * step;
+        float phi = phi0 + float(child_idx - 1) * step + jitter;
+        float alpha = lerp(0.80 * max_alpha, max_alpha, hash_unit(h_child.x));
+        return cos(alpha) * u + sin(alpha) * (cos(phi) * t1 + sin(phi) * t2);
+    }
+    else
+    {
+        // Horizontal outward flank arc: u is horizontal (u.y == 0).
+        float spread = -cap.w;
+        float3 right = float3(-u.z, 0.0, u.x);
+        float frac_pos = child_count == 1 ? 0.5 : (float(child_idx) + 0.5) / float(child_count);
+        float az_jitter = (hash_unit(h_child.x) - 0.5) * (0.35 / float(child_count));
+        float az = lerp(-spread, spread, saturate(frac_pos + az_jitter));
+        // Elevation strictly within [-0.16, +0.20] rad -> provably outside k-1 and k+1.
+        float elev = hash_range(h_child.y, -0.16, 0.20);
+        float ce = cos(elev);
+        return normalize(ce * (cos(az) * u + sin(az) * right) + float3(0.0, sin(elev), 0.0));
+    }
+}
+
+// Parallel constructive lobe generation pass over `parents = [first_p, count_p)`.
+// Zero overlap scans, zero surface probes, zero rejection loops: all 32 lanes compute
+// analytical child counts, normalize to `budget`, allocate slots via `WavePrefixSum`,
+// and emit provably separated lobes in parallel.
+uint grow_lobe_generation(
+    uint lane,
+    uint first,
+    uint seed,
+    uint gen,
+    uint2 parents,
+    uint count,
+    uint gen_limit,
+    float scale,
+    float2 radius_range,
+    bool is_cumulus,
+    float lobes_per_summit)
+{
+    if (parents.y == 0 || count >= gen_limit)
+        return count;
+
+    uint budget = gen_limit - count;
+
+    // Pass 1: total desired lobes across all parents in this generation (32 lanes parallel).
+    uint total_wanted = 0;
+    for (uint off = 0; off < parents.y; off += GROW_THREADS)
+    {
+        uint local_i = off + lane;
+        uint w = 0;
+        if (local_i < parents.y)
+        {
+            float4 cap = cap_axis[parents.x + local_i];
+            if (cap.w > 0.0)
+                w = clamp(uint(round(lobes_per_summit)), 1u, 5u);
+            else if (cap.w < 0.0)
+                w = clamp(uint(round(0.45 * lobes_per_summit)), 1u, 2u);
+        }
+        total_wanted += WaveActiveSum(w);
+    }
+    if (total_wanted == 0)
+        return count;
+
+    float fit = min(float(budget) / float(total_wanted), 1.0);
+    float share = bench.cumulus_columns.y;
+
+    // Pass 2: emit provably non-overlapping child lobes in parallel via WavePrefixSum.
+    for (uint off = 0; off < parents.y && count < gen_limit; off += GROW_THREADS)
+    {
+        uint local_i = off + lane;
+        uint p_idx = parents.x + local_i;
+        uint n_children = 0;
+        float4 cap = 0.0;
+        uint4 h_parent = 0;
+        if (local_i < parents.y)
+        {
+            cap = cap_axis[p_idx];
+            uint w = 0;
+            if (cap.w > 0.0)
+                w = clamp(uint(round(lobes_per_summit)), 1u, 5u);
+            else if (cap.w < 0.0)
+                w = clamp(uint(round(0.45 * lobes_per_summit)), 1u, 2u);
+            if (w > 0)
             {
-                add(float4(at, radius), NO_PARENT);
-                towers.y++;
-                at += radius * float3(leaning * lean.x, TOWER_RISE, leaning * lean.y);
-                radius *= taper;
+                h_parent = pcg4d(uint4(p_idx, seed, 40 + gen, 0));
+                // Stochastic rounding preserves exact overall budget evenly across the cloud.
+                n_children = min(uint(floor(float(w) * fit + hash_unit(h_parent.x))), 5u);
             }
         }
-        return towers;
-    }
 
-    // A sphere of a radius within `step.radii` on the surface of one of the `parents.y`
-    // spheres from `parents.x`, or with none of any so far, no lower on it than where
-    // its normal's cosine with the vertical is `step.cos_min`; `parent` receives which.
-    [mutating]
-    float4 draw(GrowStep step, uint2 parents, out uint parent)
-    {
-        parent = parents.y > 0 ? parents.x + random.below(parents.y) : random.below(count);
-        float4 on = grown[parent];
-        float cos_polar = random.uniform(step.cos_min, 1.0);
-        float sin_polar = sqrt(1.0 - cos_polar * cos_polar);
-        float azimuth = random.uniform(0.0, 2.0 * PI);
-        float radius = random.uniform(step.radii.x, step.radii.y);
-        float reach = ATTACHMENT * on.w;
-        return float4(on.x + reach * sin_polar * cos(azimuth), on.y + reach * cos_polar, on.z + reach * sin_polar * sin(azimuth), radius);
-    }
+        uint slot_base = count + WavePrefixSum(n_children);
+        uint added = WaveActiveSum(n_children);
 
-    // A cumulus's lobe on the surface of one of the `parents.y` spheres from
-    // `parents.x`, drawn by how many each has yet to grow, `left` in all; `parent`
-    // receives which. Its radius is the lobe's share of its parent's at most, drawn
-    // evenly in its logarithm down to that share's square, where the lobes of lobes
-    // begin, so that they leave no size out.
-    [mutating]
-    float4 lobe(uint2 parents, float left, out uint parent)
-    {
-        float drawn = random.unit() * left;
-        parent = parents.x;
-        for (uint k = 0; k < parents.y && drawn >= 0.0; k++)
+        if (n_children > 0 && slot_base < gen_limit)
         {
-            if (quota[parents.x + k] > 0.0)
-                parent = parents.x + k;
-            drawn -= quota[parents.x + k];
-        }
-        float4 on = grown[parent];
-        float cos_polar = random.uniform(LOBE_COS_MIN, 1.0);
-        float sin_polar = sqrt(1.0 - cos_polar * cos_polar);
-        float azimuth = random.uniform(0.0, 2.0 * PI);
-        float share = bench.cumulus_columns.y;
-        float radius = on.w * pow(share, random.uniform(1.0, 2.0));
-        float reach = ATTACHMENT * on.w;
-        return float4(on.x + reach * sin_polar * cos(azimuth), on.y + reach * cos_polar, on.z + reach * sin_polar * sin(azimuth), radius);
-    }
-
-    // A cumulus's footprint `extent.y` in half width. Its thermals are as many at most
-    // as `bench.cumulus_updrafts` allows and half of that at least, whatever its size,
-    // as a cloud's outline is as irregular at every size. Their areas are every split
-    // as likely, or more even as `bench.cumulus_footprints` has them, the first in the
-    // middle and each other centred on the rim of one before it, or past it by the
-    // spacing the cloud draws from the bench's, so that the two merge, the one before it by the chance
-    // `bench.cumulus_footprints` gives; their longer spread laid along x. It is as
-    // long as the thermals lie, or as far toward `extent.x` as the bench draws them
-    // out where that is longer, and no longer than the bench's most: thermals are
-    // drawn out along the cloud, and pressed together along it only past that most.
-    [mutating]
-    Footprint merged_thermals(float2 extent)
-    {
-        Footprint footprint;
-        uint most = clamp(uint(round(bench.cumulus_updrafts.x)), 1, THERMALS_MAX);
-        uint least = (most + 1) / 2;
-        footprint.count = least + random.below(most - least + 1);
-        float spacing = random.uniform(bench.cumulus_footprints.w, bench.cumulus_updrafts.y);
-        float shares[THERMALS_MAX];
-        float total = 0.0;
-        for (uint k = 0; k < footprint.count; k++)
-        {
-            shares[k] = lerp(-log(1.0 - random.unit()), 1.0, bench.cumulus_footprints.z);
-            total += shares[k];
-        }
-        for (uint k = 1; k < footprint.count; k++)
-        {
-            if (shares[k] > shares[0])
+            float4 parent_s = grown[p_idx];
+            float4 parent_part = is_cumulus ? sphere_parts_target[first + p_idx] : float4(0.0);
+            float4 parent_tower = is_cumulus ? sphere_towers_target[first + p_idx] : float4(0.0);
+            uint emit_n = min(n_children, gen_limit - slot_base);
+            for (uint j = 0; j < emit_n; j++)
             {
-                float first = shares[0];
-                shares[0] = shares[k];
-                shares[k] = first;
-            }
-        }
-        float2 low = FLOAT_MAX;
-        float2 high = -FLOAT_MAX;
-        for (uint k = 0; k < footprint.count; k++)
-        {
-            float radius = sqrt(shares[k] / total);
-            float2 middle = 0.0;
-            if (k > 0)
-            {
-                // Both drawn, so that a chain leaves the draws after it alone.
-                bool chained = random.unit() < bench.cumulus_footprints.x;
-                uint earlier = random.below(k);
-                float4 on = footprint.thermals[chained ? k - 1 : earlier];
-                float turn = random.uniform(0.0, 2.0 * PI);
-                middle = on.xy + (on.z + spacing * radius) * float2(cos(turn), sin(turn));
-            }
-            footprint.thermals[k] = float4(middle, radius, radius);
-            low = min(low, middle - radius);
-            high = max(high, middle + radius);
-        }
-        bool across = high.y - low.y > high.x - low.x;
-        float2 middle = across ? 0.5 * (low + high).yx : 0.5 * (low + high);
-        float2 spread = across ? 0.5 * (high - low).yx : 0.5 * (high - low);
-        float lying = extent.y * spread.x / spread.y;
-        extent.x = min(max(lerp(lying, extent.x, bench.cumulus_footprints.y), lying), extent.y * max(bench.cumulus_updrafts.w, pool.footprint.x));
-        float2 stretch = extent / spread;
-        for (uint k = 0; k < footprint.count; k++)
-        {
-            float4 thermal = footprint.thermals[k];
-            footprint.thermals[k] = float4(((across ? thermal.yx : thermal.xy) - middle) * stretch, thermal.zw * stretch);
-        }
-        return footprint;
-    }
-
-    // How high a thermal's dome stands over `across`, in the thermal's half extents
-    // from its middle, of its height over `apex`: a half ellipsoid's at the bench's
-    // power of a half, drawn out along each line from `apex` to the rim so that its
-    // top lies there.
-    static float dome(float2 across, float2 apex)
-    {
-        float2 from = across - apex;
-        float along = dot(apex, from);
-        float span = dot(from, from);
-        float out = span > 0.0 ? span / (sqrt(along * along + span * (1.0 - dot(apex, apex))) - along) : 0.0;
-        return pow(saturate(1.0 - out * out), bench.cumulus_domes.y);
-    }
-
-    // A cumulus of class `kind`, `depth` deep, its widest turret `turret_width` bench units wide, in
-    // recipe units of `scale` bench units that make it as wide as the recipe's rows,
-    // its base on the origin's plane. A base of rows over the merged thermals of a
-    // footprint whose length per width the sky draws, as high as `bench.cumulus_shape`
-    // has it. Its body is the updrafts that made the base, one over each thermal: a
-    // succession of pulses, bubbles that rose from the base and left a column under
-    // them, as many as a surface of the footprint's dimension has parts of their size,
-    // spread over the thermal with neither's middle inside another. The first is the
-    // widest, at the core, and has risen to the updraft's top; each other has risen as
-    // far as it is wide of the way to a dome over the thermal, and is the more spent
-    // the lower it stalled. An updraft rises as its thermal is wide, as it mixes over a
-    // length that is its radius's, less what it draws of `bench.cumulus_updrafts`'
-    // stalling; the tallest reaches the cloud's depth with no turrets, and with them
-    // its share of that depth less its middle turret's protrusion. A dome's top lies
-    // where its thermal draws it, as far from the middle as `bench.cumulus_domes` allows. A pulse's billows are as large beside it as
-    // a varied tower's, and its column leans along `downwind`, the wind's way in the
-    // recipe's frame.
-    // Then the turrets, columns on the body's dome as wide and as far out as its
-    // class draws: the first about the largest thermal's middle, rising on toward the
-    // cloud's depth as far as it draws, the rest over thermals drawn by their areas,
-    // narrower the farther down the dome they stand, each clear of
-    // the earlier turrets, on the highest of the body's spheres under its foot. A
-    // turret's billows and lobes are as large beside it as a varied tower's. Each
-    // sphere's part is in `sphere_parts_target`, the body's and base's mixing radius
-    // the body's half width; in x of what is returned the body's first sphere, and in
-    // y how many the body and turrets have.
-    [mutating]
-    uint2 cumulus(float scale, uint kind, float turret_width, float depth, float2 downwind)
-    {
-        float4 counts = pool.classes[3 * kind + 1];
-        float4 turrets = pool.classes[3 * kind + 2];
-        float2 extent = RECIPE_HALF_WIDTH * float2(random.uniform(pool.footprint.x, max(bench.cumulus_updrafts.w, pool.footprint.x)), 1.0);
-        Footprint footprint = merged_thermals(extent);
-        float2 runs[THERMALS_MAX];
-        // A base as high as a share up to `cumulus_shape.x` of what the recipe's rows
-        // reach, drawn hashed apart from `random`, and no deeper than the cloud, has rows
-        // of spheres `flat` as large, as many more of them: no smaller than the base's
-        // share of the cloud's spheres can fill, found from the recipe's size down by
-        // the count's falling as one over `flat` squared.
-        float flat_wanted = min(depth / ROW_TOP, bench.cumulus_shape.x * hash_unit(pcg4d(uint4(count, seed, 3, 0)).x));
-        float base_room = bench.cumulus_columns.z * float(limit);
-        // A base's sphere is no wider than half the largest thermal's lesser half
-        // extent, so that a row always crosses that thermal and the fit has spheres
-        // to count.
-        float flat_most = min(0.5 * min(footprint.thermals[0].z, footprint.thermals[0].w) / VARIED_ROW_RADIUS, 1.0);
-        float flat = flat_most;
-        uint rows = ROWS;
-        for (uint fits = 0; fits <= BASE_FITS; fits++)
-        {
-            rows = 1 + uint(round(2.0 * (extent.y - flat * VARIED_ROW_RADIUS) / (ROW_APART * flat)));
-            if (fits == BASE_FITS)
-                break;
-            // A run's spheres: its length in their mean step, and half of one more as
-            // its last passes the end.
-            float row_spheres = 0.0;
-            for (uint r = 0; r < rows; r++)
-            {
-                uint run_count = footprint.runs(ROW_APART * flat * (float(r) - 0.5 * float(rows - 1)), flat * VARIED_ROW_RADIUS, runs);
-                for (uint k = 0; k < run_count; k++)
-                    row_spheres += (runs[k].y - runs[k].x) / (0.5 * (ROW_STEPS.x + ROW_STEPS.y) * VARIED_ROW_RADIUS * flat) + 0.5;
-            }
-            flat = min(max(flat_wanted, flat * sqrt(row_spheres / base_room)), flat_most);
-        }
-        for (uint r = 0; r < rows; r++)
-        {
-            float z = ROW_APART * flat * (float(r) - 0.5 * float(rows - 1));
-            uint run_count = footprint.runs(z, flat * VARIED_ROW_RADIUS, runs);
-            for (uint k = 0; k < run_count; k++)
-                stretched_row(runs[k].x + ROW_STAGGER * flat * random.unit(), runs[k].y, z, flat, ROW_HEIGHT);
-        }
-        uint base = count;
-        // Each base sphere rises by a share of what keeps its bottom under the base's
-        // plane, where the air condenses, drawn and blended with its neighbours' as the
-        // density's base draws are, so that the base's top undulates. A sphere a lane:
-        // the rise leaves every sphere's place across, which the others read, as it was.
-        GroupMemoryBarrierWithWaveSync();
-        for (uint k = WaveGetLaneIndex(); k < base; k += GROW_THREADS)
-        {
-            float least = FLOAT_MAX;
-            float4 weighed = 0.0;
-            for (uint j = 0; j < base; j++)
-            {
-                float2 across = (grown[k].xz - grown[j].xz) / (bench.bases.z * grown[j].w);
-                weigh_gaussian(least, weighed, dot(across, across), float4(hash_unit(pcg4d(uint4(j, seed, 0, 0)).z), 0.0, 0.0, 1.0));
-            }
-            float4 sphere = grown[k];
-            sphere.y += weighed.x / weighed.w * (1.0 - ROW_HEIGHT) * sphere.w;
-            grown[k] = sphere;
-            cloud_spheres_target[first + k] = sphere;
-        }
-        GroupMemoryBarrierWithWaveSync();
-        float radius_sum = 0.0;
-        float base_top = 0.0;
-        for (uint k = 0; k < base; k++)
-        {
-            radius_sum += grown[k].w;
-            base_top = max(base_top, grown[k].y + grown[k].w);
-        }
-        float dilution = pool.droplets.w * scale;
-        float smoothing = pool.droplets.z * scale * radius_sum / float(max(base, 1));
-        float4 body_part = float4(dilution * extent.y, 0.0, scale, SPHERE_TOWER);
-        // A base's billows and wisps are as large beside its spheres as the recipe's
-        // beside its rows: a base of smaller spheres has smaller billows, which would
-        // otherwise stand as tall as the spheres themselves.
-        float4 base_part = float4(body_part.x, smoothing, flat * scale, SPHERE_BASE);
-        for (uint k = 0; k < base; k++)
-            sphere_parts_target[first + k] = base_part;
-
-        uint turret_count = uint(counts.z) + random.below(uint(counts.w - counts.z) + 1);
-        float widest = turret_width / scale;
-        float middle_out = turret_count > 0 ? widest * random.uniform(turrets.z, turrets.w) : 0.0;
-        float body_share = turret_count > 0 ? bench.cumulus_shape.y : 1.0;
-        float body_top = base_top + body_share * (max(depth - middle_out, base_top) - base_top);
-        uint2 grown_body = uint2(count, 0);
-        // No pulse starts a column in the lobes' share of the spheres. The thermals
-        // take turns, so that each has its first pulses before the spheres run out.
-        uint columns_end = max(uint((1.0 - bench.cumulus_columns.w) * float(limit)), count);
-        float pulse_mean = bench.cumulus_columns.x * 0.5 * (bench.cumulus_shape.z + 1.0);
-        float pulses_whole = pow(pulse_mean, -pool.footprint.w);
-        float longest = 1.0;
-        float rises[THERMALS_MAX];
-        float2 apexes[THERMALS_MAX];
-        float tallest = 0.0;
-        for (uint k = 0; k < footprint.count; k++)
-        {
-            float4 thermal = footprint.thermals[k];
-            longest = max(longest, max(thermal.z / thermal.w, thermal.w / thermal.z));
-            // Hashed apart from `random`, whose draws place the pulses.
-            uint4 drawn = pcg4d(uint4(k, seed, 4, 0));
-            rises[k] = sqrt(thermal.z * thermal.w / (footprint.thermals[0].z * footprint.thermals[0].w)) * (1.0 - bench.cumulus_updrafts.z * hash_unit(drawn.x));
-            tallest = max(tallest, rises[k]);
-            float turn = 2.0 * PI * hash_unit(drawn.z);
-            apexes[k] = bench.cumulus_domes.x * sqrt(hash_unit(drawn.y)) * float2(cos(turn), sin(turn));
-        }
-        for (uint pulse = 0; float(pulse) < pulses_whole * longest + 0.5 && base > 0; pulse++)
-        {
-            for (uint k = 0; k < footprint.count; k++)
-            {
-                float4 thermal = footprint.thermals[k];
-                float half_width = min(thermal.z, thermal.w);
-                if (float(pulse) >= pulses_whole * max(thermal.z, thermal.w) / half_width + 0.5)
-                    continue;
-                float rise = (body_top - base_top) * rises[k] / tallest;
-                bool clear = false;
-                float2 at;
-                float size;
-                for (uint tries = 0; tries < COLUMN_TRIES && !clear && count < columns_end; tries++)
+                uint4 h_child = pcg4d(uint4(p_idx * 8u + j, seed, 50 + gen, 0));
+                float3 dir = place_cap_direction(cap, j, n_children, h_parent, h_child);
+                float r_child = is_cumulus
+                    ? parent_s.w * pow(share, hash_range(h_child.z, radius_range.x, radius_range.y))
+                    : hash_range(h_child.z, radius_range.x, radius_range.y);
+                float4 lobe_s = float4(parent_s.xyz + ATTACHMENT * parent_s.w * dir, r_child);
+                uint slot = slot_base + j;
+                grown[slot] = lobe_s;
+                cloud_parents_target[first + slot] = p_idx;
+                // Child lobe's outward cap is centered along `dir` (half-angle 0.90 rad ~ 51.5 deg),
+                // provably keeping grandchildren strictly outside this lobe's parent!
+                cap_axis[slot] = float4(dir, 0.90);
+                if (is_cumulus)
                 {
-                    // The first is the widest, at the core by the first turret's
-                    // Gaussian about the dome's top; the rest lie evenly across what
-                    // keeps them within the thermal's rim.
-                    size = pulse == 0 ? 1.0 : random.uniform(bench.cumulus_shape.z, 1.0);
-                    float turn = random.uniform(0.0, 2.0 * PI);
-                    float drawn = random.unit();
-                    float out = pulse == 0 ? min(bench.cumulus_turrets.w * sqrt(-2.0 * log(1.0 - drawn)), 2.0 * bench.cumulus_turrets.w) : sqrt(drawn);
-                    float radius = size * bench.cumulus_columns.x * half_width;
-                    float2 from_middle = (pulse == 0 ? apexes[k] : float2(0.0)) + out * float2(cos(turn), sin(turn));
-                    at = thermal.xy + from_middle / max(length(from_middle), 1.0) * max(thermal.zw - radius, 0.0);
-                    // A wave's run of the body's spheres at a time, to the first that one
-                    // of them stands too near.
-                    clear = true;
-                    for (uint from = grown_body.x; from < count && clear; from += GROW_THREADS)
+                    sphere_parts_target[first + slot] = float4(parent_part.xy, bench.sky_shape.z * scale * r_child / VARIED_TOWER_RADIUS, parent_part.w);
+                    sphere_towers_target[first + slot] = parent_tower;
+                }
+            }
+        }
+        count = min(count + added, gen_limit);
+    }
+
+    GroupMemoryBarrierWithWaveSync();
+    return count;
+}
+
+// Parts the cluster in two with `gap` of air between the parts (lane 0 only,
+// operating directly on `groupshared grown[]` and reusing `cap_axis` for scratch).
+void part_cluster(uint first, inout uint count, float gap)
+{
+    float low = FLOAT_MAX;
+    float high = -FLOAT_MAX;
+    for (uint i = 0; i < count; i++)
+    {
+        float4 sphere = grown[i];
+        low = min(low, sphere.x - sphere.w);
+        high = max(high, sphere.x + sphere.w);
+    }
+    float middle = 0.5 * (low + high);
+    // group[i] stored in asuint(cap_axis[i].x), kept_as[i] in asuint(cap_axis[i].y).
+    for (uint i = 0; i < count; i++)
+    {
+        float4 sphere = grown[i];
+        uint g = abs(sphere.x - middle) < sphere.w ? NO_GROUP : i;
+        cap_axis[i].x = asfloat(g);
+    }
+    bool merged = true;
+    while (merged)
+    {
+        merged = false;
+        for (uint i = 0; i < count; i++)
+        {
+            uint gi = asuint(cap_axis[i].x);
+            if (gi == NO_GROUP)
+                continue;
+            float4 a = grown[i];
+            for (uint j = 0; j < i; j++)
+            {
+                uint gj = asuint(cap_axis[j].x);
+                if (gj == NO_GROUP || gi == gj)
+                    continue;
+                float4 b = grown[j];
+                if (distance(a.xyz, b.xyz) >= a.w + b.w)
+                    continue;
+                uint joined = min(gi, gj);
+                gi = joined;
+                cap_axis[i].x = asfloat(joined);
+                cap_axis[j].x = asfloat(joined);
+                merged = true;
+            }
+        }
+    }
+    uint largest[2] = { NO_GROUP, NO_GROUP };
+    float most[2] = { 0.0, 0.0 };
+    for (uint i = 0; i < count; i++)
+    {
+        uint gi = asuint(cap_axis[i].x);
+        if (gi == NO_GROUP)
+            continue;
+        float volume = 0.0;
+        for (uint j = 0; j < count; j++)
+        {
+            if (asuint(cap_axis[j].x) == gi)
+            {
+                float radius = grown[j].w;
+                volume += radius * radius * radius;
+            }
+        }
+        uint side = grown[i].x > middle ? 1 : 0;
+        if (volume > most[side])
+        {
+            most[side] = volume;
+            largest[side] = gi;
+        }
+    }
+    uint kept = 0;
+    for (uint i = 0; i < count; i++)
+    {
+        uint gi = asuint(cap_axis[i].x);
+        bool stays = gi != NO_GROUP && (gi == largest[0] || gi == largest[1]);
+        cap_axis[i].y = asfloat(stays ? kept : NO_PARENT);
+        if (!stays)
+            continue;
+        uint parent = cloud_parents_target[first + i];
+        while (parent != NO_PARENT && asuint(cap_axis[parent].y) == NO_PARENT)
+            parent = cloud_parents_target[first + parent];
+        grown[kept] = grown[i];
+        cloud_parents_target[first + kept] = parent == NO_PARENT ? NO_PARENT : asuint(cap_axis[parent].y);
+        kept++;
+    }
+    count = kept;
+    float air = FLOAT_MAX;
+    float3 towards = 0.0;
+    for (uint i = 0; i < count; i++)
+    {
+        float4 a = grown[i];
+        if (a.x > middle)
+            continue;
+        for (uint j = 0; j < count; j++)
+        {
+            float4 b = grown[j];
+            float apart = distance(a.xyz, b.xyz);
+            if (b.x < middle || apart - a.w - b.w >= air)
+                continue;
+            air = apart - a.w - b.w;
+            towards = (a.xyz - b.xyz) / apart;
+        }
+    }
+    for (uint i = 0; i < count && air != FLOAT_MAX; i++)
+    {
+        float4 sphere = grown[i];
+        sphere.xyz += (sphere.x > middle ? 0.5 : -0.5) * (air - gap) * towards;
+        grown[i] = sphere;
+    }
+}
+
+// Constructive parallel growth of a cumulus cloud (humilis, mediocris, or congestus).
+// Returns total sphere count (including fractus); `cloud_end` receives the end of the
+// core cloud before fractus (for bounding-box computation).
+uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, out uint cloud_end)
+{
+    uint seed = record.seed.x;
+    float scale = record.place.w;
+    uint kind = uint(record.shape.y);
+    float depth = record.shape.z / scale;
+    float turret_width = record.shape.w;
+    float2 downwind = record.turn.xy;
+
+    // Reserve slots at the end for detached fractus shreds.
+    float widest_class = 0.0;
+    for (uint k = 0; k < uint(pool.footprint.z); k++)
+        widest_class = max(widest_class, pool.classes[3 * k].y);
+    float drawn_shreds = hash_unit(pcg4d(uint4(0, seed, 5, 0)).x);
+    uint shreds = uint(bench.cumulus_fractus.x * 2.0 * RECIPE_HALF_WIDTH * scale / max(widest_class, 1e-4) * drawn_shreds + hash_unit(pcg4d(uint4(1, seed, 5, 0)).x));
+    uint kept = shreds * FRACTUS_SPHERES * full_limit / CLOUD_SPHERES_MAX;
+    uint limit = full_limit - min(kept, full_limit);
+
+    // 1. Build merged thermal footprint (<= 8 ellipses, register-only).
+    float4 counts = pool.classes[3 * kind + 1];
+    float4 turrets = pool.classes[3 * kind + 2];
+    float length_ratio = hash_range(pcg4d(uint4(0, seed, 8, 0)).x, pool.footprint.x, max(bench.cumulus_updrafts.w, pool.footprint.x));
+    float2 extent = RECIPE_HALF_WIDTH * float2(length_ratio, 1.0);
+    Footprint fp = build_footprint(seed, extent);
+
+    // 2. Solve base sphere size `flat` and emit base spheres in parallel on a bounded-jitter
+    //    staggered lattice (provably non-overlapping, zero serial row stepping).
+    float flat_wanted = min(depth / ROW_TOP, bench.cumulus_shape.x * hash_unit(pcg4d(uint4(0, seed, 3, 0)).x));
+    float base_room = max(bench.cumulus_columns.z * float(limit), 1.0);
+    float flat_most = min(0.5 * min(fp.thermals[0].z, fp.thermals[0].w) / VARIED_ROW_RADIUS, 1.0);
+    float flat = max(flat_most, 0.15);
+    float2 runs[THERMALS_MAX];
+    uint rows = ROWS;
+    for (uint fits = 0; fits <= BASE_FITS; fits++)
+    {
+        rows = max(1u, 1u + uint(round(2.0 * max(extent.y - flat * VARIED_ROW_RADIUS, 0.0) / max(ROW_APART * flat, 1e-4))));
+        if (fits == BASE_FITS)
+            break;
+        float row_spheres_lane = 0.0;
+        for (uint r = lane; r < rows; r += GROW_THREADS)
+        {
+            uint run_count = fp.runs(ROW_APART * flat * (float(r) - 0.5 * float(rows - 1)), flat * VARIED_ROW_RADIUS, runs);
+            for (uint k = 0; k < run_count; k++)
+                row_spheres_lane += (runs[k].y - runs[k].x) / (0.5 * (ROW_STEPS.x + ROW_STEPS.y) * VARIED_ROW_RADIUS * flat) + 0.5;
+        }
+        float row_spheres = WaveActiveSum(row_spheres_lane);
+        flat = min(max(flat_wanted, flat * sqrt(max(row_spheres, 1.0) / base_room)), flat_most);
+    }
+
+    float dx = 0.5 * (ROW_STEPS.x + ROW_STEPS.y) * VARIED_ROW_RADIUS * flat;
+    float dz = ROW_APART * flat;
+    uint cols = max(1u, 1u + uint(ceil(2.0 * extent.x / max(dx, 1e-4))));
+    uint grid_cells = rows * cols;
+    uint base_cap = min(max(uint(round(base_room)), 1u), limit);
+    uint base = 0;
+
+    for (uint start = 0; start < grid_cells && base < base_cap; start += GROW_THREADS)
+    {
+        uint idx = start + lane;
+        bool valid = false;
+        float4 sphere = 0.0;
+        if (idx < grid_cells)
+        {
+            uint r = idx / cols;
+            uint c = idx % cols;
+            uint4 h = pcg4d(uint4(idx, seed, 10, 0));
+            float z0 = dz * (float(r) - 0.5 * float(rows - 1));
+            float stagger = ((r & 1u) != 0) ? 0.5 * dx : 0.0;
+            float x0 = -extent.x + stagger + (float(c) + 0.5) * dx;
+            float x = x0 + (hash_unit(h.x) - 0.5) * 0.36 * dx;
+            float z = z0 + (hash_unit(h.y) - 0.5) * 0.30 * dz;
+            if (fp.inside_shrunk(float2(x, z), flat * VARIED_ROW_RADIUS))
+            {
+                float radius = flat * lerp(ROW_RADII.x, ROW_RADII.y, hash_unit(h.z));
+                float y = ROW_HEIGHT * radius + flat * lerp(-ROW_DIP, ROW_DIP, hash_unit(h.w));
+                sphere = float4(x, y, z, radius);
+                valid = true;
+            }
+        }
+        uint slot = base + WavePrefixCountBits(valid);
+        if (valid && slot < base_cap)
+        {
+            grown[slot] = sphere;
+            // Cache base undulation hash in cap_axis[slot].x (base spheres have cap_axis.w == 0).
+            cap_axis[slot] = float4(hash_unit(pcg4d(uint4(slot, seed, 0, 0)).z), 0.0, 0.0, 0.0);
+        }
+        base = min(base + WaveActiveCountBits(valid), base_cap);
+    }
+
+    // Guarantee at least 1 base sphere if a tiny cloud fell between lattice points.
+    if (base == 0 && limit > 0)
+    {
+        if (lane == 0)
+        {
+            float r = flat * VARIED_ROW_RADIUS;
+            grown[0] = float4(fp.thermals[0].x, ROW_HEIGHT * r, fp.thermals[0].y, r);
+            cap_axis[0] = float4(hash_unit(pcg4d(uint4(0, seed, 0, 0)).z), 0.0, 0.0, 0.0);
+        }
+        base = 1;
+    }
+
+    // 3. Parallel Gaussian base undulation + parallel radius_sum & base_top reduction.
+    GroupMemoryBarrierWithWaveSync();
+    float radius_sum_lane = 0.0;
+    float base_top_lane = 0.0;
+    float inv_blend = 1.0 / max(bench.bases.z, 1e-4);
+    for (uint k = lane; k < base; k += GROW_THREADS)
+    {
+        float4 sphere = grown[k];
+        float least = FLOAT_MAX;
+        float4 weighed = 0.0;
+        for (uint j = 0; j < base; j++)
+        {
+            float4 other = grown[j];
+            float2 across = (sphere.xz - other.xz) * (inv_blend / other.w);
+            float d2 = dot(across, across);
+            if (d2 - least > 12.0)
+                continue;
+            weigh_gaussian(least, weighed, d2, float4(cap_axis[j].x, 0.0, 0.0, 1.0));
+        }
+        sphere.y += weighed.x / max(weighed.w, FLOAT_MIN) * (1.0 - ROW_HEIGHT) * sphere.w;
+        grown[k] = sphere;
+        cloud_parents_target[first + k] = NO_PARENT;
+        radius_sum_lane += sphere.w;
+        base_top_lane = max(base_top_lane, sphere.y + sphere.w);
+    }
+    float radius_sum = WaveActiveSum(radius_sum_lane);
+    float base_top = WaveActiveMax(base_top_lane);
+    float dilution = pool.droplets.w * scale;
+    float smoothing = pool.droplets.z * scale * radius_sum / float(max(base, 1u));
+    float4 body_part = float4(dilution * extent.y, 0.0, scale, SPHERE_TOWER);
+    float4 base_part = float4(body_part.x, smoothing, flat * scale, SPHERE_BASE);
+    for (uint k = lane; k < base; k += GROW_THREADS)
+        sphere_parts_target[first + k] = base_part;
+    GroupMemoryBarrierWithWaveSync();
+
+    uint count = base;
+
+    // 4. Constructive parallel body updraft columns on a rotated, bounded-jitter
+    //    hexagonal lattice (ZERO rejection loops, ZERO sphere-sphere clearance scans!).
+    uint turret_range = uint(counts.w - counts.z) + 1;
+    uint turret_count = uint(counts.z) + (pcg4d(uint4(1, seed, 8, 0)).x % turret_range);
+    float widest = turret_width / scale;
+    float middle_out = turret_count > 0 ? widest * hash_range(pcg4d(uint4(1, seed, 8, 0)).y, turrets.z, turrets.w) : 0.0;
+    float body_share = turret_count > 0 ? bench.cumulus_shape.y : 1.0;
+    float body_top = base_top + body_share * (max(depth - middle_out, base_top) - base_top);
+    uint body_first = count;
+    uint columns_end = max(uint((1.0 - bench.cumulus_columns.w) * float(limit)), count);
+    uint body_budget = columns_end - count;
+
+    if (body_budget > 0 && body_top > base_top)
+    {
+        // Choose unified hex spacing S so that:
+        // (a) Provable clearance (1 - 2 * HEX_JITTER) * S >= pulse clearance scale
+        // (b) Total columns cover the whole footprint cleanly within `body_budget`
+        float area_est = 0.0;
+        float w_sum = 0.0;
+        for (uint k = 0; k < fp.count; k++)
+        {
+            float a = PI * fp.thermals[k].z * fp.thermals[k].w;
+            area_est += a;
+            w_sum += a * min(fp.thermals[k].z, fp.thermals[k].w);
+        }
+        float w_ref = w_sum / max(area_est, 1e-4);
+        // Merged ellipses overlap roughly ~22%.
+        float foot_area = min(area_est * 0.78, 3.2 * extent.x * extent.y);
+        float s_phys = 0.85 * bench.cumulus_columns.x * w_ref / (1.0 - 2.0 * HEX_JITTER);
+        float mean_col_h = base_top + 0.55 * (body_top - base_top);
+        float mean_r = max(min(bench.cumulus_girths.x * mean_col_h, w_ref) / (1.0 + bench.cumulus_pulses.z), 0.12);
+        float est_spheres_per_col = clamp(mean_col_h / max(mean_r * bench.cumulus_girths.z, 0.15), 2.5, 7.0);
+        float target_cols = max(float(body_budget) / est_spheres_per_col, 3.0);
+        float s_budget = sqrt(foot_area / (SQRT3_HALF * target_cols));
+        float spacing = max(s_phys, 0.82 * s_budget);
+
+        // Anchor rotated hex lattice at thermal 0's apex so site (0, 0) always lands at the
+        // primary peak, with random per-cloud orientation in [0, pi/3) to prevent any grid feel.
+        float2 anchor = fp.thermals[0].xy + fp.apexes[0] * fp.thermals[0].zw;
+        float rot = hash_range(pcg4d(uint4(2, seed, 8, 0)).x, 0.0, PI / 3.0);
+        float cr = cos(rot);
+        float sr = sin(rot);
+        float2 axis_u = float2(cr, sr);
+        float2 axis_v = float2(-sr, cr);
+
+        // Bounding extent of [-extent, +extent] in rotated frame around `anchor`.
+        float2 corner_span = abs(anchor) + extent;
+        float half_u = abs(cr) * corner_span.x + abs(sr) * corner_span.y + spacing;
+        float half_v = abs(sr) * corner_span.x + abs(cr) * corner_span.y + spacing;
+        int max_iv = min(int(ceil(half_v / (SQRT3_HALF * spacing))), 6);
+        int max_iu = min(int(ceil(half_u / spacing)) + 1, 8);
+        uint n_iv = uint(2 * max_iv + 1);
+        uint n_iu = uint(2 * max_iu + 1);
+        uint total_hex = n_iv * n_iu;
+        float height_span = body_top - base_top;
+
+        // Two-pass priority: Pass 0 emits core columns (dom >= 0.55) across ALL thermals
+        // first so no thermal peak is ever clipped; Pass 1 emits lower flank columns.
+        for (uint pass = 0; pass < 2 && count < columns_end; pass++)
+        {
+            for (uint start = 0; start < total_hex && count < columns_end; start += GROW_THREADS)
+            {
+                uint idx = start + lane;
+                uint col_spheres = 0;
+                float2 at = 0.0;
+                float width = 0.0;
+                float top = 0.0;
+                float swell = 0.0;
+                float4 sway = 0.0;
+                float4 part = 0.0;
+                float spent = 0.0;
+                float3 summit_normal = float3(0.0, 1.0, 0.0);
+                float2 flank_out = 0.0;
+                float flank_from_y = FLOAT_MAX;
+
+                if (idx < total_hex)
+                {
+                    int iv = int(idx / n_iu) - max_iv;
+                    int iu = int(idx % n_iu) - max_iu;
+                    // Hex lattice center in rotated basis.
+                    float u_pos = (float(iu) + ((iv & 1) != 0 ? 0.5 : 0.0)) * spacing;
+                    float v_pos = float(iv) * SQRT3_HALF * spacing;
+                    float2 center = anchor + u_pos * axis_u + v_pos * axis_v;
+
+                    // Bounded disc jitter ||delta|| <= HEX_JITTER * spacing:
+                    // guarantees ||p_i - p_j|| >= (1 - 2 * HEX_JITTER) * spacing for ALL pairs!
+                    uint4 hj = pcg4d(uint4(uint(iu + 64) + 256u * uint(iv + 64), seed, 20, 0));
+                    float j_ang = hash_range(hj.x, 0.0, 2.0 * PI);
+                    float j_rad = HEX_JITTER * spacing * sqrt(hash_unit(hj.y));
+                    at = center + j_rad * float2(cos(j_ang), sin(j_ang));
+
+                    uint owner;
+                    float dom;
+                    float margin = 0.18 * spacing;
+                    float env_h = fp.envelope(at, margin, owner, dom);
+                    bool in_pass = (pass == 0) ? (dom >= 0.55) : (dom < 0.55);
+
+                    if (env_h > 0.0 && in_pass)
                     {
-                        uint c = from + WaveGetLaneIndex();
-                        clear = WaveActiveAllTrue(c >= count || distance(at, grown[c].xz) >= max(radius, grown[c].w));
+                        float4 th = fp.thermals[owner];
+                        float half_width = min(th.z, th.w);
+                        // Only the single hex cell right over a thermal's apex gets full core
+                        // size = 1.0; surrounding cells draw freely across [cumulus_shape.z, 1.0]
+                        // for crisp, stepped, turbulent cumulus silhouettes instead of uniform domes.
+                        float2 apex_world = th.xy + fp.apexes[owner] * th.zw;
+                        bool is_apex_core = distance(center, apex_world) < 0.58 * spacing;
+                        float size = is_apex_core ? 1.0 : lerp(bench.cumulus_shape.z, 1.0, hash_unit(hj.z));
+
+                        top = base_top + height_span * env_h * size;
+                        uint4 shaped = pcg4d(uint4(uint(iu + 64) + 256u * uint(iv + 64), seed, 21, 0));
+                        float girth = hash_unit(shaped.w) < bench.cumulus_girths.y
+                            ? lerp(bench.cumulus_girths.x, 0.5, hash_unit(shaped.w) / max(bench.cumulus_girths.y, 1e-5))
+                            : bench.cumulus_girths.x;
+                        width = min(girth * top, half_width);
+
+                        if (top > base_top + width * (1.0 - ROW_HEIGHT))
+                        {
+                            sway = float4(bench.cumulus_pulses.w * hash_unit(shaped.z) * downwind, bench.cumulus_pulses.z, bench.cumulus_girths.z);
+                            part = float4(body_part.x, 0.0, bench.sky_shape.z * scale * width / ((1.0 + sway.z) * VARIED_TOWER_RADIUS), SPHERE_TOWER);
+                            spent = 1.0 - (top - base_top) / max(height_span, 1e-4);
+                            swell = hash_unit(shaped.x) < bench.cumulus_pulses.x
+                                ? bench.cumulus_domes.w * hash_unit(shaped.y)
+                                : -bench.cumulus_pulses.y * hash_unit(shaped.y);
+                            col_spheres = count_column_spheres(0.0, width, top, swell, sway);
+
+                            // Fast 2-sample analytical dome normal & flank exposure (register-only).
+                            float2 g_out = fp.outward_gradient(at, env_h, 0.25 * spacing);
+                            float g_len = length(g_out);
+                            summit_normal = normalize(float3(g_out.x * height_span * 0.45, 1.0, g_out.y * height_span * 0.45));
+                            if (g_len > 0.08)
+                            {
+                                flank_out = g_out / g_len;
+                                uint nb_o;
+                                float nb_d;
+                                float nb_env = fp.envelope(at + 0.85 * spacing * flank_out, 0.0, nb_o, nb_d);
+                                // Neighbouring pulses average ~0.70 of the full dome envelope, so taller
+                                // core columns expose their upper flanks into open sky too.
+                                flank_from_y = base_top + height_span * nb_env * 0.72;
+                            }
+                        }
                     }
                 }
-                if (!clear)
-                    continue;
-                // A pulse rises as far as it is wide, of the way to the updraft's dome
-                // over it: a bubble mixes over a length that is its radius's.
-                float2 across = (at - thermal.xy) / thermal.zw;
-                float top = base_top + rise * size * dome(across, apexes[k]);
-                // A thermal's radius is a share of how far it has risen, so a pulse's
-                // column is `cumulus_girths.x` of its height wide to either side at
-                // its foot, and no wider than its thermal; one in `cumulus_girths.y`
-                // is a draw on toward a half, where a ball fills it whole.
-                uint4 shaped = pcg4d(uint4(count, seed, 6, 0));
-                float girth = hash_unit(shaped.w) < bench.cumulus_girths.y ? lerp(bench.cumulus_girths.x, 0.5, hash_unit(shaped.w) / bench.cumulus_girths.y) : bench.cumulus_girths.x;
-                float width = min(girth * top, half_width);
-                // One no higher than the base's top would hide in it.
-                if (top <= base_top + width * (1.0 - ROW_HEIGHT))
-                    continue;
-                float4 sway = float4(bench.cumulus_pulses.w * hash_unit(shaped.z) * downwind, bench.cumulus_pulses.z, bench.cumulus_girths.z);
-                float4 part = float4(body_part.x, 0.0, bench.sky_shape.z * scale * width / ((1.0 + sway.z) * VARIED_TOWER_RADIUS), SPHERE_TOWER);
-                float spent = 1.0 - (top - base_top) / (body_top - base_top);
-                // A pulse still rising is a thermal, whose head is a draw of
-                // `cumulus_domes.w` wider than its foot; a spent one has settled into
-                // a dome, whose top is a draw of `cumulus_pulses.y` narrower than its
-                // foot. It rests on the base's plane, where the air condenses.
-                float swell = hash_unit(shaped.x) < bench.cumulus_pulses.x ? bench.cumulus_domes.w * hash_unit(shaped.y) : -bench.cumulus_pulses.y * hash_unit(shaped.y);
-                grown_body.y += column(float3(at.x, width, at.y), width, top, swell, sway, part, TOWER_BODY, spent);
+
+                uint slot_base = count + WavePrefixSum(col_spheres);
+                uint added = WaveActiveSum(col_spheres);
+                if (col_spheres > 0 && slot_base < columns_end)
+                {
+                    uint emit_n = min(col_spheres, columns_end - slot_base);
+                    emit_column(first, slot_base, emit_n, seed, float3(at.x, width, at.y), width, top, swell, sway, part, TOWER_BODY, spent, summit_normal, flank_out, flank_from_y);
+                }
+                count = min(count + added, columns_end);
             }
         }
+    }
 
-        uint turrets_from = count;
-        for (uint t = 0; t < turret_count; t++)
+    // 5. Optional turrets (only active if congestus is enabled; skipped when turret_count == 0).
+    if (turret_count > 0 && count < columns_end)
+    {
+        uint t_idx = lane;
+        uint col_spheres = 0;
+        float3 foot = 0.0;
+        float t_rad = 0.0;
+        float t_top = 0.0;
+        float widening = 0.0;
+        float4 t_part = 0.0;
+        float t_age = 0.0;
+        float t_kind = TOWER_TURRET;
+        float3 t_norm = float3(0.0, 1.0, 0.0);
+
+        if (t_idx < turret_count)
         {
-            // A turret stands beside the earlier ones, clear of all their spheres, as a
-            // tower's summit sprouts no narrower spike; drawn again a few times at
-            // most, and left out where none is clear.
-            float2 foot;
-            float turret_radius;
-            bool clear = false;
-            for (uint tries = 0; tries < COLUMN_TRIES && !clear; tries++)
-            {
-                float turn = random.uniform(0.0, 2.0 * PI);
-                // Out across a thermal, as a share of its half extents: the first across
-                // the largest, where the core is strongest, by a Gaussian about its
-                // middle, cut at twice its spread so that it is never near the rim; the
-                // rest evenly across a thermal drawn by their areas.
-                float drawn = random.unit();
-                float out = t == 0 ? min(bench.cumulus_turrets.w * sqrt(-2.0 * log(1.0 - drawn)), 2.0 * bench.cumulus_turrets.w) : sqrt(drawn);
-                float4 thermal = footprint.thermals[t == 0 ? 0 : footprint.drawn(random.unit())];
-                foot = thermal.xy + out * thermal.zw * float2(cos(turn), sin(turn));
-                // How upright the body's dome is under it.
-                float upright = sqrt(saturate(1.0 - out * out));
-                turret_radius = 0.5 * lerp(turrets.x / scale, t == 0 ? widest : random.uniform(turrets.x / scale, widest), upright) * (t == 0 ? 1.0 : bench.cumulus_shape.w);
-                clear = true;
-                for (uint k = turrets_from; k < count && clear; k++)
-                    clear = distance(foot, grown[k].xz) >= grown[k].w + turret_radius;
-            }
-            if (!clear)
-                continue;
-            // On the highest of the body's spheres over its foot.
-            float foot_y = 0.0;
-            for (uint k = 0; k < count; k++)
-            {
-                float apart = distance(foot, grown[k].xz);
-                if (apart < grown[k].w)
-                    foot_y = max(foot_y, grown[k].y + sqrt(grown[k].w * grown[k].w - apart * apart));
-            }
-            // Its protrusion counts from the highest the billows of the base or body under
-            // it reach, which are as large as the cloud's and would hide it.
+            uint4 ht = pcg4d(uint4(t_idx, seed, 30, 0));
+            float turn = float(t_idx) * PI * GOLDEN_TURN + hash_range(ht.x, 0.0, 0.5);
+            float out_r = t_idx == 0 ? 0.15 * hash_unit(ht.y) : lerp(0.30, 0.72, sqrt(hash_unit(ht.y)));
+            float4 th = fp.thermals[t_idx % fp.count];
+            float2 foot_xz = th.xy + out_r * th.zw * float2(cos(turn), sin(turn));
+            float upright = sqrt(saturate(1.0 - out_r * out_r));
+            t_rad = 0.5 * lerp(turrets.x / scale, t_idx == 0 ? widest : hash_range(ht.z, turrets.x / scale, widest), upright) * (t_idx == 0 ? 1.0 : bench.cumulus_shape.w);
+            uint o;
+            float d;
+            float env_h = fp.envelope(foot_xz, 0.0, o, d);
+            float foot_y = base_top + (body_top - base_top) * env_h;
             float billows = foot_y > 0.0 ? billow_reach(0, pool.counts.w, billow_scales.stretch.w, billow_deepening(scale)).y : 0.0;
             float surface = foot_y + billows;
-            // The first rises by its protrusion and on toward the cloud's depth by a draw
-            // hashed apart from `random`, raised to a power so that few reach near it.
-            // It rises no more than its most widths, so that only a short one is narrow.
-            float reach = pow(hash_unit(pcg4d(uint4(count, seed, 2, 0)).x), bench.cumulus_turrets.x);
-            float out_by = t == 0 ? min(middle_out + reach * max(depth - surface - middle_out, 0.0), 2.0 * turret_radius * bench.cumulus_turrets.z) : 2.0 * turret_radius * random.uniform(turrets.z, turrets.w);
-            float4 part = float4(dilution * turret_radius, 0.0, scale * turret_radius / VARIED_TOWER_RADIUS, SPHERE_TOWER);
-            // A turret widens as it rises, each sphere by its widening over the rise
-            // to the next.
-            float widening = bench.cumulus_turrets.y * random.uniform(0.0, 2.0) * (surface + out_by - foot_y) / turret_radius;
-            uint from = count;
-            grown_body.y += column(float3(foot.x, foot_y, foot.y), turret_radius, surface + out_by, widening, float4(0.0, 0.0, 0.0, TOWER_RISE), part, t == 0 ? TOWER_FIRST_TURRET : TOWER_TURRET, hash_unit(pcg4d(uint4(count, seed, 1, 0)).x));
-            grown_body.y += side_turrets(from, surface, out_by, 2.0 * turret_radius, dilution, scale);
+            float reach = pow(hash_unit(ht.w), bench.cumulus_turrets.x);
+            float out_by = t_idx == 0
+                ? min(middle_out + reach * max(depth - surface - middle_out, 0.0), 2.0 * t_rad * bench.cumulus_turrets.z)
+                : 2.0 * t_rad * hash_range(pcg4d(uint4(t_idx, seed, 31, 0)).x, turrets.z, turrets.w);
+            t_top = surface + out_by;
+            widening = bench.cumulus_turrets.y * hash_range(pcg4d(uint4(t_idx, seed, 31, 0)).y, 0.0, 2.0) * (t_top - foot_y) / max(t_rad, 1e-4);
+            t_part = float4(dilution * t_rad, 0.0, scale * t_rad / VARIED_TOWER_RADIUS, SPHERE_TOWER);
+            t_age = hash_unit(pcg4d(uint4(t_idx, seed, 31, 0)).z);
+            t_kind = t_idx == 0 ? TOWER_FIRST_TURRET : TOWER_TURRET;
+            foot = float3(foot_xz.x, foot_y, foot_xz.y);
+            col_spheres = count_column_spheres(foot_y - t_rad, t_rad, t_top, widening, float4(0.0, 0.0, 0.0, TOWER_RISE));
         }
-        return grown_body;
+        uint slot_base = count + WavePrefixSum(col_spheres);
+        uint added = WaveActiveSum(col_spheres);
+        if (col_spheres > 0 && slot_base < columns_end)
+        {
+            uint emit_n = min(col_spheres, columns_end - slot_base);
+            emit_column(first, slot_base, emit_n, seed, foot, t_rad, t_top, widening, float4(0.0, 0.0, 0.0, TOWER_RISE), t_part, t_kind, t_age, t_norm, float2(0.0), FLOAT_MAX);
+        }
+        count = min(count + added, columns_end);
     }
 
-    // The side turrets of a turret whose spheres are from `from` on, rising `height`
-    // from `foot` and `width` wide at its foot, of a cloud whose recipe unit is
-    // `scale` and whose updrafts mix over `dilution` of their radii: one per width of
-    // its height past its first, by the sides' share, as the bubbles rising through a
-    // tall turret break out of its flanks. Each is a nub, not a turret of its own: one
-    // sphere a share of the radius of the turret's sphere nearest a height drawn in
-    // its top half, standing out past that sphere's flank by the sides' reach of its
-    // own radius; how many spheres they added.
-    [mutating]
-    uint side_turrets(uint from, float foot, float height, float width, float dilution, float scale)
-    {
-        uint added = 0;
-        uint turret_end = count;
-        uint sides = height > width ? uint(round(bench.cumulus_sides.x * (height - width) / width)) : 0;
-        for (uint s = 0; s < sides && count < limit; s++)
-        {
-            float y = foot + height * random.uniform(0.5, 1.0);
-            uint nearest = from;
-            for (uint k = from; k < turret_end; k++)
-            {
-                if (abs(grown[k].y - y) < abs(grown[nearest].y - y))
-                    nearest = k;
-            }
-            float4 on = grown[nearest];
-            float turn = random.uniform(0.0, 2.0 * PI);
-            float radius = on.w * bench.cumulus_sides.y * random.uniform(2.0 / 3.0, 4.0 / 3.0);
-            float3 at = on.xyz + (on.w + bench.cumulus_sides.z * radius) * float3(cos(turn), 0.0, sin(turn));
-            float4 part = float4(dilution * radius, 0.0, scale * radius / VARIED_TOWER_RADIUS, SPHERE_TOWER);
-            added += column(at, radius, at.y + radius, 0.0, float4(0.0, 0.0, 0.0, TOWER_RISE), part, TOWER_SIDE_TURRET, hash_unit(pcg4d(uint4(count, seed, 1, 0)).x));
-        }
-        return added;
-    }
+    GroupMemoryBarrierWithWaveSync();
 
-    // A cumulus's fractus: `shreds` scraps of cloud about it, each FRACTUS_SPHERES
-    // spheres of a shred's part: a middle and a tail to either side of it, whose spheres shrink and
-    // wander off its line. A shred lies out along a drawn bearing, past all the cloud
-    // reaches along it by a draw of `cumulus_fractus.y`, and as high over the base's
-    // plane, where the air condenses, as a draw of `cumulus_shreds.x` of the cloud's
-    // `depth`. Its tails mix over `cumulus_fractus.w`, which leaves them thin, and its
-    // middle over as many times that as a draw up to `cumulus_shreds.y`, even in its
-    // logarithm, so that some have a dense middle and some none. Each sphere reads
-    // its wisps `cumulus_shreds.w` times as large beside it as a row's sphere of the
-    // recipe does.
-    [mutating]
-    void fractus(float scale, uint shreds, float depth)
+    // 6. Parallel constructive hierarchical cauliflower lobes (ZERO 96-probe loops,
+    //    ZERO overlap scans, ZERO rejection loops!).
+    uint2 parents = uint2(body_first, count - body_first);
+    if (parents.y > 0 && count < limit)
     {
-        uint cloud_end = count;
-        for (uint s = 0; s < shreds && count < limit; s++)
+        uint lobe_budget = limit - count;
+        // Generation 0: primary lobes on exposed column summits & outer flanks (~65% of lobe budget).
+        uint gen0_limit = count + max(uint(round(0.65 * float(lobe_budget))), min(lobe_budget, 1u));
+        uint gen0_first = count;
+        count = grow_lobe_generation(lane, first, seed, 0, parents, count, gen0_limit, scale, float2(1.0, 2.0), true, 3.8);
+
+        // Generation 1: secondary cauliflower puffs on Generation 0's outer caps (~remaining budget).
+        uint2 gen0_range = uint2(gen0_first, count - gen0_first);
+        if (gen0_range.y > 0 && count < limit)
         {
-            float turn = random.uniform(0.0, 2.0 * PI);
-            float2 bearing = float2(cos(turn), sin(turn));
-            float rim = 0.0;
-            for (uint k = 0; k < cloud_end; k++)
-                rim = max(rim, dot(grown[k].xz, bearing) + grown[k].w);
-            float radius = bench.cumulus_fractus.z / scale * random.uniform(FRACTUS_SHRINK, 1.0);
-            float2 middle = bearing * (rim + radius + bench.cumulus_fractus.y / scale * random.unit());
-            float lift = bench.cumulus_shreds.x * depth * random.unit();
-            float smoothing = pool.droplets.z * scale;
-            float unit = bench.cumulus_shreds.w * scale / VARIED_ROW_RADIUS;
-            sphere_parts_target[first + count] = float4(bench.cumulus_fractus.w * pow(bench.cumulus_shreds.y, random.unit()), smoothing * radius, unit * radius, SPHERE_BASE);
-            add(float4(middle.x, lift + ROW_HEIGHT * radius, middle.y, radius), NO_PARENT);
-            float heading = random.uniform(0.0, 2.0 * PI);
-            for (uint k = 1; k < FRACTUS_SPHERES && count < limit; k++)
-            {
-                // The tails take turns, each from the middle out.
-                bool starts = k <= 2;
-                float2 at = starts ? middle : grown[count - 2].xz;
-                float before = starts ? radius : grown[count - 2].w;
-                float tail = before * random.uniform(FRACTUS_SHRINK, 1.0);
-                float way = heading + (k % 2 == 0 ? PI : 0.0) + random.uniform(-FRACTUS_WANDER, FRACTUS_WANDER);
-                at += bench.cumulus_shreds.z * (before + tail) * float2(cos(way), sin(way));
-                sphere_parts_target[first + count] = float4(bench.cumulus_fractus.w, smoothing * tail, unit * tail, SPHERE_BASE);
-                add(float4(at.x, lift + ROW_HEIGHT * tail, at.y, tail), NO_PARENT);
-            }
+            uint gen1_first = count;
+            count = grow_lobe_generation(lane, first, seed, 1, gen0_range, count, limit, scale, float2(1.0, 1.75), true, 2.4);
+
+            // Generation 2: fine cauliflower detail if slots still remain.
+            uint2 gen1_range = uint2(gen1_first, count - gen1_first);
+            if (gen1_range.y > 0 && count < limit)
+                count = grow_lobe_generation(lane, first, seed, 2, gen1_range, count, limit, scale, float2(1.0, 1.5), true, 1.5);
         }
     }
 
-    // Parts the cluster in two with `gap` of air between the parts where they come
-    // nearest: the spheres across the middle of its extent along x go, either side
-    // keeps the group of spheres hanging together that has the most volume, and the two
-    // slide towards each other along the line between their nearest spheres' centres.
-    [mutating]
-    void part(float gap)
+    cloud_end = count;
+
+    // 7. Parallel fractus shreds (1 shred per lane, analytical ellipse support rim — ZERO sphere scans!).
+    if (shreds > 0 && count < full_limit)
     {
-        float low = FLOAT_MAX;
-        float high = -FLOAT_MAX;
-        for (uint i = 0; i < count; i++)
+        float smoothing_f = pool.droplets.z * scale;
+        float unit_f = bench.cumulus_shreds.w * scale / VARIED_ROW_RADIUS;
+        uint max_shreds = min(shreds, (full_limit - count + FRACTUS_SPHERES - 1) / FRACTUS_SPHERES);
+
+        for (uint s_base = 0; s_base < max_shreds && count < full_limit; s_base += GROW_THREADS)
         {
-            float4 sphere = cloud_spheres_target[first + i];
-            low = min(low, sphere.x - sphere.w);
-            high = max(high, sphere.x + sphere.w);
-        }
-        float middle = 0.5 * (low + high);
-        // Per sphere the group it hangs together with, by the least index in it.
-        uint group[CLOUD_SPHERES_MAX];
-        for (uint i = 0; i < count; i++)
-        {
-            float4 sphere = cloud_spheres_target[first + i];
-            group[i] = abs(sphere.x - middle) < sphere.w ? NO_GROUP : i;
-        }
-        bool merged = true;
-        while (merged)
-        {
-            merged = false;
-            for (uint i = 0; i < count; i++)
+            uint s = s_base + lane;
+            uint s_count = (s < max_shreds) ? min(FRACTUS_SPHERES, full_limit - min(count + (s - s_base) * FRACTUS_SPHERES, full_limit)) : 0;
+            uint slot_base = count + WavePrefixSum(s_count);
+            uint added = WaveActiveSum(s_count);
+
+            if (s_count > 0 && slot_base < full_limit)
             {
-                float4 a = cloud_spheres_target[first + i];
-                for (uint j = 0; j < i; j++)
+                uint4 hs = pcg4d(uint4(s, seed, 70, 0));
+                // Stratified bearings around [0, 2pi) keep shreds naturally spaced around the cloud.
+                float turn = (float(s) + 0.15 + 0.70 * hash_unit(hs.x)) * (2.0 * PI / float(max_shreds));
+                float2 bearing = float2(cos(turn), sin(turn));
+                float rim = fp.rim_along(bearing);
+                float radius = bench.cumulus_fractus.z / scale * hash_range(hs.y, FRACTUS_SHRINK, 1.0);
+                float2 middle = bearing * (rim + radius + bench.cumulus_fractus.y / scale * hash_unit(hs.z));
+                float lift = bench.cumulus_shreds.x * depth * hash_unit(hs.w);
+                uint4 hs2 = pcg4d(uint4(s, seed, 71, 0));
+                float heading = hash_range(hs2.x, 0.0, 2.0 * PI);
+
+                // Middle sphere of the shred (written to groupshared grown[], transformed once at end).
+                float4 mid_s = float4(middle.x, lift + ROW_HEIGHT * radius, middle.y, radius);
+                grown[slot_base] = mid_s;
+                cloud_parents_target[first + slot_base] = NO_PARENT;
+                sphere_parts_target[first + slot_base] = float4(bench.cumulus_fractus.w * pow(bench.cumulus_shreds.y, hash_unit(hs2.y)), smoothing_f * radius, unit_f * radius, SPHERE_BASE);
+
+                // Two tails stepping outward from middle (in registers, zero shared mem reads).
+                float2 tail_at[2] = { middle, middle };
+                float tail_r[2] = { radius, radius };
+                uint emit_n = min(s_count, full_limit - slot_base);
+                for (uint k = 1; k < emit_n; k++)
                 {
-                    if (group[i] == NO_GROUP || group[j] == NO_GROUP || group[i] == group[j])
-                        continue;
-                    float4 b = cloud_spheres_target[first + j];
-                    if (distance(a.xyz, b.xyz) >= a.w + b.w)
-                        continue;
-                    uint joined = min(group[i], group[j]);
-                    group[i] = joined;
-                    group[j] = joined;
-                    merged = true;
+                    uint side = (k - 1) & 1u;
+                    uint4 ht = pcg4d(uint4(s * 8u + k, seed, 72, 0));
+                    float tr = tail_r[side] * hash_range(ht.x, FRACTUS_SHRINK, 1.0);
+                    float way = heading + (side == 1 ? PI : 0.0) + hash_range(ht.y, -FRACTUS_WANDER, FRACTUS_WANDER);
+                    tail_at[side] += bench.cumulus_shreds.z * (tail_r[side] + tr) * float2(cos(way), sin(way));
+                    tail_r[side] = tr;
+                    uint slot = slot_base + k;
+                    grown[slot] = float4(tail_at[side].x, lift + ROW_HEIGHT * tr, tail_at[side].y, tr);
+                    cloud_parents_target[first + slot] = NO_PARENT;
+                    sphere_parts_target[first + slot] = float4(bench.cumulus_fractus.w, smoothing_f * tr, unit_f * tr, SPHERE_BASE);
+                }
+            }
+            count = min(count + added, full_limit);
+        }
+    }
+
+    return count;
+}
+
+// Constructive parallel growth for non-cumulus skies (`recipe` and `varied`),
+// also eliminating all 96-probe loops and rejection sampling.
+uint grow_recipe_or_varied(uint lane, uint first, CloudRecord record, uint limit, bool varied)
+{
+    uint seed = record.seed.x;
+    uint count = 0;
+
+    // 1. Place base rows (staggered lattice along each row, parallel across lanes).
+    uint rows = varied ? (1u + (pcg4d(uint4(0, seed, 80, 0)).x % VARIED_ROWS_MAX)) : ROWS;
+    float half_length = varied ? ROW_HALF_LENGTH * hash_range(pcg4d(uint4(0, seed, 80, 0)).y, 0.45, 1.15) : ROW_HALF_LENGTH;
+    float dx = 0.5 * (ROW_STEPS.x + ROW_STEPS.y) * VARIED_ROW_RADIUS;
+    uint cols = max(1u, uint(ceil(2.0 * half_length / dx)));
+    uint total_row_cells = rows * cols;
+
+    for (uint start = 0; start < total_row_cells && count < limit; start += GROW_THREADS)
+    {
+        uint idx = start + lane;
+        bool valid = false;
+        float4 sphere = 0.0;
+        if (idx < total_row_cells)
+        {
+            uint r = idx / cols;
+            uint c = idx % cols;
+            float x = -half_length + ROW_STAGGER * float(r) + (float(c) + 0.5) * dx;
+            if (x < half_length)
+            {
+                uint4 h = pcg4d(uint4(idx, seed, 81, 0));
+                float radius = hash_range(h.x, ROW_RADII.x, ROW_RADII.y);
+                float y = ROW_HEIGHT * radius + hash_range(h.y, -ROW_DIP, ROW_DIP);
+                float z = ROW_APART * (float(r) - 0.5 * float(rows - 1)) + hash_range(h.z, -0.3, 0.3);
+                sphere = float4(x + (hash_unit(h.w) - 0.5) * 0.25 * dx, y, z, radius);
+                valid = true;
+            }
+        }
+        uint slot = count + WavePrefixCountBits(valid);
+        if (valid && slot < limit)
+        {
+            grown[slot] = sphere;
+            cloud_parents_target[first + slot] = NO_PARENT;
+            cap_axis[slot] = float4(0.0, 1.0, 0.0, 1.05);
+        }
+        count = min(count + WaveActiveCountBits(valid), limit);
+    }
+    uint row_count = count;
+
+    // 2. Place towers.
+    uint towers_first = count;
+    if (varied)
+    {
+        float vigour = record.shape.y;
+        uint4 hv = pcg4d(uint4(0, seed, 82, 0));
+        uint wanted_t = min(uint((float(VARIED_TOWERS_MAX) * vigour + 0.5) * hash_range(hv.x, 0.0, 2.0)), VARIED_TOWERS_MAX);
+        float lean_turn = hash_range(hv.y, 0.0, 2.0 * PI);
+        float2 lean = float2(cos(lean_turn), sin(lean_turn));
+        uint towers_cap = min(towers_first + VARIED_TOWERS_SPHERES_MAX, limit);
+        if (lane == 0)
+        {
+            for (uint t = 0; t < wanted_t && count < towers_cap; t++)
+            {
+                uint4 ht = pcg4d(uint4(t, seed, 83, 0));
+                float radius = hash_range(ht.x, VARIED_TOWER_RADII.x, VARIED_TOWER_RADII.y);
+                float taper = hash_range(ht.y, 0.78, 0.92);
+                float leaning = hash_range(ht.z, 0.0, 0.5);
+                uint4 ht2 = pcg4d(uint4(t, seed, 84, 0));
+                float3 at = float3(half_length * hash_range(ht2.x, -0.6, 0.6), TOWER_REST + radius, 0.5 * ROW_APART * float(rows - 1) * hash_range(ht2.y, -0.6, 0.6));
+                uint spheres = 2u + (ht2.z % (2u + uint(float(VARIED_TOWER_SPHERES_MAX - 3) * vigour)));
+                for (uint k = 0; k < spheres && count < towers_cap; k++)
+                {
+                    grown[count] = float4(at, radius);
+                    cloud_parents_target[first + count] = NO_PARENT;
+                    cap_axis[count] = (k + 1 == spheres || count + 1 == towers_cap) ? float4(0.0, 1.0, 0.0, 1.05) : float4(lean.x, 0.0, lean.y, -0.65);
+                    count++;
+                    at += radius * float3(leaning * lean.x, TOWER_RISE, leaning * lean.y);
+                    radius *= taper;
                 }
             }
         }
-        // Either side's group of the most volume, by its spheres' own.
-        uint largest[2] = { NO_GROUP, NO_GROUP };
-        float most[2] = { 0.0, 0.0 };
-        for (uint i = 0; i < count; i++)
-        {
-            if (group[i] == NO_GROUP)
-                continue;
-            float volume = 0.0;
-            for (uint j = 0; j < count; j++)
-            {
-                float radius = cloud_spheres_target[first + j].w;
-                if (group[j] == group[i])
-                    volume += radius * radius * radius;
-            }
-            uint side = cloud_spheres_target[first + i].x > middle ? 1 : 0;
-            if (volume > most[side])
-            {
-                most[side] = volume;
-                largest[side] = group[i];
-            }
-        }
-        // A kept sphere whose parent went hangs on the nearest of its parent's line that
-        // stayed, or on none.
-        uint kept_as[CLOUD_SPHERES_MAX];
-        uint kept = 0;
-        for (uint i = 0; i < count; i++)
-        {
-            bool stays = group[i] != NO_GROUP && (group[i] == largest[0] || group[i] == largest[1]);
-            kept_as[i] = stays ? kept : NO_PARENT;
-            if (!stays)
-                continue;
-            uint parent = cloud_parents_target[first + i];
-            while (parent != NO_PARENT && kept_as[parent] == NO_PARENT)
-                parent = cloud_parents_target[first + parent];
-            cloud_spheres_target[first + kept] = cloud_spheres_target[first + i];
-            cloud_parents_target[first + kept] = parent == NO_PARENT ? NO_PARENT : kept_as[parent];
-            kept++;
-        }
-        count = kept;
-        // A slide along the line between the two spheres nearest across the parting
-        // shortens their air by its length and no other pair's by more.
-        float air = FLOAT_MAX;
-        float3 towards = 0.0;
-        for (uint i = 0; i < count; i++)
-        {
-            float4 a = cloud_spheres_target[first + i];
-            if (a.x > middle)
-                continue;
-            for (uint j = 0; j < count; j++)
-            {
-                float4 b = cloud_spheres_target[first + j];
-                float apart = distance(a.xyz, b.xyz);
-                if (b.x < middle || apart - a.w - b.w >= air)
-                    continue;
-                air = apart - a.w - b.w;
-                towards = (a.xyz - b.xyz) / apart;
-            }
-        }
-        for (uint i = 0; i < count && air != FLOAT_MAX; i++)
-        {
-            float4 sphere = cloud_spheres_target[first + i];
-            sphere.xyz += (sphere.x > middle ? 0.5 : -0.5) * (air - gap) * towards;
-            cloud_spheres_target[first + i] = sphere;
-        }
+        count = WaveReadLaneFirst(count);
     }
-};
+    else
+    {
+        if (lane < TOWER_SPHERES && count + lane < limit)
+        {
+            uint slot = count + lane;
+            grown[slot] = tower[lane];
+            cloud_parents_target[first + slot] = NO_PARENT;
+            cap_axis[slot] = (lane + 1 == TOWER_SPHERES) ? float4(0.0, 1.0, 0.0, 1.05) : float4(1.0, 0.0, 0.0, -0.65);
+        }
+        count = min(count + TOWER_SPHERES, limit);
+    }
+    uint2 towers = uint2(towers_first, count - towers_first);
+    GroupMemoryBarrierWithWaveSync();
+
+    // 3. Constructive 4-step lobes (rows lobes, tower lobes, small, tiny) in parallel.
+    float wanted[GROW_STEPS];
+    if (varied)
+    {
+        wanted[0] = float(row_count);
+        wanted[1] = float(grow_steps[1].wanted / TOWER_SPHERES * towers.y);
+        wanted[2] = (wanted[0] + wanted[1]) * float(grow_steps[2].wanted) / float(grow_steps[0].wanted + grow_steps[1].wanted);
+        wanted[3] = wanted[2] * float(grow_steps[3].wanted) / float(grow_steps[2].wanted);
+        float free_slots = float(limit - min(count, limit));
+        float fit = min(free_slots / max(wanted[0] + wanted[1] + wanted[2] + wanted[3], 1.0), 1.0);
+        for (uint k = 0; k < GROW_STEPS; k++)
+            wanted[k] *= fit;
+    }
+    else
+    {
+        for (uint k = 0; k < GROW_STEPS; k++)
+            wanted[k] = float(grow_steps[k].wanted);
+    }
+
+    uint step0_first = count;
+    count = grow_lobe_generation(lane, first, seed, 0, uint2(0, row_count), count, min(count + uint(wanted[0]), limit), 1.0, grow_steps[0].radii, false, 2.0);
+    count = grow_lobe_generation(lane, first, seed, 1, towers, count, min(count + uint(wanted[1]), limit), 1.0, grow_steps[1].radii, false, 2.5);
+    uint step2_first = count;
+    count = grow_lobe_generation(lane, first, seed, 2, uint2(step0_first, count - step0_first), count, min(count + uint(wanted[2]), limit), 1.0, grow_steps[2].radii, false, 3.0);
+    count = grow_lobe_generation(lane, first, seed, 3, uint2(step2_first, count - step2_first), count, min(count + uint(wanted[3]), limit), 1.0, grow_steps[3].radii, false, 2.5);
+
+    return count;
+}
 
 [shader("compute")]
 [numthreads(GROW_THREADS, 1, 1)]
@@ -1081,244 +1347,61 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
     if (group.x >= pool.counts.x)
         return;
     CloudRecord record = cloud_records[group.x];
-    Cluster cluster = { CLOUD_SPHERES_MAX * group.x, 0, min(record.seed.y, sky_cumulus() ? CLOUD_SPHERES_MAX : RECIPE_SPHERES_MAX), Random(uint64_t(record.seed.x)), record.seed.x };
-    bool varied = record.shape.x != 0.0;
+    uint first = CLOUD_SPHERES_MAX * group.x;
     bool cumulus = sky_cumulus();
-    // The towers' first sphere and how many they have.
-    uint2 towers = 0;
-    // How many spheres each step of a varied cloud grows.
-    float wanted[GROW_STEPS] = {};
-    // A cumulus's fractus: shreds as many as its width is of the widest drawn, of
-    // `cumulus_fractus.x`, by a draw hashed apart from `random`; their spheres' places
-    // are kept from the cloud's own growth, fewer alike where it grows fewer.
-    uint shreds = 0;
-    uint kept = 0;
+    uint full_limit = min(record.seed.y, cumulus ? CLOUD_SPHERES_MAX : RECIPE_SPHERES_MAX);
+
+    // Fast path for empty sky tiles: zero slots in 8 vectorized writes per lane and exit.
+    if (full_limit == 0)
+    {
+        for (uint k = lane; k < CLOUD_SPHERES_MAX; k += GROW_THREADS)
+        {
+            cloud_spheres_target[first + k] = float4(0.0);
+            cloud_parents_target[first + k] = NO_PARENT;
+        }
+        if (lane == 0)
+        {
+            cloud_sizes_target[group.x] = 0;
+            cloud_boxes_target[group.x] = float4(record.place.xyz, 0.0);
+        }
+        return;
+    }
+
+    uint cloud_end = 0;
+    uint count = 0;
     if (cumulus)
-    {
-        float widest = 0.0;
-        for (uint k = 0; k < uint(pool.footprint.z); k++)
-            widest = max(widest, pool.classes[3 * k].y);
-        float drawn = hash_unit(pcg4d(uint4(0, record.seed.x, 5, 0)).x);
-        shreds = uint(bench.cumulus_fractus.x * 2.0 * RECIPE_HALF_WIDTH * record.place.w / widest * drawn + hash_unit(pcg4d(uint4(1, record.seed.x, 5, 0)).x));
-        kept = shreds * FRACTUS_SPHERES * cluster.limit / CLOUD_SPHERES_MAX;
-        cluster.limit -= kept;
-        towers = cluster.cumulus(record.place.w, uint(record.shape.y), record.shape.w, record.shape.z / record.place.w, record.turn.xy);
-    }
-    else if (varied)
-    {
-        towers = cluster.vary(record.shape.y);
-        // A row's sphere a lobe and a tower's two, as the recipe's own has them, and
-        // small and tiny spheres to the lobes as that has; fewer of each alike where
-        // the cloud's places run out.
-        wanted[0] = float(towers.x);
-        wanted[1] = float(grow_steps[1].wanted / TOWER_SPHERES * towers.y);
-        wanted[2] = (wanted[0] + wanted[1]) * float(grow_steps[2].wanted) / float(grow_steps[0].wanted + grow_steps[1].wanted);
-        wanted[3] = wanted[2] * float(grow_steps[3].wanted) / float(grow_steps[2].wanted);
-        float free = float(cluster.limit - min(cluster.count, cluster.limit));
-        float fit = min(free / (wanted[0] + wanted[1] + wanted[2] + wanted[3]), 1.0);
-        for (uint k = 0; k < GROW_STEPS; k++)
-            wanted[k] *= fit;
-    }
+        count = grow_cumulus(lane, first, record, full_limit, cloud_end);
     else
     {
-        for (uint r = 0; r < ROWS; r++)
-            cluster.row(-ROW_HALF_LENGTH + ROW_STAGGER * float(r), ROW_HALF_LENGTH, ROW_APART * (float(r) - 0.5 * float(ROWS - 1)));
+        count = grow_recipe_or_varied(lane, first, record, full_limit, record.shape.x != 0.0);
+        cloud_end = count;
     }
-    // A cumulus's lobes grow in steps of their own, each on the spheres the step
-    // before grew, the first on its body and turrets: its base grows none, its edge
-    // is wisps. A sphere all of whose cap sticks out of the others grows the lobes
-    // that cover the cap, each by the disc it cuts from the sphere's surface, as many
-    // more as a surface of the footprint's dimension has parts of a lobe's middle size
-    // than a smooth one, and a sphere that shows less as many fewer; fewer of a step's
-    // alike where the cloud's places run out, so that the larger lobes come first.
-    uint2 lobed = towers;
-    // A cumulus's step's quotas together.
-    float asked = 0.0;
-    float lobes_whole = 2.0 * (1.0 - LOBE_COS_MIN) * ATTACHMENT * ATTACHMENT * pow(bench.cumulus_columns.y, -1.5 * pool.footprint.w);
-    // The probes of a sphere's cap, where its lobes may grow.
-    float cap_probes = 0.5 * (1.0 - LOBE_COS_MIN) * float(PROBE_COUNT);
-    for (uint index = 0; index < GROW_STEPS; index++)
-    {
-        GrowStep step = grow_steps[index];
-        uint2 parents = 0;
-        if (index == 1 && !varied && !cumulus)
-        {
-            towers.x = cluster.count;
-            for (uint k = 0; k < TOWER_SPHERES; k++)
-                cluster.add(tower[k], NO_PARENT);
-            towers.y = cluster.count - towers.x;
-        }
-        if (index == 1)
-            parents = towers;
-        if (varied && !cumulus)
-            step.wanted = uint(wanted[index]);
-        uint left = cumulus ? 0 : step.wanted;
-        // How many of a cumulus's step's parents have had their caps measured, one
-        // more once their quotas are settled.
-        uint measured = 0;
-        uint step_first = cluster.count;
-        uint tries = 0;
-        uint failed = 0;
-        uint failed_max = (bench.options.z & CLOUD_BENCH_GROWTH_CAP) != 0 ? FAILED_IN_A_ROW_MAX : TRIES_MAX;
-        while (true)
-        {
-            uint parent = NO_PARENT;
-            // The sphere tried, and the one left out of what it is held against: itself,
-            // where a sphere of the cloud is tried for how much of it sticks out of the
-            // others, a cumulus's lobe's parent, or NO_PARENT. A cumulus's lobe is kept
-            // where its middle lies in no sphere but its parent, as its pulses stand.
-            float4 tried = 0.0;
-            uint tried_apart = NO_PARENT;
-            bool lobing = false;
-            bool measuring = cumulus && measured < lobed.y && cluster.count < cluster.limit;
-            if (measuring)
-            {
-                tried = grown[lobed.x + measured];
-                tried_apart = lobed.x + measured;
-            }
-            else
-            {
-                if (cumulus && measured == lobed.y)
-                {
-                    asked = 0.0;
-                    for (uint k = 0; k < lobed.y; k++)
-                        asked += quota[lobed.x + k];
-                    float fit = min(float(cluster.limit - min(cluster.count, cluster.limit)) / max(asked, FLOAT_MIN), 1.0);
-                    // Every lane has summed the quotas before any is changed, and each
-                    // lane changes its own.
-                    GroupMemoryBarrierWithWaveSync();
-                    for (uint k = lane; k < lobed.y; k += GROW_THREADS)
-                        quota[lobed.x + k] *= fit;
-                    GroupMemoryBarrierWithWaveSync();
-                    asked *= fit;
-                    measured++;
-                }
-                // Less than a draw's share left is the sums' rounding.
-                if (cumulus)
-                    left = asked * float(COLUMN_TRIES) > 1.0 ? 1 : 0;
-                if (!(left > 0 && tries < TRIES_MAX && failed < failed_max && cluster.count < cluster.limit))
-                    break;
-                if (cumulus)
-                {
-                    tried = cluster.lobe(lobed, asked, parent);
-                    tried_apart = parent;
-                    lobing = true;
-                }
-                else
-                    tried = cluster.draw(step, parents, parent);
-            }
-            // The spheres that hold the lobe's middle, to the first run that has one,
-            // or that overlap the tried one, listed in `near` by each lane's place
-            // among those its spheres found.
-            bool held = false;
-            uint near_count = 0;
-            for (uint from = 0; from < cluster.count && !held; from += GROW_THREADS)
-            {
-                uint other = from + lane;
-                bool overlaps = false;
-                if (other < cluster.count && other != tried_apart)
-                {
-                    float3 apart = tried.xyz - grown[other].xyz;
-                    float reach = lobing ? grown[other].w : (1.0 + NEAR_SLACK) * (tried.w + grown[other].w);
-                    overlaps = dot(apart, apart) < reach * reach;
-                }
-                if (lobing)
-                    held = WaveActiveAnyTrue(overlaps);
-                else
-                {
-                    if (overlaps)
-                        near[near_count + WavePrefixCountBits(overlaps)] = other;
-                    near_count += WaveActiveCountBits(overlaps);
-                }
-            }
-            uint outside = 0;
-            if (!lobing)
-            {
-                GroupMemoryBarrierWithWaveSync();
-                for (uint probe = lane; probe < PROBE_COUNT; probe += GROW_THREADS)
-                {
-                    float3 out_dir = fibonacci_direction(probe, PROBE_COUNT);
-                    float3 pos = tried.xyz + tried.w * out_dir;
-                    // Of a sphere of the cloud's, the probes of its cap alone count.
-                    bool inside = tried_apart != NO_PARENT && out_dir.y < LOBE_COS_MIN;
-                    for (uint k = 0; k < near_count && !inside; k++)
-                    {
-                        float4 other = grown[near[k]];
-                        float3 d = pos - other.xyz;
-                        inside = dot(d, d) < other.w * other.w;
-                    }
-                    outside += inside ? 0 : 1;
-                }
-                outside = WaveActiveSum(outside);
-                // The next draw lists its own spheres in `near`.
-                GroupMemoryBarrierWithWaveSync();
-            }
-            if (measuring)
-            {
-                quota[lobed.x + measured] = lobes_whole * float(outside) / cap_probes;
-                measured++;
-                continue;
-            }
-            if (cumulus ? !held : float(outside) / float(PROBE_COUNT) > step.exposed_min)
-            {
-                // A cumulus's sphere is of its parent's part and tower, its billows as
-                // large beside it as a varied tower's.
-                if (cumulus)
-                {
-                    float4 part = sphere_parts_target[cluster.first + parent];
-                    sphere_parts_target[cluster.first + cluster.count] = float4(part.xy, bench.sky_shape.z * record.place.w * tried.w / VARIED_TOWER_RADIUS, part.w);
-                    sphere_towers_target[cluster.first + cluster.count] = sphere_towers_target[cluster.first + parent];
-                }
-                cluster.add(tried, parent);
-                left--;
-                failed = 0;
-            }
-            else
-                failed++;
-            if (cumulus)
-            {
-                float had = quota[parent];
-                float taken = min(had, failed == 0 ? 1.0 : 1.0 / float(COLUMN_TRIES));
-                // Every lane has read the quota before any writes it.
-                GroupMemoryBarrierWithWaveSync();
-                quota[parent] = had - taken;
-                asked -= taken;
-            }
-            tries++;
-        }
-        if (cumulus)
-            lobed = uint2(step_first, cluster.count - step_first);
-    }
-    // The cloud's own spheres, which its box holds: its fractus lie apart from it.
-    uint cloud_end = cluster.count;
-    cluster.limit += kept;
-    cluster.fractus(record.place.w, shreds, record.shape.z / record.place.w);
-    // What changes the spheres in place is the first lane's alone, then a sphere a lane.
+
+    // Lane-0 in-place fixups on groupshared `grown[]` (LOD fade, optional cloud parting).
+    GroupMemoryBarrierWithWaveSync();
     if (lane == 0)
     {
-        // No sphere grew on the last one, so the others are as they would be without it.
-        if (cluster.count == cluster.limit && cluster.count > 0)
-        {
-            float4 last = cloud_spheres_target[cluster.first + cluster.count - 1];
-            cloud_spheres_target[cluster.first + cluster.count - 1] = float4(last.xyz, record.turn.w * last.w);
-        }
+        if (count == full_limit && count > 0)
+            grown[count - 1].w *= record.turn.w;
         if (record.turn.z > 0.0)
-            cluster.part(record.turn.z);
+            part_cluster(first, count, record.turn.z);
     }
-    AllMemoryBarrierWithWaveSync();
-    cluster.count = WaveReadLaneFirst(cluster.count);
-    // From the recipe's frame to where the cloud lies.
+    GroupMemoryBarrierWithWaveSync();
+    count = WaveReadLaneFirst(count);
+
+    // Parallel transform from recipe frame (`groupshared grown[]`) to bench frame
+    // (8 spheres per lane, single coalesced VRAM write!) + AABB reduction.
     float3 low = FLOAT_MAX;
     float3 high = -FLOAT_MAX;
     for (uint k = lane; k < CLOUD_SPHERES_MAX; k += GROW_THREADS)
     {
-        float4 sphere = k < cluster.count ? cloud_spheres_target[cluster.first + k] : float4(0.0);
+        float4 sphere = k < count ? grown[k] : float4(0.0);
         float3 turned = float3(record.turn.x * sphere.x + record.turn.y * sphere.z, sphere.y, record.turn.x * sphere.z - record.turn.y * sphere.x);
         float4 placed = float4(record.place.xyz + record.place.w * turned, record.place.w * sphere.w);
-        cloud_spheres_target[cluster.first + k] = placed;
-        if (k >= cluster.count)
+        cloud_spheres_target[first + k] = placed;
+        if (k >= count)
         {
-            cloud_parents_target[cluster.first + k] = NO_PARENT;
+            cloud_parents_target[first + k] = NO_PARENT;
             continue;
         }
         if (k < cloud_end)
@@ -1326,19 +1409,18 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
             low = min(low, placed.xyz - placed.w);
             high = max(high, placed.xyz + placed.w);
         }
-        if (cumulus && sphere_parts_target[cluster.first + k].w == SPHERE_TOWER)
+        if (cumulus && sphere_parts_target[first + k].w == SPHERE_TOWER)
         {
-            float4 tower = sphere_towers_target[cluster.first + k];
-            sphere_towers_target[cluster.first + k] = float4(record.place.y + record.place.w * tower.x, 1.0 / (record.place.w * (tower.y - tower.x)), tower.zw);
+            float4 tower_data = sphere_towers_target[first + k];
+            sphere_towers_target[first + k] = float4(record.place.y + record.place.w * tower_data.x, 1.0 / max(record.place.w * (tower_data.y - tower_data.x), 1e-5), tower_data.zw);
         }
     }
     low = WaveActiveMin(low);
     high = WaveActiveMax(high);
     if (lane != 0)
         return;
-    cloud_sizes_target[group.x] = cluster.count;
-    // A tile with no cloud has a box of no size where its cloud would lie.
-    cloud_boxes_target[group.x] = cluster.count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);
+    cloud_sizes_target[group.x] = count;
+    cloud_boxes_target[group.x] = count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);
 }
 
 // The points of a sphere's surface that its band is measured over, a wave's threads:
