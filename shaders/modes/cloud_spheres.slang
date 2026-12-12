@@ -1,7 +1,7 @@
-// Makes the clouds' spheres each frame (src/render/clouds/Spheres.zig,
-// clouds/sphere_pool.slang): `place_clouds` writes the records of a sky of clouds,
-// where the host has not placed them, `grow` grows every cloud's spheres, and
-// `measure_bands` finds how far each sphere's billows move its surface.
+// Makes the clouds' spheres (src/render/clouds/Spheres.zig, clouds/sphere_pool.slang):
+// `place_clouds` writes the records of a sky of clouds, where the host has not placed
+// them, and marks those that grow anew this frame, and `grow` grows the marked clouds'
+// spheres and finds how far each one's billows move its surface.
 //
 // `grow` runs one wave of 32 threads to a cloud, from its seed alone, with no
 // rejection loops and no surface-probe overlap checks:
@@ -40,6 +40,8 @@ RWStructuredBuffer<float4> sphere_parts_target;
 // recipe units, until the cloud is placed.
 RWStructuredBuffer<float4> sphere_towers_target;
 RWStructuredBuffer<float4> cloud_profiles_target;
+// Not zero for a cloud that grows its spheres this frame.
+RWStructuredBuffer<uint> cloud_grows_target;
 
 // How far out of its parent a new sphere's centre lies, in the parent's radii.
 static const float ATTACHMENT = 0.95;
@@ -133,7 +135,8 @@ float drawn_size(float3 sizes, float unit)
 // the wind carries, so that a tile keeps its cloud, and with it the cloud's seed, size
 // and place there, while the camera and the wind move. The clouds' lowest spheres lie
 // level, whatever their sizes, and follow the planet's curve away from the bench
-// frame's origin.
+// frame's origin. A tile keeps its block of the pool, and its spheres there between
+// the frames that grow them: those of its round and those whose record changed.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void place_clouds(uint3 thread: SV_DispatchThreadID)
@@ -144,6 +147,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float edge = pool.sky.x;
     float2 camera = to_bench(frame.camera_position.xyz).xz;
     int2 tile = sky_tile(camera) - int(side / 2) + int2(thread.x % side, thread.x / side);
+    uint block = sky_block(tile);
     uint4 hash = pcg4d(uint4(uint2(tile), 0, pool.counts.y));
     uint4 drawn = pcg4d(uint4(uint2(tile), 1, pool.counts.y));
     float2 at = (float2(tile) + float2(hash.xy) / 4294967296.0) * edge + pool.drift.xy;
@@ -190,7 +194,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     {
         uint4 water = pcg4d(uint4(uint2(tile), 3, pool.counts.y));
         float droplets = exp(lerp(log(pool.droplets.x), log(pool.droplets.y), hash_unit(water.z)));
-        cloud_profiles_target[thread.x] = float4(record.place.y, lerp(pool.water.x, pool.water.y, hash_unit(water.x)), droplets, lerp(pool.water.z, pool.water.w, hash_unit(water.y)));
+        cloud_profiles_target[block] = float4(record.place.y, lerp(pool.water.x, pool.water.y, hash_unit(water.x)), droplets, lerp(pool.water.z, pool.water.w, hash_unit(water.y)));
     }
     // A cloud as many times larger looks as large from as many times farther.
     float away = distance(at, camera) / size;
@@ -201,7 +205,10 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     record.seed = uint4(hash.w, holds ? uint(whole) : 0, pool.counts.w, 0);
     float span = log(pool.sizes.y / pool.sizes.x);
     record.shape = cumulus ? shape : float4(pool.cover.w, span > 0.0 ? log(size / pool.sizes.x) / span : 0.0, 0.0, 0.0);
-    cloud_records_target[thread.x] = record;
+    CloudRecord held = cloud_records_target[block];
+    bool same = all(held.place == record.place) && all(held.turn == record.turn) && all(held.seed == record.seed) && all(held.shape == record.shape);
+    cloud_grows_target[block] = !same || block % pool.grow.y == pool.grow.x ? 1 : 0;
+    cloud_records_target[block] = record;
 }
 
 // A step of non-cumulus growth.
@@ -1339,12 +1346,39 @@ uint grow_recipe_or_varied(uint lane, uint first, CloudRecord record, uint limit
     return count;
 }
 
+// Where `sphere`'s surface may lie, of the part `part`, a wave's lanes each probing a
+// point of it: the least and the most the coarsest scale of its cloud's billows moves
+// its surface, over points spread evenly on it, which every reading of that scale on
+// the sphere is then held to; and with what the finer scales may add either way. A
+// sphere small beside the scale's billows sees little of them, and so its band is
+// narrow.
+float2 sphere_band(CloudRecord cloud, float4 sphere, float4 part, uint probe)
+{
+    // A cumulus's spheres blend with their neighbours, which reaches out by the most
+    // of the blend, and its base's edge fades over its fringe: `part_reach`.
+    float reach = part_reach(part);
+    if (cloud.seed.z == 0)
+        return float2(0.0, reach);
+    // In the sphere's billows' own units.
+    float deep = billow_deepening(part.z);
+    float shift = billow_shift(0, cloud.seed.x, (cloud.to_recipe(sphere.xyz) * cloud.place.w + sphere.w * fibonacci_direction(probe, GROW_THREADS)) / part.z, UNHELD, billow_scales.stretch.w, 0.0, deep).w;
+    float2 shifted = float2(WaveActiveMin(shift), WaveActiveMax(shift));
+    float2 rest = billow_reach(1, cloud.seed.z, billow_scales.stretch.w, deep);
+    float2 band = part.z * float2(shifted.x - rest.x, shifted.y + rest.y);
+    // A base's bottom moves by its wisps either way, and its upper flanks billow. A
+    // cumulus's tower's billows lean out less where it is aged, down to not at all,
+    // which moves its surface in by as much as the lean moved it out.
+    float wisp = part.w == SPHERE_BASE ? part.z * wisp_reach(0, cloud.seed.z, deep) : 0.0;
+    float unleaned = sky_cumulus() && part.w == SPHERE_TOWER ? billow_scales.stretch.w * part.z * wisp_reach(0, cloud.seed.z, deep) : 0.0;
+    return float2(min(band.x - unleaned, -wisp), max(band.y, wisp) + reach);
+}
+
 [shader("compute")]
 [numthreads(GROW_THREADS, 1, 1)]
 [require(spvGroupNonUniform, spvGroupNonUniformVote, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot)]
 void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
 {
-    if (group.x >= pool.counts.x)
+    if (group.x >= pool.counts.x || cloud_grows_target[group.x] == 0)
         return;
     CloudRecord record = cloud_records[group.x];
     uint first = CLOUD_SPHERES_MAX * group.x;
@@ -1399,6 +1433,7 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
         float3 turned = float3(record.turn.x * sphere.x + record.turn.y * sphere.z, sphere.y, record.turn.x * sphere.z - record.turn.y * sphere.x);
         float4 placed = float4(record.place.xyz + record.place.w * turned, record.place.w * sphere.w);
         cloud_spheres_target[first + k] = placed;
+        grown[k] = placed;
         if (k >= count)
         {
             cloud_parents_target[first + k] = NO_PARENT;
@@ -1417,54 +1452,16 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
     }
     low = WaveActiveMin(low);
     high = WaveActiveMax(high);
+    GroupMemoryBarrierWithWaveSync();
+    for (uint k = 0; k < count; k++)
+    {
+        uint index = first + k;
+        float2 band = sphere_band(record, grown[k], cumulus ? sphere_parts_target[index] : float4(0.0, 0.0, record.place.w, 0.0), lane);
+        if (lane == 0)
+            sphere_bands_target[index] = band;
+    }
     if (lane != 0)
         return;
     cloud_sizes_target[group.x] = count;
     cloud_boxes_target[group.x] = count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);
-}
-
-// The points of a sphere's surface that its band is measured over, a wave's threads:
-// Spheres.zig's `band_probes`.
-static const uint BAND_PROBES = 32;
-// A group to a sphere, a thread to a probe of it, so that neighbouring threads read
-// the billows' tables at neighbouring points: the least and the most the coarsest scale of its cloud's
-// billows moves its surface, over points spread evenly on it, which every reading of
-// that scale on the sphere is then held to; and with what the finer scales may add
-// either way, where the sphere's surface may lie. A sphere small beside the scale's
-// billows sees little of them, and so its band is narrow.
-[shader("compute")]
-[numthreads(BAND_PROBES, 1, 1)]
-[require(spvGroupNonUniform, spvGroupNonUniformArithmetic)]
-void measure_bands(uint3 thread: SV_DispatchThreadID, uint probe: SV_GroupIndex)
-{
-    // THREAD_ROW is a whole number of groups, so a group's threads share their sphere.
-    uint index = thread_index(thread) / BAND_PROBES;
-    if (!sphere_grown(index))
-        return;
-    CloudRecord cloud = cloud_records[index / CLOUD_SPHERES_MAX];
-    // A cumulus's spheres blend with their neighbours, which reaches out by the most
-    // of the blend, and its base's edge fades over its fringe: `part_reach`.
-    float4 part = sky_cumulus() ? sphere_parts[index] : float4(0.0, 0.0, cloud.place.w, 0.0);
-    float reach = part_reach(part);
-    if (cloud.seed.z == 0)
-    {
-        if (probe == 0)
-            sphere_bands_target[index] = float2(0.0, reach);
-        return;
-    }
-    float4 sphere = cloud_spheres[index];
-    // In the sphere's billows' own units.
-    float deep = billow_deepening(part.z);
-    float shift = billow_shift(0, cloud.seed.x, (cloud.to_recipe(sphere.xyz) * cloud.place.w + sphere.w * fibonacci_direction(probe, BAND_PROBES)) / part.z, UNHELD, billow_scales.stretch.w, 0.0, deep).w;
-    float2 shifted = float2(WaveActiveMin(shift), WaveActiveMax(shift));
-    if (probe > 0)
-        return;
-    float2 rest = billow_reach(1, cloud.seed.z, billow_scales.stretch.w, deep);
-    float2 band = part.z * float2(shifted.x - rest.x, shifted.y + rest.y);
-    // A base's bottom moves by its wisps either way, and its upper flanks billow. A
-    // cumulus's tower's billows lean out less where it is aged, down to not at all,
-    // which moves its surface in by as much as the lean moved it out.
-    float wisp = part.w == SPHERE_BASE ? part.z * wisp_reach(0, cloud.seed.z, deep) : 0.0;
-    float unleaned = sky_cumulus() && part.w == SPHERE_TOWER ? billow_scales.stretch.w * part.z * wisp_reach(0, cloud.seed.z, deep) : 0.0;
-    sphere_bands_target[index] = float2(min(band.x - unleaned, -wisp), max(band.y, wisp) + reach);
 }

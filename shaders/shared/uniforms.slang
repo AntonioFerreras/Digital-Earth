@@ -390,6 +390,9 @@ public struct SpherePoolUniforms {
     // of its base spheres' mean radius its spheres blend over; w: the length over which
     // an updraft mixes in dry air, in its radii.
     public float4 droplets;
+    // A sky's clouds that grow anew this frame (modes/cloud_spheres.slang's
+    // `place_clouds`): x, the frame's round; y, the rounds, a power of two; zw: unused.
+    public uint4 grow;
 };
 
 // The billows that displace the clouds' surfaces (clouds/sphere_billows.slang).
@@ -442,8 +445,8 @@ public struct BrickMapUniforms {
     public uint4 lists;
     // x: 1 where the frame keeps bricks of earlier frames; y: 1 where a cascade leaves
     // out the bricks the one before covers, as only where it keeps none it may; z, w:
-    // the frame's slab, the bricks whose place along z in the bench frame, in bricks of
-    // their cascade, falls from z up to w of every x of the bricks along an axis.
+    // the frame's round of slabs and the first cascade's slabs, a power of two
+    // (modes/cloud_bricks.slang's `cascade_slab`).
     public uint4 refresh;
     // x: the edge of the first cascade's bricks, bench units, each further cascade's
     // twice the one before's; yzw: unused.

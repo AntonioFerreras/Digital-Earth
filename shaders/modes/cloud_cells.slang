@@ -32,6 +32,7 @@ import atmosphere.phase;
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.cloud_record;
+import clouds.sphere_billows;
 import clouds.sphere_graph;
 import clouds.sphere_lists;
 import clouds.sphere_pool;
@@ -203,7 +204,7 @@ void sphere_pairs<P : IPairPass>(uint index)
     if (!sphere_grown(index))
         return;
     float4 sphere = cloud_spheres[index];
-    float2 band = wisped_band(index);
+    float2 band = wisped_band(index, sphere_wisps_move(index, sphere_parts[index]), billow_scales.wisps.xy);
     for (uint cascade = 0; cascade < bricks.size.y; cascade++)
     {
         float3 corner = bricks.corners[cascade].xyz;
