@@ -23,7 +23,9 @@ public StructuredBuffer<float4> cloud_boxes;
 // distances out from its own surface in bench units: x the least and y the most. A
 // point nearer the centre than the least is inside the cloud whatever the billows
 // do, and none of the sphere reaches a point past the most.
-public StructuredBuffer<float2> sphere_bands;
+// In z and w: precomputed clustered wisp score (< 0 for non-tower spheres) and
+// per-sphere wisp jitter in [0, 1], evaluated once during cloud growth.
+public StructuredBuffer<float4> sphere_bands;
 // Per sphere of a cumulus sky (modes/cloud_spheres.slang's `cumulus`), bench units:
 // x the length over which its updraft mixes in dry air; y how far it blends with its
 // neighbours, none for a tower's; z the unit its billows or wisps are read in, as the recipe's are in a
@@ -168,6 +170,44 @@ float normal_quantile(float p)
     return s * z;
 }
 
+// Precomputes a sphere's spatially clustered wisp score (x, < 0 for non-tower spheres)
+// and per-sphere jitter (y) in the cloud's recipe frame during `grow`, modulated by the
+// cloud's lifecycle stage (growing clouds stay crisp; decaying clouds fray heavily).
+public float2 sphere_wisp_attrs(float3 local, uint sphere_in_cloud, uint seed, bool is_tower, float stage = 0.5)
+{
+    if (!is_tower)
+        return float2(-1.0, 0.0);
+    uint4 drawn = pcg4d(uint4(sphere_in_cloud, seed, 0, 0));
+    // Smooth 3D field in recipe space (~2.2 recipe-unit patches) blended with light
+    // per-sphere jitter so nearby spheres wisp together with organic edges.
+    float field = sphere_cluster_noise_3d(local * 0.45, seed);
+    float stage_shift = lerp(-0.14, 0.20, saturate(stage));
+    float score = clamp(0.82 * field + 0.18 * hash_unit(drawn.z) + stage_shift, 0.0, 1.0);
+    float amp = saturate(hash_unit(drawn.w) * lerp(0.55, 1.25, saturate(stage)));
+    return float2(score, amp);
+}
+
+// Score threshold matching the requested wisp share `share` in (0, 1).
+public float sphere_wisp_threshold(float share)
+{
+    // Exact std of 0.82 * smoothstep3D(U[0,1]) + 0.18 * U[0,1] is ~0.1602 around 0.5.
+    return 0.5 + 0.1602 * normal_quantile(1.0 - share);
+}
+
+// Evaluates a sphere's wisp share directly from its precomputed `sphere_bands` entry
+// using a caller-computed `threshold` (`sphere_wisp_threshold(share)`).
+public float sphere_wisp_from_band(float4 band_data, float share, float threshold)
+{
+    if (share <= 0.0 || band_data.z < 0.0)
+        return 0.0;
+    if (share >= 1.0)
+        return bench.cumulus_density.w * band_data.w;
+    if (band_data.z <= threshold)
+        return 0.0;
+    float edge_ramp = saturate((band_data.z - threshold) / 0.14);
+    return bench.cumulus_density.w * lerp(0.35, 1.0, edge_ramp) * lerp(0.65, 1.0, band_data.w);
+}
+
 // How much of a cumulus sky's wisps' push the pool's sphere `index` takes past its
 // billows, on its own: spatially clustered across neighbouring spheres in the cloud's
 // recipe frame (evaporating/aging flank patches rather than uniform salt-and-pepper),
@@ -175,24 +215,14 @@ float normal_quantile(float p)
 public float sphere_wisp(uint index)
 {
     float share = bench.cumulus_density.z;
-    if (share <= 0.0 || sphere_parts[index].w != SPHERE_TOWER)
+    if (share <= 0.0)
         return 0.0;
-    uint cloud = index / CLOUD_SPHERES_MAX;
-    CloudRecord rec = cloud_records[cloud];
-    uint4 drawn = pcg4d(uint4(index - cloud * CLOUD_SPHERES_MAX, rec.seed.x, 0, 0));
+    float4 band_data = sphere_bands[index];
+    if (band_data.z < 0.0)
+        return 0.0;
     if (share >= 1.0)
-        return bench.cumulus_density.w * hash_unit(drawn.w);
-    // Smooth 3D field in recipe space (~2.2 recipe-unit patches) blended with light
-    // per-sphere jitter so nearby spheres wisp together with organic edges.
-    float3 local = rec.to_recipe(cloud_spheres[index].xyz);
-    float field = sphere_cluster_noise_3d(local * 0.45, rec.seed.x);
-    float score = 0.82 * field + 0.18 * hash_unit(drawn.z);
-    // Exact std of 0.82 * smoothstep3D(U[0,1]) + 0.18 * U[0,1] is ~0.1602 around 0.5.
-    float threshold = 0.5 + 0.1602 * normal_quantile(1.0 - share);
-    if (score <= threshold)
-        return 0.0;
-    float edge_ramp = saturate((score - threshold) / 0.14);
-    return bench.cumulus_density.w * lerp(0.35, 1.0, edge_ramp) * lerp(0.65, 1.0, hash_unit(drawn.w));
+        return bench.cumulus_density.w * band_data.w;
+    return sphere_wisp_from_band(band_data, share, sphere_wisp_threshold(share));
 }
 
 // The band of the pool's sphere `index` widened by as far as the wisps push its edge in
@@ -202,12 +232,19 @@ public float sphere_wisp(uint index)
 // reaches. The band itself also holds the billows and shapes the sphere light, which
 // the wisps leave alone. A sphere that takes wisps of its own lends them as far as
 // its whole push reaches (modes/cloud_bricks.slang's `spheres_wisp`).
-public float2 wisped_band(uint index, float pushed, float2 noise)
+public float2 wisped_band_of(float4 band_data, float pushed, float2 noise, float share, float threshold, float resolved = 1.0)
 {
-    float2 own = wisps_move() * sphere_wisp(index) * billow_scales.wisps.xy;
-    float2 band = sphere_bands[index] + float2(min(pushed * noise.x, own.x), max(pushed * noise.y, own.y));
+    float2 own = wisps_move() * resolved * sphere_wisp_from_band(band_data, share, threshold) * billow_scales.wisps.xy;
+    float2 band = band_data.xy + float2(min(pushed * resolved * noise.x, own.x), max(pushed * resolved * noise.y, own.y));
     float carried = advection_reach();
     return carried > 0.0 ? float2(min(band.x, -bench.advection_edges.x), band.y + carried) : band;
+}
+
+public float2 wisped_band(uint index, float pushed, float2 noise)
+{
+    float share = bench.cumulus_density.z;
+    float threshold = (share > 0.0 && share < 1.0) ? sphere_wisp_threshold(share) : 0.0;
+    return wisped_band_of(sphere_bands[index], pushed, noise, share, threshold);
 }
 
 // Whether the clouds are a sky of cumulus.
@@ -231,11 +268,61 @@ public float cumulus_extinction(float dz, float dilution, float4 profile, float 
     return k * pow(profile.w * dz, 2.0 / 3.0) * profile.y / (1.0 + dz / dilution);
 }
 
-// Whether the pool's place `index` holds a sphere.
+// Coarse proxy sphere range reserved at the top of each cumulus cloud's block for
+// far coarse cascades (`cascade >= COARSE_CASCADE_START`, voxel >= 128 m, 32+ km away):
+// up to 64 tight proxy spheres replace 448 fine spheres in 1 km - 4 km coarse bricks
+// while keeping cascades 0-3 (0-32 km) at full fine-sphere fidelity.
+public static const uint COARSE_SPHERES_MAX = 64;
+public static const uint COARSE_SPHERE_BASE = CLOUD_SPHERES_MAX - COARSE_SPHERES_MAX;
+public static const uint COARSE_CASCADE_START = 4;
+
+// Fine sphere count stored in the low 16 bits of `cloud_sizes[cloud]`.
+public uint cloud_fine_size(uint cloud)
+{
+    return cloud_sizes[cloud] & 0xffffu;
+}
+
+// Coarse proxy sphere count stored in the high 16 bits of `cloud_sizes[cloud]`.
+public uint cloud_coarse_size(uint cloud)
+{
+    return cloud_sizes[cloud] >> 16;
+}
+
+// Whether the pool's place `index` holds a fine sphere.
 public bool sphere_grown(uint index)
 {
     uint cloud = index / CLOUD_SPHERES_MAX;
-    return cloud < pool.counts.x && index % CLOUD_SPHERES_MAX < cloud_sizes[cloud];
+    return cloud < pool.counts.x && index % CLOUD_SPHERES_MAX < cloud_fine_size(cloud);
+}
+
+// Returns whether the pool's place `index` participates in brick lists/marking, and
+// the cascade range `[c_first, c_end)` it covers (`cascade_count` = `bricks.size.y`).
+// Cumulus clouds with coarse proxies bin fine spheres into `[0, COARSE_CASCADE_START)`
+// and coarse proxy spheres into `[COARSE_CASCADE_START, cascade_count)`.
+public bool sphere_brick_cascades(uint index, uint cascade_count, out uint c_first, out uint c_end)
+{
+    c_first = 0;
+    c_end = 0;
+    uint cloud = index / CLOUD_SPHERES_MAX;
+    if (cloud >= pool.counts.x)
+        return false;
+    uint packed = cloud_sizes[cloud];
+    uint fine = packed & 0xffffu;
+    uint coarse = packed >> 16;
+    uint slot = index % CLOUD_SPHERES_MAX;
+    if (slot < fine)
+    {
+        c_first = 0;
+        c_end = coarse > 0 ? min(COARSE_CASCADE_START, cascade_count) : cascade_count;
+        return c_first < c_end;
+    }
+    if (coarse > 0 && slot >= COARSE_SPHERE_BASE && slot < COARSE_SPHERE_BASE + coarse)
+    {
+        c_first = COARSE_CASCADE_START;
+        c_end = cascade_count;
+        return c_first < c_end;
+    }
+    return false;
 }
 
 // The tile of the sky's grid that holds `xz`.

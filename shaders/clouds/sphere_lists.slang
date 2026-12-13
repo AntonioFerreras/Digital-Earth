@@ -53,13 +53,13 @@ public float list_reach(float4 sphere, float2 band, float edge)
 // none for the first.
 public void covered_bricks(uint cascade, out int3 low, out int3 high)
 {
-    int side = int(bricks.size.x);
-    low = side;
-    high = side;
+    int3 ext = int3(bricks.extent.xyz);
+    low = ext;
+    high = ext;
     if (cascade > 0)
     {
         low = int3(round((bricks.corners[cascade - 1].xyz - bricks.corners[cascade].xyz) / brick_edge(cascade)));
-        high = low + side / 2;
+        high = low + ext / 2;
     }
 }
 
@@ -69,8 +69,8 @@ uint cells_before(uint level)
     uint cells = 0;
     for (uint finer = 0; finer < level; finer++)
     {
-        uint side = bricks.size.x >> finer;
-        cells += side * side * side;
+        uint3 d = bricks.extent.xyz >> finer;
+        cells += d.x * d.y * d.z;
     }
     return cells;
 }
@@ -94,6 +94,6 @@ public uint list_start(uint head)
 // Where the lists' heads hold the cell at `cell` of `level` in `cascade`.
 public uint list_cell(uint cascade, uint level, uint3 cell)
 {
-    uint side = bricks.size.x >> level;
-    return cascade * cells_before(LIST_LEVELS) + cells_before(level) + (cell.z * side + cell.y) * side + cell.x;
+    uint3 d = bricks.extent.xyz >> level;
+    return cascade * cells_before(LIST_LEVELS) + cells_before(level) + (cell.z * d.y + cell.y) * d.x + cell.x;
 }

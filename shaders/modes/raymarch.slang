@@ -35,7 +35,7 @@ void raymarch_main(uint3 thread: SV_DispatchThreadID)
     float3 dir = s.camera_ray_direction();
     WavelengthBundle w = sample_wavelength_bundle(cie, s.rng.next4().x);
 
-    SpectralMediumBundle media = SpectralMediumBundle(ozone_cross_section, ozone_profile, w.wavelength, scene.media);
+    SpectralMediumBundle media = SpectralMediumBundle(ozone_cross_section, ozone_profile, w.wavelength, scene.media, asfloat(scene.config.w));
     if ((scene.config.x & SCENE_CLOUDS_ONLY) != 0)
         media.remove();
     CloudMedium clouds = CloudMedium(scene);

@@ -67,7 +67,7 @@ struct Extinction : ISunlitSpectrum
 
     Spectrum at(WavelengthBundle bundle, uint slice)
     {
-        SpectralMediumBundle media = SpectralMediumBundle(ozone_cross_section, ozone_profile, bundle.wavelength, scene.media);
+        SpectralMediumBundle media = SpectralMediumBundle(ozone_cross_section, ozone_profile, bundle.wavelength, scene.media, asfloat(scene.config.w));
         Spectrum value;
         for (int k = 0; k < BUNDLE_WAVELENGTH_COUNT; k++)
             value[k] = media.extinction[k][medium];
@@ -111,7 +111,7 @@ float3 sky_radiance(float3 pos, float3 dir)
     float2 span = air_span(pos, dir);
     AirMarch march = AirMarch(pos, dir, 0.5, false);
     AirMarch unused;
-    march.march(span.x, span.y, span.y, unused);
+    march.march(span.x, span.y, span.y, unused, air_hits_ground(pos, dir));
     return march.light();
 }
 

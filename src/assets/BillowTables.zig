@@ -94,25 +94,316 @@ pub fn init(gpa: Allocator, variety: Variety) Allocator.Error!BillowTables {
     errdefer gpa.free(detail);
     const flow = try gpa.alloc([4]f32, size * size * size);
     errdefer gpa.free(flow);
-    fillFeatures(features, variety);
-    for (0..size) |z| for (0..size) |y| for (0..size) |x| {
-        const point = texelPoint(.{ x, y, z });
-        const index = x + size * (y + size * z);
-        for (&gradient[index], gradientNoise(point, period, table_seed)) |*out, value| out.* = @as(f16, @floatCast(value));
-        const across = gradientNoise(point, period, table_seed +% flow_seed);
-        const along = gradientNoise(point, period, table_seed +% flow_seed +% 1);
-        const curl = [4]f32{ across[1] * along[2] - across[2] * along[1], across[2] * along[0] - across[0] * along[2], across[0] * along[1] - across[1] * along[0], 0 };
-        for (&flow[index], curl) |*out, value| out.* = @as(f16, @floatCast(value));
-        detail[index][detail_octaves] = 0;
-        for (detail[index][0..detail_octaves], 0..) |*out, octave| {
-            const cells_per_cell = @as(i32, 1) << @intCast(octave);
-            var place: [3]f32 = undefined;
-            for (&place, [3]usize{ x, y, z }) |*p, texel| p.* = @as(f32, @floatFromInt(cells_per_cell)) * @as(f32, @floatFromInt(texel)) / detail_texels_per_cell;
-            const feature = highestBump(place, detail_period * cells_per_cell, table_seed +% detail_seed +% @as(u32, @intCast(octave)), .alike);
-            out.* = @as(f16, @floatCast(profile(feature[3])));
-        }
+
+    var feature_cells: [period * period * period]BumpCell = undefined;
+    buildBumpCells(&feature_cells, period, table_seed, variety);
+    var grad_table: [period * period * period]u8 = undefined;
+    var flow_across_table: [period * period * period]u8 = undefined;
+    var flow_along_table: [period * period * period]u8 = undefined;
+    buildGradientTable(&grad_table, period, table_seed);
+    buildGradientTable(&flow_across_table, period, table_seed +% flow_seed);
+    buildGradientTable(&flow_along_table, period, table_seed +% flow_seed +% 1);
+
+    const detail0_len = detail_period * detail_period * detail_period;
+    const detail1_len = (detail_period * 2) * (detail_period * 2) * (detail_period * 2);
+    const detail2_len = (detail_period * 4) * (detail_period * 4) * (detail_period * 4);
+    const detail_cells = try gpa.alloc([3]f32, detail0_len + detail1_len + detail2_len);
+    defer gpa.free(detail_cells);
+    const detail_octs = [detail_octaves][]const [3]f32{
+        detail_cells[0..detail0_len],
+        detail_cells[detail0_len .. detail0_len + detail1_len],
+        detail_cells[detail0_len + detail1_len ..],
     };
+    buildAlikeCells(detail_cells[0..detail0_len], detail_period, table_seed +% detail_seed);
+    buildAlikeCells(detail_cells[detail0_len .. detail0_len + detail1_len], detail_period * 2, table_seed +% detail_seed +% 1);
+    buildAlikeCells(detail_cells[detail0_len + detail1_len ..], detail_period * 4, table_seed +% detail_seed +% 2);
+
+    const ctx = InitContext{
+        .gradient = gradient,
+        .features = features,
+        .detail = detail,
+        .flow = flow,
+        .feature_cells = &feature_cells,
+        .variety = variety,
+        .grad_table = &grad_table,
+        .flow_across_table = &flow_across_table,
+        .flow_along_table = &flow_along_table,
+        .detail_octs = detail_octs,
+    };
+    runParallel(size - 1, initSlices, ctx);
+    copyPeriodicBorder(gradient);
+    copyPeriodicBorder(features);
+    copyPeriodicBorder(detail);
+    copyPeriodicBorder(flow);
     return .{ .gradient = gradient, .features = features, .detail = detail, .flow = flow };
+}
+
+const BumpCell = struct {
+    jitter: [3]f32,
+    offset: f32,
+};
+
+const InitContext = struct {
+    gradient: [][4]f32,
+    features: [][4]f32,
+    detail: [][4]f32,
+    flow: [][4]f32,
+    feature_cells: *const [period * period * period]BumpCell,
+    variety: Variety,
+    grad_table: *const [period * period * period]u8,
+    flow_across_table: *const [period * period * period]u8,
+    flow_along_table: *const [period * period * period]u8,
+    detail_octs: [detail_octaves][]const [3]f32,
+};
+
+fn runParallel(count: usize, comptime worker: anytype, ctx: anytype) void {
+    const cpu_count = @min(count, std.Thread.getCpuCount() catch 1);
+    var stack_threads: [64]std.Thread = undefined;
+    const n_threads = @min(cpu_count, stack_threads.len);
+    if (n_threads <= 1) {
+        worker(ctx, 0, 1);
+        return;
+    }
+    var spawned: usize = 0;
+    for (stack_threads[0 .. n_threads - 1]) |*thread| {
+        thread.* = std.Thread.spawn(.{}, worker, .{ ctx, spawned + 1, n_threads }) catch break;
+        spawned += 1;
+    }
+    worker(ctx, 0, n_threads);
+    for (spawned + 1..n_threads) |first| worker(ctx, first, n_threads);
+    for (stack_threads[0..spawned]) |thread| thread.join();
+}
+
+/// Copies the periodic border faces at x/y/z = size - 1 from index 0.
+fn copyPeriodicBorder(table: [][4]f32) void {
+    const last = size - 1;
+    for (0..last) |z| {
+        const z_off = size * size * z;
+        for (0..last) |y| {
+            const row = z_off + size * y;
+            table[row + last] = table[row];
+        }
+        const y_last = z_off + size * last;
+        @memcpy(table[y_last .. y_last + size], table[z_off .. z_off + size]);
+    }
+    const z_last = size * size * last;
+    @memcpy(table[z_last .. z_last + size * size], table[0 .. size * size]);
+}
+
+/// Precomputes the gradient index [0..15] for every cell of a power-of-two periodic lattice.
+pub fn buildGradientTable(out: []u8, lattice_period: i32, seed: u32) void {
+    const p: usize = @intCast(lattice_period);
+    std.debug.assert(out.len == p * p * p);
+    for (0..p) |z| for (0..p) |y| for (0..p) |x| {
+        out[x + p * (y + p * z)] = @intCast(latticeHash(.{ @intCast(x), @intCast(y), @intCast(z) }, seed) & 15);
+    };
+}
+
+fn buildBumpCells(out: []BumpCell, lattice_period: i32, seed: u32, variety: Variety) void {
+    const axis_seeds = [3]u32{ 11, 29, 47 };
+    const p: usize = @intCast(lattice_period);
+    const alike = variety.largest == 1;
+    const beyond = if (alike) 1 else std.math.pow(f32, variety.largest, -variety.dimension);
+    const inv_dim = if (alike) 0 else -1 / variety.dimension;
+    for (0..p) |z| for (0..p) |y| for (0..p) |x| {
+        const cell = [3]i32{ @intCast(x), @intCast(y), @intCast(z) };
+        var jitter: [3]f32 = undefined;
+        for (&jitter, axis_seeds) |*j, axis_seed| {
+            const u = @as(f32, @floatFromInt(latticeHash(cell, seed +% axis_seed))) / 4294967296.0;
+            j.* = feature_inset + (1 - 2 * feature_inset) * u;
+        }
+        const offset_val: f32 = if (alike) 0 else blk: {
+            const draw = @as(f32, @floatFromInt(latticeHash(cell, seed +% bump_seed))) / 4294967296.0;
+            const bump = std.math.pow(f32, 1 - draw * (1 - beyond), inv_dim) / variety.largest;
+            break :blk bump_extent * (1 - bump * bump);
+        };
+        out[x + p * (y + p * z)] = .{ .jitter = jitter, .offset = offset_val };
+    };
+}
+
+fn buildAlikeCells(out: [][3]f32, lattice_period: i32, seed: u32) void {
+    const axis_seeds = [3]u32{ 11, 29, 47 };
+    const p: usize = @intCast(lattice_period);
+    for (0..p) |z| for (0..p) |y| for (0..p) |x| {
+        const cell = [3]i32{ @intCast(x), @intCast(y), @intCast(z) };
+        var jitter: [3]f32 = undefined;
+        for (&jitter, axis_seeds) |*j, axis_seed| {
+            const u = @as(f32, @floatFromInt(latticeHash(cell, seed +% axis_seed))) / 4294967296.0;
+            j.* = feature_inset + (1 - 2 * feature_inset) * u;
+        }
+        out[x + p * (y + p * z)] = jitter;
+    };
+}
+
+/// Evaluates Perlin gradient noise using a precomputed power-of-two gradient table.
+pub fn gradientNoiseCached(point: [3]f32, comptime shift: u5, table: []const u8) [4]f32 {
+    const mask: i32 = (@as(i32, 1) << shift) - 1;
+    var cell: [3]i32 = undefined;
+    var within: [3]f32 = undefined;
+    var fade: [3]f32 = undefined;
+    var fade_slope: [3]f32 = undefined;
+    for (point, &cell, &within, &fade, &fade_slope) |p, *c, *f, *u, *du| {
+        const floor = @floor(p);
+        c.* = @intFromFloat(floor);
+        f.* = p - floor;
+        u.* = f.* * f.* * f.* * (f.* * (f.* * 6 - 15) + 10);
+        du.* = 30 * f.* * f.* * (f.* - 1) * (f.* - 1);
+    }
+    const cx0: usize = @intCast(cell[0] & mask);
+    const cy0: usize = @intCast(cell[1] & mask);
+    const cz0: usize = @intCast(cell[2] & mask);
+    const cx1: usize = @intCast((cell[0] + 1) & mask);
+    const cy1: usize = @intCast((cell[1] + 1) & mask);
+    const cz1: usize = @intCast((cell[2] + 1) & mask);
+    const w0x = 1 - fade[0];
+    const w0y = 1 - fade[1];
+    const w0z = 1 - fade[2];
+    const w1x = fade[0];
+    const w1y = fade[1];
+    const w1z = fade[2];
+    const sx = fade_slope[0];
+    const sy = fade_slope[1];
+    const sz = fade_slope[2];
+    const fx = [2]f32{ within[0], within[0] - 1 };
+    const fy = [2]f32{ within[1], within[1] - 1 };
+    const fz = [2]f32{ within[2], within[2] - 1 };
+    const cxs = [2]usize{ cx0, cx1 };
+    const cys = [2]usize{ cy0, cy1 };
+    const czs = [2]usize{ cz0, cz1 };
+    const wxs = [2]f32{ w0x, w1x };
+    const wys = [2]f32{ w0y, w1y };
+    const wzs = [2]f32{ w0z, w1z };
+    const dxs = [2]f32{ -sx, sx };
+    const dys = [2]f32{ -sy, sy };
+    const dzs = [2]f32{ -sz, sz };
+    var noise: [4]f32 = @splat(0);
+    for (0..2) |iz| {
+        const z_off = czs[iz] << (shift * 2);
+        const wz = wzs[iz];
+        const dz = dzs[iz];
+        const pz = fz[iz];
+        for (0..2) |iy| {
+            const yz_off = z_off | (cys[iy] << shift);
+            const wy = wys[iy];
+            const dy = dys[iy];
+            const py = fy[iy];
+            const wyz = wy * wz;
+            for (0..2) |ix| {
+                const g = gradients[table[yz_off | cxs[ix]]];
+                const px = fx[ix];
+                const product = g[0] * px + g[1] * py + g[2] * pz;
+                const wx = wxs[ix];
+                const whole = wx * wyz;
+                noise[3] += whole * product;
+                noise[0] += whole * g[0] + product * dxs[ix] * wyz;
+                noise[1] += whole * g[1] + product * wx * dy * wz;
+                noise[2] += whole * g[2] + product * wx * wy * dz;
+            }
+        }
+    }
+    return noise;
+}
+
+fn highestBumpCached(point: [3]f32, cells_table: *const [period * period * period]BumpCell, reach: i32, shrink: f32) [4]f32 {
+    const cx: i32 = @intFromFloat(@floor(point[0]));
+    const cy: i32 = @intFromFloat(@floor(point[1]));
+    const cz: i32 = @intFromFloat(@floor(point[2]));
+    var nearest: [4]f32 = .{ 0, 0, 0, std.math.floatMax(f32) };
+    const mask: i32 = period - 1;
+    var dz: i32 = -reach;
+    while (dz <= reach) : (dz += 1) {
+        const az = cz + dz;
+        const wz: usize = @intCast(az & mask);
+        const z_off = wz << 8;
+        const az_f: f32 = @floatFromInt(az);
+        var dy: i32 = -reach;
+        while (dy <= reach) : (dy += 1) {
+            const ay = cy + dy;
+            const wy: usize = @intCast(ay & mask);
+            const yz_off = z_off | (wy << 4);
+            const ay_f: f32 = @floatFromInt(ay);
+            var dx: i32 = -reach;
+            while (dx <= reach) : (dx += 1) {
+                const ax = cx + dx;
+                const wx: usize = @intCast(ax & mask);
+                const c = &cells_table[yz_off | wx];
+                const fx = point[0] - (@as(f32, @floatFromInt(ax)) + c.jitter[0]);
+                const fy = point[1] - (ay_f + c.jitter[1]);
+                const fz = point[2] - (az_f + c.jitter[2]);
+                const squared = fx * fx + fy * fy + fz * fz;
+                const under = shrink * squared + c.offset;
+                if (under < nearest[3]) nearest = .{ shrink * fx, shrink * fy, shrink * fz, under };
+            }
+        }
+    }
+    return nearest;
+}
+
+fn nearestAlikeSquared(point: [3]f32, comptime shift: u5, cells_table: []const [3]f32) f32 {
+    const cx: i32 = @intFromFloat(@floor(point[0]));
+    const cy: i32 = @intFromFloat(@floor(point[1]));
+    const cz: i32 = @intFromFloat(@floor(point[2]));
+    const mask: i32 = (@as(i32, 1) << shift) - 1;
+    var best: f32 = std.math.floatMax(f32);
+    var dz: i32 = -1;
+    while (dz <= 1) : (dz += 1) {
+        const az = cz + dz;
+        const z_off = @as(usize, @intCast(az & mask)) << (shift * 2);
+        const az_f: f32 = @floatFromInt(az);
+        var dy: i32 = -1;
+        while (dy <= 1) : (dy += 1) {
+            const ay = cy + dy;
+            const yz_off = z_off | (@as(usize, @intCast(ay & mask)) << shift);
+            const ay_f: f32 = @floatFromInt(ay);
+            var dx: i32 = -1;
+            while (dx <= 1) : (dx += 1) {
+                const ax = cx + dx;
+                const j = cells_table[yz_off | @as(usize, @intCast(ax & mask))];
+                const fx = point[0] - (@as(f32, @floatFromInt(ax)) + j[0]);
+                const fy = point[1] - (ay_f + j[1]);
+                const fz = point[2] - (az_f + j[2]);
+                const sq = fx * fx + fy * fy + fz * fz;
+                if (sq < best) best = sq;
+            }
+        }
+    }
+    return best;
+}
+
+fn initSlices(ctx: InitContext, first: usize, stride: usize) void {
+    const reach = ctx.variety.reach();
+    const shrink = 1 / (ctx.variety.largest * ctx.variety.largest);
+    var z = first;
+    while (z < size - 1) : (z += stride) {
+        const pz = @as(f32, @floatFromInt(z)) / texels_per_cell;
+        const dz0 = @as(f32, @floatFromInt(z)) / detail_texels_per_cell;
+        const dz1 = dz0 * 2;
+        const dz2 = dz0 * 4;
+        for (0..size - 1) |y| {
+            const py = @as(f32, @floatFromInt(y)) / texels_per_cell;
+            const dy0 = @as(f32, @floatFromInt(y)) / detail_texels_per_cell;
+            const dy1 = dy0 * 2;
+            const dy2 = dy0 * 4;
+            const row = size * (y + size * z);
+            for (0..size - 1) |x| {
+                const index = x + row;
+                const point = [3]f32{ @as(f32, @floatFromInt(x)) / texels_per_cell, py, pz };
+                for (&ctx.features[index], highestBumpCached(point, ctx.feature_cells, reach, shrink)) |*out, value| out.* = @as(f16, @floatCast(value));
+                for (&ctx.gradient[index], gradientNoiseCached(point, 4, ctx.grad_table)) |*out, value| out.* = @as(f16, @floatCast(value));
+                const across = gradientNoiseCached(point, 4, ctx.flow_across_table);
+                const along = gradientNoiseCached(point, 4, ctx.flow_along_table);
+                const curl = [4]f32{ across[1] * along[2] - across[2] * along[1], across[2] * along[0] - across[0] * along[2], across[0] * along[1] - across[1] * along[0], 0 };
+                for (&ctx.flow[index], curl) |*out, value| out.* = @as(f16, @floatCast(value));
+                const dx0 = @as(f32, @floatFromInt(x)) / detail_texels_per_cell;
+                ctx.detail[index] = .{
+                    @as(f16, @floatCast(profile(nearestAlikeSquared(.{ dx0, dy0, dz0 }, 3, ctx.detail_octs[0])))),
+                    @as(f16, @floatCast(profile(nearestAlikeSquared(.{ dx0 * 2, dy1, dz1 }, 4, ctx.detail_octs[1])))),
+                    @as(f16, @floatCast(profile(nearestAlikeSquared(.{ dx0 * 4, dy2, dz2 }, 5, ctx.detail_octs[2])))),
+                    0,
+                };
+            }
+        }
+    }
 }
 
 /// Where texel `texel` of a table lies, in lattice cells.
@@ -146,11 +437,40 @@ pub const Variety = struct {
     }
 };
 
+const FeaturesContext = struct {
+    features: [][4]f32,
+    cells_table: *const [period * period * period]BumpCell,
+    reach: i32,
+    shrink: f32,
+};
+
+fn fillFeatureSlices(ctx: FeaturesContext, first: usize, stride: usize) void {
+    var z = first;
+    while (z < size - 1) : (z += stride) {
+        const pz = @as(f32, @floatFromInt(z)) / texels_per_cell;
+        for (0..size - 1) |y| {
+            const py = @as(f32, @floatFromInt(y)) / texels_per_cell;
+            const row = size * (y + size * z);
+            for (0..size - 1) |x| {
+                const point = [3]f32{ @as(f32, @floatFromInt(x)) / texels_per_cell, py, pz };
+                for (&ctx.features[x + row], highestBumpCached(point, ctx.cells_table, ctx.reach, ctx.shrink)) |*out, value| out.* = @as(f16, @floatCast(value));
+            }
+        }
+    }
+}
+
 /// Fills `features`, a table's texels, with bumps of `variety`.
 pub fn fillFeatures(features: [][4]f32, variety: Variety) void {
-    for (0..size) |z| for (0..size) |y| for (0..size) |x| {
-        for (&features[x + size * (y + size * z)], highestBump(texelPoint(.{ x, y, z }), period, table_seed, variety)) |*out, value| out.* = @as(f16, @floatCast(value));
+    var feature_cells: [period * period * period]BumpCell = undefined;
+    buildBumpCells(&feature_cells, period, table_seed, variety);
+    const ctx = FeaturesContext{
+        .features = features,
+        .cells_table = &feature_cells,
+        .reach = variety.reach(),
+        .shrink = 1 / (variety.largest * variety.largest),
     };
+    runParallel(size - 1, fillFeatureSlices, ctx);
+    copyPeriodicBorder(features);
 }
 
 /// A rounded cell's height where its feature point is `squared`'s root away: a ball's

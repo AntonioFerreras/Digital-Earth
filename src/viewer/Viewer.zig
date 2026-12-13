@@ -74,6 +74,7 @@ pub const Options = struct {
     backend: gpu.Device.Backend,
     validation: bool,
     shader_search_paths: []const [*:0]const u8,
+    shader_cache_path: ?[*:0]const u8 = null,
     data_root: DataRoot,
     /// Copied; the caller keeps ownership.
     config: Config,
@@ -145,7 +146,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .backend = options.backend,
         .validation = options.validation,
         .shader_search_paths = options.shader_search_paths,
-        .shader_cache_path = null,
+        .shader_cache_path = options.shader_cache_path,
         .dlss = true,
     });
     errdefer device.deinit();
@@ -185,7 +186,8 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .cloud_scattering = config.cloud_scattering,
         .cloud_bench = config.cloud_bench,
         .clouds_only = config.clouds_only,
-        .earth_ground = config.earth_ground,
+        .ground_albedo = config.ground_albedo,
+        .mie_scattering = config.mie_scattering,
         .cloud_shadow_map = config.cloud_shadow_map,
         .bounce_limit = config.bounce_limit,
         .tile_files = options.tile_files,
@@ -273,6 +275,7 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         const now = Io.Timestamp.now(viewer.io, .awake);
         const frame_ns: f64 = @floatFromInt(frame_start.durationTo(now).toNanoseconds());
         frame_start = now;
+        if (frame_ns > 0) viewer.panel.recordFrame(frame_ns / std.time.ns_per_ms);
         const dt_s = @min(frame_ns / std.time.ns_per_s, frame_seconds_max);
 
         const intent = viewer.controls.map(input, editing);
@@ -460,7 +463,8 @@ fn applySelections(viewer: *Viewer) void {
     // The editor shows the preview while it places the clouds, which runs no accumulation.
     if (viewer.editor.active) viewer.renderer.cloud_bench.view = .preview;
     viewer.renderer.setCloudsOnly(viewer.config.clouds_only);
-    viewer.renderer.setEarthGround(viewer.config.earth_ground);
+    viewer.renderer.setGroundAlbedo(viewer.config.ground_albedo);
+    viewer.renderer.setMieScattering(viewer.config.mie_scattering);
     viewer.renderer.setCloudShadowMap(viewer.config.cloud_shadow_map);
     viewer.renderer.setBounceLimit(viewer.config.bounce_limit);
     viewer.renderer.setTiles(viewer.config.tiles);

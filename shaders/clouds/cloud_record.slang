@@ -22,7 +22,9 @@ public struct CloudRecord
     // part of its radius the last sphere has where the cloud grows as many as it may.
     public float4 turn;
     // x: its seed; y: the spheres it grows at most, the recipe's first, largest ones;
-    // z: the scales of billows that displace its surface, none for the plain union.
+    // z: the scales of billows that displace its surface, none for the plain union;
+    // w: encoded cumulus lifecycle stage (0 = legacy/neutral 0.5, 1..65535 = [0, 1]
+    // from actively growing to mature to decaying/passive).
     public uint4 seed;
     // x: not zero where its rows and towers vary from the recipe's own by its seed;
     // y: how tall it then builds, from 0, a flat cloud, to 1; zw: unused. For a
@@ -36,7 +38,20 @@ public struct CloudRecord
         float3 d = (pos - place.xyz) / place.w;
         return float3(turn.x * d.x - turn.y * d.z, d.y, turn.y * d.x + turn.x * d.z);
     }
+
+    // Cumulus lifecycle stage in [0, 1]: 0 = growing/active, 0.5 = mature, 1 = decaying/passive.
+    public float lifecycle()
+    {
+        uint code = seed.w & 0xffffu;
+        return code == 0u ? 0.5 : float(code - 1u) / 65534.0;
+    }
 };
+
+// Encodes lifecycle stage in [0, 1] into `CloudRecord.seed.w` (0 reserved for unset/neutral).
+public uint encode_lifecycle(float stage)
+{
+    return 1u + uint(round(saturate(stage) * 65534.0));
+}
 
 // Kernels a thread to more elements than one row of a dispatch holds lay them out in
 // rows of this many.

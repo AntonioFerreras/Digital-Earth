@@ -142,16 +142,32 @@ public float brick_edge(uint cascade)
     return bricks.edge.x * float(1u << cascade);
 }
 
+public uint cascade_bricks_count()
+{
+    return bricks.extent.x * bricks.extent.y * bricks.extent.z;
+}
+
+public uint brick_cascade(uint index)
+{
+    return index / cascade_bricks_count();
+}
+
+public uint3 brick_place(uint index)
+{
+    uint3 ext = bricks.extent.xyz;
+    return uint3(index % ext.x, (index / ext.x) % ext.y, (index / (ext.x * ext.y)) % ext.z);
+}
+
 public uint brick_index(uint cascade, uint3 brick)
 {
-    uint side = bricks.size.x;
-    return ((cascade * side + brick.z) * side + brick.y) * side + brick.x;
+    uint3 ext = bricks.extent.xyz;
+    return ((cascade * ext.z + brick.z) * ext.y + brick.y) * ext.x + brick.x;
 }
 
 public uint group_index(uint cascade, uint3 group)
 {
-    uint side = bricks.size.x / GROUP_BRICKS;
-    return ((cascade * side + group.z) * side + group.y) * side + group.x;
+    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
+    return ((cascade * g.z + group.z) * g.y + group.y) * g.x + group.x;
 }
 
 // Where a slot lies in the pools, in slots along each axis.
@@ -235,7 +251,7 @@ public bool brick_seen(float3 low, float edge)
 public bool cascade_holds(uint cascade, float3 pos)
 {
     float3 local = pos - bricks.corners[cascade].xyz;
-    return all(local >= 0.0 && local < brick_edge(cascade) * float(bricks.size.x));
+    return all(local >= 0.0 && local < brick_edge(cascade) * float3(bricks.extent.xyz));
 }
 
 // The finest cascade that holds `pos`, or the cascades' count where none does, found
@@ -353,7 +369,7 @@ public struct BrickWalk
         this.cascade = cascade;
         float edge = brick_edge(cascade);
         float3 corner = bricks.corners[cascade].xyz;
-        brick = int3(min(uint3((at - corner) / edge), bricks.size.x - 1));
+        brick = int3(min(uint3((at - corner) / edge), bricks.extent.xyz - 1));
         word = brick_word(cascade, uint3(brick));
         low = corner + float3(brick) * edge;
     }
@@ -431,7 +447,7 @@ public struct BrickWalk
         // of any cascade may lie at, which the brick's place is found against.
         float3 at = pos + probe * dir;
         float3 outer = bricks.corners[bricks.size.y - 1].xyz;
-        float3 largest = max(max(abs(outer), abs(outer + brick_edge(bricks.size.y - 1) * float(bricks.size.x))), abs(at));
+        float3 largest = max(max(abs(outer), abs(outer + brick_edge(bricks.size.y - 1) * float3(bricks.extent.xyz))), abs(at));
         at += float3(step) * WALK_NUDGE_ULPS * FLOAT_EPSILON * largest;
         cascade = cascade_of(at, cascade);
         left = cascade < bricks.size.y ? left - 1 : 0;
@@ -439,7 +455,7 @@ public struct BrickWalk
             return;
         float edge = brick_edge(cascade);
         float3 corner = bricks.corners[cascade].xyz;
-        brick = int3(min(uint3((at - corner) / edge), bricks.size.x - 1));
+        brick = int3(min(uint3((at - corner) / edge), bricks.extent.xyz - 1));
         uint3 group = uint3(brick) / GROUP_BRICKS;
         uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
         bool cloudy = uint(brick.y) >= rows.x && uint(brick.y) < rows.y;
@@ -461,7 +477,7 @@ public struct BrickWalk
         {
             // Air as far as the rows that hold cloud, where the ray heads for them, or
             // out of the cascade.
-            stop = box_exit(pos, dir, inverse, corner, corner + edge * float(bricks.size.x));
+            stop = box_exit(pos, dir, inverse, corner, corner + edge * float3(bricks.extent.xyz));
             float towards = corner.y + edge * float(uint(brick.y) < rows.x ? rows.x : rows.y);
             float entry = (towards - pos.y) * inverse.y;
             stop = rows.x < rows.y && crosses(dir).y && entry > t ? min(stop, entry) : stop;
@@ -470,7 +486,7 @@ public struct BrickWalk
         if (cascade > 0)
         {
             float3 inner = bricks.corners[cascade - 1].xyz;
-            float entry = box_entry(pos, dir, inverse, inner, inner + 0.5 * edge * float(bricks.size.x));
+            float entry = box_entry(pos, dir, inverse, inner, inner + 0.5 * edge * float3(bricks.extent.xyz));
             stop = entry > t ? min(stop, entry) : stop;
         }
         stop = max(stop, probe);
@@ -793,7 +809,7 @@ public void shadow_line(uint cascade, float3 pos, float2 band, out float2 box, o
     float3 sun = frame.sun_direction.xyz;
     float3 inverse = safe_inverse(sun);
     float3 low = bricks.corners[cascade].xyz;
-    float3 high = low + brick_edge(cascade) * float(bricks.size.x);
+    float3 high = low + brick_edge(cascade) * float3(bricks.extent.xyz);
     float3 a = (low - pos) * inverse;
     float3 b = (high - pos) * inverse;
     bool3 between = pos >= low && pos < high;
@@ -846,11 +862,12 @@ public uint pyramid_levels()
 // Level `level` of `cascade`'s pyramid at `pos`, between its cells.
 float2 pyramid_level(uint cascade, uint level, float3 pos)
 {
-    uint side = bricks.size.x;
-    uint cells = side >> level;
-    float3 cell = (pos - bricks.corners[cascade].xyz) / (brick_edge(cascade) * float(1u << level));
-    float3 at = clamp(cell, 0.5, float(cells) - 0.5) + float3(float(2 * side - (2 * side >> level)), 0.0, float(cascade * side));
-    return brick_pyramid.SampleLevel(linear_clamp, at / float3(2 * side, side, side * bricks.size.y), 0.0);
+    uint3 ext = bricks.extent.xyz;
+    uint3 cells = max(ext >> level, 1u);
+    float3 scale = float3(ext) / float3(cells);
+    float3 cell = (pos - bricks.corners[cascade].xyz) / (brick_edge(cascade) * scale);
+    float3 at = clamp(cell, 0.5, float3(cells) - 0.5) + float3(float(2 * ext.x - (2 * ext.x >> level)), 0.0, float(cascade * ext.z));
+    return brick_pyramid.SampleLevel(linear_clamp, at / float3(2 * ext.x, ext.y, ext.z * bricks.size.y), 0.0);
 }
 
 // The clouds' mean density and mean density times the sun's beam over a box `size` wide

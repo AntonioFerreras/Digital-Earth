@@ -131,7 +131,7 @@ void write_spheres(uint at, float3 pos, uint cascade)
     float largest = 0.0;
     if (cascade < bricks.size.y)
     {
-        uint3 brick = min(uint3((pos - bricks.corners[cascade].xyz) / brick_edge(cascade)), bricks.size.x - 1);
+        uint3 brick = min(uint3((pos - bricks.corners[cascade].xyz) / brick_edge(cascade)), bricks.extent.xyz - 1);
         for (uint level = 0; level < LIST_LEVELS; level++)
         {
             uint list = list_start(list_heads[list_cell(cascade, level, brick >> level)]);
@@ -159,7 +159,7 @@ void write_spheres(uint at, float3 pos, uint cascade)
         }
     }
     float4 sphere = any_listed ? cloud_spheres[holder] : float4(pos, 0.0);
-    float2 band = any_listed ? sphere_bands[holder] : float2(0.0);
+    float2 band = any_listed ? sphere_bands[holder].xy : float2(0.0);
     float3 out_of = any_listed ? normalize(pos - sphere.xyz + float3(0.0, 1e-6, 0.0)) : float3(0.0, 1.0, 0.0);
     network_samples[at] = nearest;
     network_samples[at + 1] = sphere.w;
@@ -483,9 +483,8 @@ struct LitBrick
         // A brick whose voxels came out all air has given its slot up.
         if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
             return false;
-        uint side = bricks.size.x;
-        cascade = index / (side * side * side);
-        place = uint3(index % side, index / side % side, index / (side * side) % side);
+        cascade = brick_cascade(index);
+        place = brick_place(index);
         edge = brick_edge(cascade);
         low = bricks.corners[cascade].xyz + float3(place) * edge;
         return brick_seen(low, edge);
@@ -625,9 +624,8 @@ void network_light_nodes(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID
     uint per_slot = corner ? BRICK_CORNERS : BRICK_NODES;
     uint slot = entry / per_slot;
     uint index = brick_slots[slot];
-    uint side = bricks.size.x;
     uint3 node = corner ? (LIGHT_SAMPLES - 1) * brick_corner(entry % per_slot) : brick_node(entry % per_slot);
-    light_node(slot, index / (side * side * side), uint3(index % side, index / side % side, index / (side * side) % side), node);
+    light_node(slot, brick_cascade(index), brick_place(index), node);
 }
 
 // A group to a slot, a thread to a node of its brick: the mean of the light at the
@@ -681,9 +679,8 @@ void network_truth_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     uint index = brick_slots[slot];
     if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
         return;
-    uint side = bricks.size.x;
-    uint first = index / (side * side * side);
-    uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);
+    uint first = brick_cascade(index);
+    uint3 brick = brick_place(index);
     float edge = brick_edge(first);
     float3 low = bricks.corners[first].xyz + float3(brick) * edge;
     float3 origin = low + float3(node) / float(LIGHT_SAMPLES - 1) * edge;

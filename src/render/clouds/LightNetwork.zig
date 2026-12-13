@@ -19,10 +19,6 @@ points: CloudBench.Kernel,
 paths: CloudBench.Kernel,
 /// The network, and the kernel that writes its light into the bricks.
 weights: gpu.Buffer,
-/// The view network (shaders/clouds/view_network.slang), which the march reads per pixel,
-/// and which built-in one it is: none once `setViewWeights` replaced it.
-view_weights: gpu.Buffer,
-view_fit: ?ViewFit,
 light_kernels: [light_steps.len]CloudBench.Kernel,
 /// The corners the network lights in a frame, how many they are, and the groups of the
 /// kernels over them.
@@ -91,6 +87,84 @@ const mips_view_weights = @embedFile("view_network_mip_taps.f32");
 /// The view network fitted to the sun's depths from one trace per cascade
 /// (CLOUD_BENCH_SUN_TRACE), whose blur the default one reads as light at narrow taps.
 const traced_view_weights = @embedFile("view_network_traced_sun.f32");
+
+/// Standalone GPU weights buffer for the view network (shaders/clouds/view_network.slang)
+/// plus tiny placeholders for the unused `light_network.slang` globals imported alongside it,
+/// so default view-network rendering never compiles or allocates `LightNetwork`'s 12 kernels
+/// and large textures.
+pub const ViewWeights = struct {
+    buffer: gpu.Buffer,
+    fit: ?ViewFit,
+    network_weights_placeholder: gpu.Buffer,
+    way_corners_placeholder: gpu.Texture,
+
+    pub fn init(device: gpu.Device) gpu.Error!ViewWeights {
+        const view_packed = packViewWeights(default_view_weights);
+        const buffer: gpu.Buffer = try .init(device, .{
+            .size = view_packed.len,
+            .element_size = 0,
+            .usage = .{ .shader_resource = true, .copy_destination = true },
+            .memory = .device,
+            .label = "view network weights",
+        }, &view_packed);
+        errdefer buffer.deinit();
+        const zero: f32 = 0;
+        const network_weights_placeholder: gpu.Buffer = try .init(device, .{
+            .size = @sizeOf(f32),
+            .element_size = @sizeOf(f32),
+            .usage = .{ .shader_resource = true },
+            .memory = .device,
+            .label = "network weights placeholder",
+        }, std.mem.asBytes(&zero));
+        errdefer network_weights_placeholder.deinit();
+        const way_corners_placeholder: gpu.Texture = try .init(device, .{
+            .kind = .@"3d",
+            .format = .rg16_float,
+            .width = 1,
+            .height = 1,
+            .depth_or_layers = 1,
+            .usage = .{ .shader_resource = true },
+            .label = "network way corners placeholder",
+        });
+        return .{
+            .buffer = buffer,
+            .fit = .walked_sun,
+            .network_weights_placeholder = network_weights_placeholder,
+            .way_corners_placeholder = way_corners_placeholder,
+        };
+    }
+
+    pub fn deinit(vw: ViewWeights) void {
+        vw.way_corners_placeholder.deinit();
+        vw.network_weights_placeholder.deinit();
+        vw.buffer.deinit();
+    }
+
+    pub fn placeholderResource(vw: *const ViewWeights, global: Global) gpu.CommandList.Binding.Resource {
+        return switch (global) {
+            .view_weights => .{ .buffer = vw.buffer },
+            .network_weights => .{ .buffer = vw.network_weights_placeholder },
+            .way_corners => .{ .texture = vw.way_corners_placeholder },
+            else => unreachable,
+        };
+    }
+
+    pub fn setWeights(vw: *ViewWeights, device: gpu.Device, bytes: []const u8) !void {
+        if (bytes.len != default_view_weights.len) return error.InvalidWeights;
+        try device.waitIdle();
+        const view_packed = packViewWeights(bytes);
+        try vw.buffer.upload(device, 0, &view_packed);
+        vw.fit = null;
+    }
+
+    pub fn useFit(vw: *ViewWeights, device: gpu.Device, fit: ViewFit) gpu.Error!void {
+        if (vw.fit == null or vw.fit == fit) return;
+        try device.waitIdle();
+        const view_packed = packViewWeights(fit.weights());
+        try vw.buffer.upload(device, 0, &view_packed);
+        vw.fit = fit;
+    }
+};
 
 /// What a built-in view network was fitted to.
 pub const ViewFit = enum {
@@ -293,15 +367,6 @@ pub fn init(device: gpu.Device, capacity: u32, bricks: Bricks) gpu.Kernel.Layout
         .label = "network weights",
     }, default_weights);
     errdefer weights.deinit();
-    const view_packed = packViewWeights(default_view_weights);
-    const view_weights: gpu.Buffer = try .init(device, .{
-        .size = view_packed.len,
-        .element_size = 0,
-        .usage = .{ .shader_resource = true, .copy_destination = true },
-        .memory = .device,
-        .label = "view network weights",
-    }, &view_packed);
-    errdefer view_weights.deinit();
     var list_kernels: [list_steps.len]CloudBench.Kernel = undefined;
     var listing: usize = 0;
     errdefer for (list_kernels[0..listing]) |kernel| kernel.deinit();
@@ -367,8 +432,6 @@ pub fn init(device: gpu.Device, capacity: u32, bricks: Bricks) gpu.Kernel.Layout
         .points = points,
         .paths = paths,
         .weights = weights,
-        .view_weights = view_weights,
-        .view_fit = .walked_sun,
         .list_kernels = list_kernels,
         .light_kernels = light_kernels,
         .nodes = nodes,
@@ -432,26 +495,6 @@ pub fn truthBricks(network: *LightNetwork, bench_run: CloudBench.Run, slot_group
     try bench_run.lap("network: truth");
 }
 
-/// Replaces the view network with `bytes`, train_view.py's, for good: no built-in one
-/// takes its place after.
-pub fn setViewWeights(network: *LightNetwork, device: gpu.Device, bytes: []const u8) !void {
-    if (bytes.len != default_view_weights.len) return error.InvalidWeights;
-    try device.waitIdle();
-    const view_packed = packViewWeights(bytes);
-    try network.view_weights.upload(device, 0, &view_packed);
-    network.view_fit = null;
-}
-
-/// Makes the view network the built-in one of `fit`, if it is not already and
-/// `setViewWeights` did not replace it.
-pub fn useViewFit(network: *LightNetwork, device: gpu.Device, fit: ViewFit) gpu.Error!void {
-    if (network.view_fit == null or network.view_fit == fit) return;
-    try device.waitIdle();
-    const view_packed = packViewWeights(fit.weights());
-    try network.view_weights.upload(device, 0, &view_packed);
-    network.view_fit = fit;
-}
-
 /// Replaces the network with `bytes`, export.py's.
 pub fn setWeights(network: *const LightNetwork, device: gpu.Device, bytes: []const u8) !void {
     if (bytes.len != default_weights.len) return error.InvalidWeights;
@@ -490,7 +533,6 @@ pub fn deinit(network: LightNetwork) void {
     for (network.light_kernels) |kernel| kernel.deinit();
     for (network.way_kernels) |kernel| kernel.deinit();
     for (network.list_kernels) |kernel| kernel.deinit();
-    network.view_weights.deinit();
     network.weights.deinit();
     network.paths.deinit();
     network.points.deinit();
@@ -553,7 +595,7 @@ pub fn resource(network: *const LightNetwork, global: Global) gpu.CommandList.Bi
         .network_samples => .{ .buffer = network.samples },
         .network_tally => .{ .buffer = network.tally },
         .network_weights => .{ .buffer = network.weights },
-        .view_weights => .{ .buffer = network.view_weights },
+        .view_weights => unreachable,
         .network_nodes => .{ .buffer = network.nodes },
         .network_cursor => .{ .buffer = network.node_cursor },
         .network_arguments => .{ .buffer = network.node_arguments },

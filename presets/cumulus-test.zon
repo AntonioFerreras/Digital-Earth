@@ -147,7 +147,7 @@
         .cumulus_dome_peak = 0.64,
         .cumulus_fractus_most = 12,
         .cumulus_fractus_reach = 0.5,
-        .cumulus_fractus_radius_m = 90,
+        .cumulus_fractus_radius_m = 130,
         .cumulus_fractus_mixing_m = 120,
         .cumulus_fractus_core = 8,
         .cumulus_fractus_stretch = 1.4,

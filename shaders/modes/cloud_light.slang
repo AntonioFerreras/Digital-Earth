@@ -353,9 +353,8 @@ void light_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
     // A brick whose voxels came out all air has given its slot up.
     if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
         return;
-    uint side = bricks.size.x;
-    uint cascade = index / (side * side * side);
-    uint3 brick = uint3(index % side, index / side % side, index / (side * side) % side);
+    uint cascade = brick_cascade(index);
+    uint3 brick = brick_place(index);
     float3 pos = bricks.corners[cascade].xyz + (float3(brick) + float3(node) / float(LIGHT_SAMPLES - 1)) * brick_edge(cascade);
     float transport = graph_transport();
     float4 gradient[3];

@@ -94,8 +94,10 @@ cloud_scattering: scene.CloudScattering,
 cloud_bench: scene.CloudBench,
 /// On renders `scene.cloudsOnly` of the preset.
 clouds_only: bool,
-/// Off renders `scene.noGround` of the preset.
-earth_ground: bool,
+/// Greyscale Lambertian ground albedo in [0, 1].
+ground_albedo: f64,
+/// Multiplier on baseline Mie aerosol scattering/extinction (1.0 = default turbidity 1.03).
+mie_scattering: f64,
 /// Off renders `scene.marchedCloudShadows` of the preset.
 cloud_shadow_map: bool,
 /// Renders `scene.withBounceLimit` of the preset.
@@ -234,7 +236,8 @@ pub const Options = struct {
     cloud_scattering: scene.CloudScattering = .{},
     cloud_bench: scene.CloudBench = .{},
     clouds_only: bool = false,
-    earth_ground: bool = true,
+    ground_albedo: f64 = 0.09,
+    mie_scattering: f64 = 1.0,
     cloud_shadow_map: bool = true,
     bounce_limit: u32 = scene.atmosphere.bounce_count_max,
     /// Keys the random numbers of frame i by i + seed, so renders seeded `n` samples
@@ -306,7 +309,8 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
         .cloud_scattering = options.cloud_scattering,
         .cloud_bench = options.cloud_bench,
         .clouds_only = options.clouds_only,
-        .earth_ground = options.earth_ground,
+        .ground_albedo = options.ground_albedo,
+        .mie_scattering = options.mie_scattering,
         .cloud_shadow_map = options.cloud_shadow_map,
         .bounce_limit = options.bounce_limit,
         .tiles = options.tiles and options.tile_files != null,
@@ -489,9 +493,18 @@ pub fn setCloudsOnly(renderer: *Renderer, clouds_only: bool) void {
     renderer.restart();
 }
 
-pub fn setEarthGround(renderer: *Renderer, earth_ground: bool) void {
-    if (renderer.earth_ground == earth_ground) return;
-    renderer.earth_ground = earth_ground;
+pub fn setGroundAlbedo(renderer: *Renderer, ground_albedo: f64) void {
+    if (renderer.ground_albedo == ground_albedo) return;
+    renderer.ground_albedo = ground_albedo;
+    renderer.restart();
+}
+
+pub fn setMieScattering(renderer: *Renderer, mie_scattering: f64) void {
+    if (renderer.mie_scattering == mie_scattering) return;
+    renderer.mie_scattering = mie_scattering;
+    switch (renderer.mode) {
+        inline else => |*mode| mode.invalidate(&renderer.sceneUniforms()),
+    }
     renderer.restart();
 }
 
@@ -520,7 +533,8 @@ fn sceneUniforms(renderer: *const Renderer) uniforms.SceneUniforms {
     result = scene.withWater(result, renderer.water);
     result = scene.withCloudScattering(result, renderer.cloud_scattering);
     if (renderer.clouds_only) result = scene.cloudsOnly(result);
-    if (!renderer.earth_ground) result = scene.noGround(result);
+    result = scene.withGroundAlbedo(result, renderer.ground_albedo);
+    result = scene.withMieScattering(result, renderer.mie_scattering);
     if (!renderer.cloud_shadow_map) result = scene.marchedCloudShadows(result);
     result = scene.withBounceLimit(result, renderer.bounce_limit);
     if (renderer.tiles) result = scene.withTiles(result);

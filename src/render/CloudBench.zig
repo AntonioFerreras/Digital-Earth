@@ -35,20 +35,20 @@ const volume_count = scene.CloudBench.volume_count;
 /// `resolve_main`, which writes the frame, and the globals it declares.
 kernel: ModeKernel,
 resolve_globals: Globals,
-reference: Kernel,
-approximation: Kernel,
+reference: ?Kernel,
+approximation: ?Kernel,
 /// The approximation lit by the view network: the march, which lists the network's
 /// points; their groups; the network at them; and the pixels gathering their light.
 view_network: Kernel,
 view_network_point_groups: Kernel,
 view_network_points: Kernel,
-view_network_points_mips: Kernel,
+view_network_points_mips: ?Kernel,
 view_network_gather: Kernel,
 /// The approximation lit by the sphere light.
-sphere_light: Kernel,
-preview: Kernel,
-cascades: Kernel,
-parts: Kernel,
+sphere_light: ?Kernel,
+preview: ?Kernel,
+cascades: ?Kernel,
+parts: ?Kernel,
 air_bake: Kernel,
 sky_bake: Kernel,
 sun_bake: Kernel,
@@ -63,7 +63,11 @@ graph: ?SphereGraph,
 graph_placeholder: SphereGraph.Placeholder,
 /// The billows that displace the spheres' surfaces.
 billows: Billows,
-/// The light network's samples, null until a run asks for them.
+/// The view network's weights and tiny placeholders for unused `light_network.slang` globals,
+/// separate from `LightNetwork` so default view-network rendering never compiles or allocates
+/// the unused brick-light / training kernels.
+view_weights: LightNetwork.ViewWeights,
+/// The light network's samples and brick-lighting state, null until a run asks for them.
 network: ?LightNetwork,
 /// The sun's direction of the last frame recorded, for the samples' header.
 sun_direction: [4]f32,
@@ -105,8 +109,8 @@ exposure: gpu.Texture,
 dlss: ?Dlss,
 /// Marching the approximation for DLSS's inputs, and keeping it for the next frame's
 /// reprojection view.
-upscale_inputs: Kernel,
-keep_previous: Kernel,
+upscale_inputs: ?Kernel,
+keep_previous: ?Kernel,
 
 /// The bench's globals that a kernel may declare, named as in the shaders.
 const Global = enum {
@@ -148,7 +152,7 @@ fn graphSettings(clouds_room: u32) SphereGraph.Settings {
 /// the spheres' lists 8,388,608 words, room for a cumulus sky's where each cascade
 /// lists the spheres under the cascade before as well, as it does where a frame
 /// fills one cascade.
-const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 6.4, .pool_side = 64, .pool_depth = 256, .list_words = 16 << 20 };
+const brick_settings: BrickMap.Settings = .{ .bricks = 128, .bricks_y = 64, .cascades = 7, .edge = 6.4, .pool_side = 64, .pool_depth = 256, .list_words = 16 << 20 };
 
 const network_bricks: LightNetwork.Bricks = .{ .bricks = brick_settings.bricks, .cascades = brick_settings.cascades, .pool_side = brick_settings.pool_side, .pool_depth = brick_settings.pool_depth };
 
@@ -188,6 +192,16 @@ pub const Kernel = struct {
         const mode_kernel: ModeKernel = try .init(device, module, entry, generic_args);
         errdefer mode_kernel.deinit();
         return .{ .mode_kernel = mode_kernel, .globals = try .find(mode_kernel.kernel) };
+    }
+
+    pub fn ensure(slot: *?Kernel, device: gpu.Device, module: [*:0]const u8, entry: [*:0]const u8) gpu.Error!Kernel {
+        if (slot.*) |kernel| return kernel;
+        const kernel = Kernel.init(device, module, entry, &.{}) catch |err| switch (err) {
+            error.LayoutMismatch => @panic("cloud bench shader does not match its layout"),
+            else => |other| return other,
+        };
+        slot.* = kernel;
+        return kernel;
     }
 
     pub fn deinit(kernel: Kernel) void {
@@ -339,8 +353,8 @@ fn sized(comptime Targets: type, device: gpu.Device, held: *?Targets, size: [2]u
     return &held.*.?;
 }
 
-/// The sky's light also depends on where it is taken and whether Earth's ground is present.
-pub const LightKey = struct { sun_direction: [4]f32, media: [4]f32, centre: [4]f32, no_ground: bool };
+/// The sky's light also depends on where it is taken, Mie scattering, and whether Earth's ground is present.
+pub const LightKey = struct { sun_direction: [4]f32, media: [4]f32, mie_scale: u32, centre: [4]f32, ground_albedo: f32 };
 
 /// The clouds the config names, as the sphere pool grows them where they are placed.
 const Clouds = struct {
@@ -393,16 +407,17 @@ const Clouds = struct {
 const Key = struct {
     frame: uniforms.FrameUniforms,
     media: [4]f32,
-    no_ground: bool,
+    mie_scale: u32,
+    ground_albedo: f32,
     bench: uniforms.CloudBenchUniforms,
     clouds: Clouds,
 
     fn init(frame: *const Renderer.Frame, clouds: Clouds) Key {
-        const scene_flags: uniforms.SceneFlags = @bitCast(frame.scene.config[0]);
         var key: Key = .{
             .frame = frame.uniforms,
             .media = frame.scene.media,
-            .no_ground = scene_flags.no_ground,
+            .mie_scale = frame.scene.config[3],
+            .ground_albedo = frame.scene.surface[0],
             .bench = frame.cloud_bench,
             .clouds = clouds,
         };
@@ -434,32 +449,14 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     const device = shared.device;
     const kernel: ModeKernel = try .init(device, "modes/cloud_bench", "resolve_main", &.{});
     errdefer kernel.deinit();
-    const reference: Kernel = try .init(device, "modes/cloud_bench", "reference_main", &.{});
-    errdefer reference.deinit();
-    const approximation: Kernel = try .init(device, "modes/cloud_bench", "approximation_main", &.{});
-    errdefer approximation.deinit();
-    const sphere_light: Kernel = try .init(device, "modes/cloud_bench", "sphere_light_main", &.{});
-    errdefer sphere_light.deinit();
     const view_network: Kernel = try .init(device, "modes/cloud_bench", "view_network_main", &.{});
     errdefer view_network.deinit();
     const view_network_point_groups: Kernel = try .init(device, "modes/cloud_bench", "view_network_point_groups", &.{});
     errdefer view_network_point_groups.deinit();
     const view_network_points: Kernel = try .init(device, "modes/cloud_bench", "view_network_points", &.{});
     errdefer view_network_points.deinit();
-    const view_network_points_mips: Kernel = try .init(device, "modes/cloud_bench", "view_network_points_mips", &.{});
-    errdefer view_network_points_mips.deinit();
     const view_network_gather: Kernel = try .init(device, "modes/cloud_bench", "view_network_gather", &.{});
     errdefer view_network_gather.deinit();
-    const preview: Kernel = try .init(device, "modes/cloud_bench", "preview_main", &.{});
-    errdefer preview.deinit();
-    const upscale_inputs: Kernel = try .init(device, "modes/cloud_bench", "upscale_inputs_main", &.{});
-    errdefer upscale_inputs.deinit();
-    const keep_previous: Kernel = try .init(device, "modes/cloud_bench", "keep_previous_main", &.{});
-    errdefer keep_previous.deinit();
-    const cascades: Kernel = try .init(device, "modes/cloud_bench", "cascades_main", &.{});
-    errdefer cascades.deinit();
-    const parts: Kernel = try .init(device, "modes/cloud_bench", "parts_main", &.{});
-    errdefer parts.deinit();
     const air_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_air", &.{});
     errdefer air_bake.deinit();
     const sky_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sky", &.{});
@@ -474,6 +471,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer bricks.deinit();
     const graph_placeholder: SphereGraph.Placeholder = try .init(device);
     errdefer graph_placeholder.deinit();
+    const view_weights: LightNetwork.ViewWeights = try .init(device);
+    errdefer view_weights.deinit();
     const bench_defaults: scene.CloudBench = .{};
     const billows: Billows = try .init(gpa, device, .of(bench_defaults));
     errdefer billows.deinit(gpa);
@@ -528,17 +527,17 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     return .{
         .kernel = kernel,
         .resolve_globals = try .find(kernel.kernel),
-        .reference = reference,
-        .approximation = approximation,
-        .sphere_light = sphere_light,
+        .reference = null,
+        .approximation = null,
+        .sphere_light = null,
         .view_network = view_network,
         .view_network_point_groups = view_network_point_groups,
         .view_network_points = view_network_points,
-        .view_network_points_mips = view_network_points_mips,
+        .view_network_points_mips = null,
         .view_network_gather = view_network_gather,
-        .preview = preview,
-        .cascades = cascades,
-        .parts = parts,
+        .preview = null,
+        .cascades = null,
+        .parts = null,
         .air_bake = air_bake,
         .sky_bake = sky_bake,
         .sun_bake = sun_bake,
@@ -548,6 +547,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .graph = null,
         .graph_placeholder = graph_placeholder,
         .billows = billows,
+        .view_weights = view_weights,
         .network = null,
         .sun_direction = @splat(0),
         .air = air,
@@ -568,8 +568,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .previous = null,
         .exposure = exposure,
         .dlss = null,
-        .upscale_inputs = upscale_inputs,
-        .keep_previous = keep_previous,
+        .upscale_inputs = null,
+        .keep_previous = null,
     };
 }
 
@@ -585,6 +585,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky.deinit();
     mode.air.deinit();
     if (mode.network) |network| network.deinit();
+    mode.view_weights.deinit();
     mode.billows.deinit(gpa);
     mode.graph_placeholder.deinit();
     if (mode.graph) |graph| graph.deinit();
@@ -594,19 +595,19 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sun_bake.deinit();
     mode.sky_bake.deinit();
     mode.air_bake.deinit();
-    mode.parts.deinit();
-    mode.cascades.deinit();
-    mode.keep_previous.deinit();
-    mode.upscale_inputs.deinit();
-    mode.preview.deinit();
+    if (mode.parts) |k| k.deinit();
+    if (mode.cascades) |k| k.deinit();
+    if (mode.keep_previous) |k| k.deinit();
+    if (mode.upscale_inputs) |k| k.deinit();
+    if (mode.preview) |k| k.deinit();
     mode.view_network_gather.deinit();
     mode.view_network_points.deinit();
-    mode.view_network_points_mips.deinit();
+    if (mode.view_network_points_mips) |k| k.deinit();
     mode.view_network_point_groups.deinit();
     mode.view_network.deinit();
-    mode.sphere_light.deinit();
-    mode.approximation.deinit();
-    mode.reference.deinit();
+    if (mode.sphere_light) |k| k.deinit();
+    if (mode.approximation) |k| k.deinit();
+    if (mode.reference) |k| k.deinit();
     mode.kernel.deinit();
     mode.* = undefined;
 }
@@ -636,12 +637,12 @@ pub fn record(
         mode.atmosphere_stale = false;
         mode.light_key = null;
     }
-    const scene_flags: uniforms.SceneFlags = @bitCast(frame.scene.config[0]);
     const light_key: LightKey = .{
         .sun_direction = frame.uniforms.sun_direction,
         .media = frame.scene.media,
+        .mie_scale = frame.scene.config[3],
         .centre = bench.centre,
-        .no_ground = scene_flags.no_ground,
+        .ground_albedo = frame.scene.surface[0],
     };
     if (mode.light_key == null or !std.meta.eql(mode.light_key.?, light_key)) {
         try mode.dispatch(mode.air_bake, command_list, shared, &bench_frame, mode.air_bake.groups(.{ air_size[0], air_size[1], 1 }));
@@ -715,8 +716,14 @@ pub fn record(
         .half_width = half_height * frame.uniforms.camera_right[3],
         .half_height = half_height,
     } else null;
-    mode.bricks.follow(toBench(bench, frame.uniforms.camera_position), frame.uniforms.sun_direction[0..3].*, seen, if (flags.bricks_kept) @as(u32, 1) << flags.bricks_slabs_log2 else null);
-    mode.voxel_pixels = mode.bricks.voxelPixels(seen, half_height, frame.uniforms.frame[2]);
+    const cam_bench = toBench(bench, frame.uniforms.camera_position);
+    const planet_bench: f64 = @as(f64, bench.origin[1]) / @as(f64, bench.origin[3]);
+    const cloud_band: ?[2]f64 = if (sky[0] > 0 and clouds.count > 0) blk: {
+        const base_y: f64 = clouds.records[0].place[1];
+        break :blk .{ base_y - 30.0, base_y + 300.0 };
+    } else null;
+    mode.bricks.follow(cam_bench, frame.uniforms.sun_direction[0..3].*, seen, cloud_band, planet_bench, if (flags.bricks_kept) @as(u32, 1) << flags.bricks_slabs_log2 else null);
+    mode.voxel_pixels = mode.bricks.voxelPixels(seen, cam_bench, cloud_band, planet_bench, half_height, frame.uniforms.frame[2]);
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
     try mode.spheres.make(run, @as(u32, 1) << flags.spheres_rounds_log2);
     try mode.bricks.build(run, mode.spheres.poolThreads(), cumulus);
@@ -740,12 +747,8 @@ pub fn record(
         try mode.bricks.makePyramid(run);
         if (flags.narrow_sun_lattice or flags.sun_lattice or flags.narrow_mips) try mode.bricks.sunLattice(run);
     }
-    // The view network's weights live with the light network's.
-    if (flags.view_network and mode.network == null) mode.network = LightNetwork.init(shared.device, 1, network_bricks) catch |err| switch (err) {
-        error.LayoutMismatch => @panic("the light network does not match its shaders"),
-        else => |other| return other,
-    };
-    if (flags.view_network) try mode.network.?.useViewFit(shared.device, if (flags.narrow_mips) .mip_taps else if (flags.sun_trace) .traced_sun else .walked_sun);
+    // The view network only needs its weights buffer, not the full `LightNetwork`.
+    if (flags.view_network) try mode.view_weights.useFit(shared.device, if (flags.narrow_mips) .mip_taps else if (flags.sun_trace) .traced_sun else .walked_sun);
     // Once a run's samples are drawn its frames trace their paths and nothing else:
     // no light is made for an image no one looks at.
     const tracing = if (mode.network) |network| network.shared.counts[0] > 0 and network.drawn else false;
@@ -799,9 +802,9 @@ pub fn record(
     const pixel_groups = mode.kernel.kernel.groupCount(.{ size[0], size[1], 1 });
     if (view == .preview or view == .cascades or view == .classes or view == .parts) {
         const kernel = switch (view) {
-            .preview => mode.preview,
-            .cascades => mode.cascades,
-            else => mode.parts,
+            .preview => try Kernel.ensure(&mode.preview, shared.device, "modes/cloud_bench", "preview_main"),
+            .cascades => try Kernel.ensure(&mode.cascades, shared.device, "modes/cloud_bench", "cascades_main"),
+            else => try Kernel.ensure(&mode.parts, shared.device, "modes/cloud_bench", "parts_main"),
         };
         try mode.dispatch(kernel, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, @tagName(view));
@@ -823,7 +826,8 @@ pub fn record(
 
     if (referenced) {
         bench_frame.cloud_bench.samples = .{ image_targets.samples, render_targets.samples, 0, 0 };
-        try mode.dispatch(mode.reference, command_list, shared, &bench_frame, pixel_groups);
+        const ref_kernel = try Kernel.ensure(&mode.reference, shared.device, "modes/cloud_bench", "reference_main");
+        try mode.dispatch(ref_kernel, command_list, shared, &bench_frame, pixel_groups);
         try laps.end(command_list, "reference");
         image_targets.samples += 1;
     }
@@ -837,19 +841,29 @@ pub fn record(
         mode.approximation_frames +%= 1;
         const render_groups = mode.kernel.kernel.groupCount(.{ render_targets.size[0], render_targets.size[1], 1 });
         // The sphere light stands in for the octaves, which one bounce has none of.
-        const lit = if (flags.view_network) mode.view_network else if (flags.sphere_light and frame.cloud_bench.options[1] > 1) mode.sphere_light else mode.approximation;
+        const lit = if (flags.view_network)
+            mode.view_network
+        else if (flags.sphere_light and frame.cloud_bench.options[1] > 1)
+            try Kernel.ensure(&mode.sphere_light, shared.device, "modes/cloud_bench", "sphere_light_main")
+        else
+            try Kernel.ensure(&mode.approximation, shared.device, "modes/cloud_bench", "approximation_main");
         try mode.dispatch(lit, command_list, shared, &bench_frame, render_groups);
         try laps.end(command_list, "march");
         if (flags.view_network) {
             try mode.dispatch(mode.view_network_point_groups, command_list, shared, &bench_frame, .{ 1, 1, 1 });
-            try run.dispatchIndirect(if (flags.narrow_mips) mode.view_network_points_mips else mode.view_network_points, render_targets.point_count, point_groups_offset);
+            const points_kernel = if (flags.narrow_mips)
+                try Kernel.ensure(&mode.view_network_points_mips, shared.device, "modes/cloud_bench", "view_network_points_mips")
+            else
+                mode.view_network_points;
+            try run.dispatchIndirect(points_kernel, render_targets.point_count, point_groups_offset);
             try laps.end(command_list, "march: network");
             try mode.dispatch(mode.view_network_gather, command_list, shared, &bench_frame, render_groups);
             try laps.end(command_list, "march: gather");
         }
         render_targets.samples += 1;
         if (upscaled) {
-            try mode.dispatch(mode.upscale_inputs, command_list, shared, &bench_frame, render_groups);
+            const upscale_kernel = try Kernel.ensure(&mode.upscale_inputs, shared.device, "modes/cloud_bench", "upscale_inputs_main");
+            try mode.dispatch(upscale_kernel, command_list, shared, &bench_frame, render_groups);
             try mode.upscale(command_list, upscaling, .{
                 .view = frame.cloud_bench.options[0],
                 .media = frame.scene.media,
@@ -862,7 +876,10 @@ pub fn record(
     bench_frame.cloud_bench.samples = .{ image_targets.samples, render_targets.samples, 0, 0 };
     try mode.dispatch(.{ .mode_kernel = mode.kernel, .globals = mode.resolve_globals }, command_list, shared, &bench_frame, pixel_groups);
     try laps.end(command_list, "resolve");
-    if (view == .reprojection) try mode.dispatch(mode.keep_previous, command_list, shared, &bench_frame, mode.kernel.kernel.groupCount(.{ render_targets.size[0], render_targets.size[1], 1 }));
+    if (view == .reprojection) {
+        const keep_kernel = try Kernel.ensure(&mode.keep_previous, shared.device, "modes/cloud_bench", "keep_previous_main");
+        try mode.dispatch(keep_kernel, command_list, shared, &bench_frame, mode.kernel.kernel.groupCount(.{ render_targets.size[0], render_targets.size[1], 1 }));
+    }
 }
 
 /// Records DLSS's evaluation of this frame's inputs into the image's `upscaled`, making
@@ -962,8 +979,7 @@ pub fn askSamples(mode: *CloudBench, request: LightNetwork.Request) gpu.Kernel.L
 
 /// Replaces the view network with `bytes`, python/clouds/light_network/train_view.py's.
 pub fn setViewWeights(mode: *CloudBench, bytes: []const u8) !void {
-    if (mode.network == null) mode.network = try LightNetwork.init(mode.device, 1, network_bricks);
-    try mode.network.?.setViewWeights(mode.device, bytes);
+    try mode.view_weights.setWeights(mode.device, bytes);
 }
 
 /// Replaces the light network with `bytes`, python/clouds/light_network/export.py's.
@@ -1073,7 +1089,15 @@ fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, b
         if (kernel.globals.billows.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.billows.resource(global) });
     }
     inline for (comptime std.enums.values(LightNetwork.Global)) |global| {
-        if (kernel.globals.network.get(global)) |param| bindings.appendAssumeCapacity(.{ .param = param, .resource = mode.network.?.resource(global) });
+        if (kernel.globals.network.get(global)) |param| {
+            const resource: gpu.CommandList.Binding.Resource = if (global == .view_weights)
+                .{ .buffer = mode.view_weights.buffer }
+            else if (mode.network) |*network|
+                network.resource(global)
+            else
+                mode.view_weights.placeholderResource(global);
+            bindings.appendAssumeCapacity(.{ .param = param, .resource = resource });
+        }
     }
     return bindings.items;
 }

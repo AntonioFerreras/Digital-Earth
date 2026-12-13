@@ -48,11 +48,10 @@ public static const uint SCENE_CLOUDS_ONLY = 1u << 14;
 // Temporary switch: the ray marcher marches every cloud shadow instead of reading
 // distant ones from its shadow map.
 public static const uint SCENE_MARCH_CLOUD_SHADOWS = 1u << 15;
-// Omit the planet ground surface so rays looking below the horizon continue through air.
-public static const uint SCENE_NO_GROUND = 1u << 16;
 
 public struct SceneUniforms {
-    // x: SCENE_* flags, y: max bounces, z: first bounce with Russian roulette, w: unused.
+    // x: SCENE_* flags, y: max bounces, z: first bounce with Russian roulette,
+    // w: float bits of Mie scattering multiplier (1.0 = default turbidity 1.03, 0.0 = pure Rayleigh).
     public uint4 config;
     // x: Mie turbidity, y: cloud extinction, z: cloud density, w: Rayleigh sea-level density.
     public float4 media;
@@ -439,9 +438,11 @@ public struct BillowUniforms {
 public static const uint BRICK_CASCADES_MAX = 8;
 
 public struct BrickMapUniforms {
-    // x: the bricks along an axis of a cascade; y: the cascades; z: the bricks the pool
+    // x: the bricks along x and z of a cascade; y: the cascades; z: the bricks the pool
     // has room for; w: the pool's bricks along its x and its y.
     public uint4 size;
+    // xyz: bricks per cascade along each axis (x == z == size.x, y <= size.x); w: unused.
+    public uint4 extent;
     // x: the words the spheres' lists have room for; y: the cells that may list any;
     // z: the sun's rays along each axis of a cascade's lattice of them; w: the part a
     // dispatch of a kernel that works on one works on: the cascade whose lines of

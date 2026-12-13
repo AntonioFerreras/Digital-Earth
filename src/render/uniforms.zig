@@ -28,8 +28,7 @@ pub const SceneFlags = packed struct(u32) {
     roughness_texture: bool = false,
     clouds_only: bool = false,
     march_cloud_shadows: bool = false,
-    no_ground: bool = false,
-    _: u15 = 0,
+    _: u16 = 0,
 };
 
 pub const SceneUniforms = extern struct {
@@ -169,6 +168,7 @@ pub const LightNetworkUniforms = extern struct {
 
 pub const BrickMapUniforms = extern struct {
     size: [4]u32,
+    extent: [4]u32,
     lists: [4]u32,
     refresh: [4]u32,
     edge: [4]f32,

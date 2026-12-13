@@ -54,8 +54,10 @@ cloud_scattering: scene.CloudScattering = .{},
 cloud_bench: scene.CloudBench = .{},
 /// The clouds alone, without air and with a black surface.
 clouds_only: bool = false,
-/// Off omits Earth's ground surface, letting downward rays pass through the atmosphere.
-earth_ground: bool = true,
+/// Greyscale Lambertian ground albedo in [0, 1] when Earth maps are off (0 = black planet).
+ground_albedo: f64 = 0.09,
+/// Multiplier on baseline Mie aerosol scattering/extinction (1.0 = default turbidity 1.03, 0 = pure Rayleigh).
+mie_scattering: f64 = 1.0,
 /// The ray marcher reads distant cloud shadows from its shadow map; off marches them all.
 cloud_shadow_map: bool = true,
 /// At most this many bounces per path.

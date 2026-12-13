@@ -44,7 +44,7 @@ void bake_multiple_scattering(uint3 texel: SV_DispatchThreadID)
     float4 radiance;
     for (int k = 0; k < BUNDLE_WAVELENGTH_COUNT; k++)
     {
-        SpectralMedium medium = SpectralMedium(ozone_cross_section, ozone_profile, bundle.wavelength[k], scene.media);
+        SpectralMedium medium = SpectralMedium(ozone_cross_section, ozone_profile, bundle.wavelength[k], scene.media, asfloat(scene.config.w));
         radiance[k] = multiple_scattering(column_density_lut, medium, mu_s_h.x, mu_s_h.y).radiance();
     }
     multiple_scattering_target[texel] = radiance;

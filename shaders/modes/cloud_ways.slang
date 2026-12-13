@@ -65,9 +65,8 @@ void mark_ways(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID)
     if (listed >= network_cursor[1])
         return;
     uint index = brick_slots[network_nodes[listed] / BRICK_CORNERS];
-    uint side = bricks.size.x;
-    uint cascade = index / (side * side * side);
-    uint3 at = uint3(index % side, index / side % side, index / (side * side) % side) + brick_corner(network_nodes[listed] % BRICK_CORNERS);
+    uint cascade = brick_cascade(index);
+    uint3 at = brick_place(index) + brick_corner(network_nodes[listed] % BRICK_CORNERS);
     for (uint way = 0; way < WAY_COUNT; way++)
         way_marks_target[uint3(Way(way).line(at), way_layer(cascade, way))] = 1.0;
 }
@@ -108,13 +107,14 @@ void trace_ways(uint3 ray: SV_DispatchThreadID)
     float apart = edge * length(float3(way.offset));
     uint last = bricks.size.y - 1;
     float3 outer = bricks.corners[last].xyz;
-    float extent = brick_edge(last) * float(bricks.size.x);
-    // Twice the last cascade's box's edge on along the way from a point inside it is
-    // outside it, the box no more than the root of three of its edge across.
-    float3 outside = bricks.corners[cascade].xyz + float3(way.corner(ray.xy, first)) * edge + 2.0 * extent * way.towards;
+    float3 extent = brick_edge(last) * float3(bricks.extent.xyz);
+    float diag = length(extent);
+    // Twice the last cascade's box's diagonal on along the way from a point inside it is
+    // outside it.
+    float3 outside = bricks.corners[cascade].xyz + float3(way.corner(ray.xy, first)) * edge + 2.0 * diag * way.towards;
     float entry = box_entry(outside, away, safe_inverse(away), outer, outer + extent);
     float3 start = outside + entry * away;
-    float nearest = 2.0 * extent - entry;
+    float nearest = 2.0 * diag - entry;
     // The rows of the cascade's bricks that hold cloud: a corner of none of them is lit.
     uint2 rows = uint2(brick_rows[2 * cascade], brick_rows[2 * cascade + 1]);
     float2 held = 0.0;

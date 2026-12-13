@@ -73,6 +73,12 @@ public struct Air : IAirExtinction
         return float2x3(rayleigh * (RAYLEIGH_ALBEDO * density.x), mie * (AEROSOL_ALBEDO * density.y));
     }
 
+    // Total Rayleigh + Mie scattering optical depth of `column_density`.
+    public float3 scatter_depth(float3 column_density)
+    {
+        return rayleigh * (RAYLEIGH_ALBEDO * column_density.x) + mie * (AEROSOL_ALBEDO * column_density.y);
+    }
+
     public float extinction(float3 position)
     {
         return dot(extinction_of(density(position)), float3(1.0));
@@ -158,40 +164,63 @@ public struct AirMarch
 
     // [t_start, t_end), by `segment_step_count` steps where `place_steps` puts them.
     // The step that `split` falls in is split there; `front` is left as the march was
-    // at `split`.
+    // at `split` (before any planet surface hit at `t_end`).
     [mutating]
-    public void march(float t_start, float t_end, float split, out AirMarch front)
+    public void march(float t_start, float t_end, float split, out AirMarch front, bool hit_ground = false)
     {
         front = this;
-        if (!(t_end > t_start))
-            return;
-        uint step_count = segment_step_count(t_end - t_start);
-        StepPlacement placement = place_steps(air, origin, dir, t_start, t_end);
-        float t = t_start;
-        for (uint i = 0; i < step_count; i++)
+        if (t_end > t_start)
         {
-            float step_end = i + 1 < step_count ? placement.t(float(i + 1) / float(step_count)) : t_end;
-            if (split > t && split <= step_end)
+            uint step_count = segment_step_count(t_end - t_start);
+            StepPlacement placement = place_steps(air, origin, dir, t_start, t_end);
+            float t = t_start;
+            for (uint i = 0; i < step_count; i++)
             {
-                step(lerp(t, split, jitter), split - t);
-                front = this;
-                t = split;
+                float step_end = i + 1 < step_count ? placement.t(float(i + 1) / float(step_count)) : t_end;
+                if (split > t && split <= step_end)
+                {
+                    step(lerp(t, split, jitter), split - t);
+                    front = this;
+                    t = split;
+                }
+                if (step_end > t)
+                    step(lerp(t, step_end, jitter), step_end - t);
+                t = step_end;
             }
-            if (step_end > t)
-                step(lerp(t, step_end, jitter), step_end - t);
-            t = step_end;
+        }
+        if (split >= t_end)
+            front = this;
+        float ground_albedo = scene.surface.x;
+        if (hit_ground && ground_albedo > 0.0)
+        {
+            float3 p = origin + t_end * dir;
+            float3 n = normalize(p);
+            float cos_s = max(dot(n, sun), 0.0);
+            ColumnDensity sun_col = ColumnDensity(column_density_lut, p, sun);
+            float3 beam = air.transmittance(sun_col) * cos_s;
+            float3 sky_irr = (sun_col.visible ? 0.5 * (1.0 - exp(-air.scatter_depth(sun_col.density))) * cos_s : float3(0.0))
+                           + PI * air.multiple_scattering(p, sun);
+            if (shadows)
+            {
+                float2 shadow = sun_shadow(to_bench(p));
+                beam *= shadow.x;
+                sky_irr *= shadow.y;
+            }
+            in_scattered += transmittance * (ground_albedo / PI) * (beam + sky_irr);
         }
     }
 };
 
 // How far the ray from `origin` along `dir` runs through the air: to the planet, or
-// out of the atmosphere; its start where it enters from above. With SCENE_NO_GROUND,
-// rays below the horizon continue past sea level instead of stopping on a black planet.
+// out of the atmosphere; its start where it enters from above.
 public float2 air_span(float3 origin, float3 dir)
 {
     float2 atmosphere = ray_sphere(origin, dir, ATMOSPHERE_RADIUS);
     float2 planet = ray_sphere(origin, dir, PLANET_RADIUS);
-    if ((scene.config.x & SCENE_NO_GROUND) != 0)
-        return float2(max(atmosphere.x, 0.0), planet.x > 0.0 ? min(atmosphere.y, planet.x + 250e3) : atmosphere.y);
     return float2(max(atmosphere.x, 0.0), planet.x > 0.0 ? planet.x : atmosphere.y);
+}
+
+public bool air_hits_ground(float3 origin, float3 dir)
+{
+    return ray_sphere(origin, dir, PLANET_RADIUS).x > 0.0;
 }

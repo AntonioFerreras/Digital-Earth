@@ -78,6 +78,9 @@ static const uint GROUP_ROW = 1u << 10;
 // A point of a brick reads rays less than a ray's spacing from it along each axis of
 // the lattice, so no farther than this many voxels from the brick.
 static const float READ_REACH = sqrt(2.0);
+// Ceiling for optical depths stored in r16f textures / half-float buffers so deep
+// grazing rays across coarse cascades never overflow half precision to +Inf.
+static const float DEPTH_HALF_MAX = 16384.0;
 
 // The brick of the slot a group runs over.
 struct SlotBrick
@@ -98,10 +101,9 @@ struct SlotBrick
         // A brick whose voxels came out all air has given its slot up.
         if ((brick_table[index] >> BRICK_SLOT_SHIFT) != slot + 1)
             return false;
-        uint side = bricks.size.x;
-        cascade = index / (side * side * side);
+        cascade = brick_cascade(index);
         edge = brick_edge(cascade);
-        low = bricks.corners[cascade].xyz + float3(index % side, index / side % side, index / (side * side) % side) * edge;
+        low = bricks.corners[cascade].xyz + float3(brick_place(index)) * edge;
         return true;
     }
 };
@@ -144,7 +146,7 @@ void trace_sun_rays(uint3 ray: SV_DispatchThreadID)
     float3 origin = sun_ray_point(ray.z, float2(ray.xy));
     uint last = bricks.size.y - 1;
     float3 outer = bricks.corners[last].xyz;
-    float entry = box_entry(origin, away, inverse, outer, outer + brick_edge(last) * float(bricks.size.x));
+    float entry = box_entry(origin, away, inverse, outer, outer + brick_edge(last) * float3(bricks.extent.xyz));
     // A ray beside the last cascade's box has no cloud along it.
     if (entry == FLOAT_MAX)
     {
@@ -174,13 +176,13 @@ void trace_sun_rays(uint3 ray: SV_DispatchThreadID)
             // A ray before the brick's first wraps past its last.
             uint2 sample = ray.xy - sun_first(brick_sun_first[slot - 1]);
             if (all(sample < SUN_SAMPLES))
-                brick_sun_leaving_target[sun_texel(slot - 1) + uint3(sample, 0)] = depth;
+                brick_sun_leaving_target[sun_texel(slot - 1) + uint3(sample, 0)] = min(depth, DEPTH_HALF_MAX);
         }
         depth += walk.optical_depth(FLOAT_MAX, extinction, depth, 0.5);
     }
     // A ray beside the cascade's box never enters it.
-    sun_rays_target[ray] = 1.0 + (entered < 0.0 ? depth : entered);
-    sun_ray_depths_target[ray] = depth;
+    sun_rays_target[ray] = 1.0 + min(entered < 0.0 ? depth : entered, DEPTH_HALF_MAX);
+    sun_ray_depths_target[ray] = min(depth, DEPTH_HALF_MAX);
     sun_ray_clouds_target[ray] = clouds;
 }
 
@@ -201,7 +203,7 @@ void plane_sun_depths(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
     float3 origin = sun_ray_point(brick.cascade, float2(ray));
     float3 from = origin + sun_plane(origin, sun, brick.low, brick.edge) * sun;
     float3 own = bricks.corners[brick.cascade].xyz;
-    float leave = box_exit(from, sun, inverse, own, own + brick.edge * float(bricks.size.x));
+    float leave = box_exit(from, sun, inverse, own, own + brick.edge * float3(bricks.extent.xyz));
     float extinction = bench.medium.x * bench.origin.w;
     // From where the ray leaves the cascade on.
     float beyond = sun_rays_target[uint3(ray, brick.cascade)] - 1.0;
@@ -238,7 +240,7 @@ void plane_sun_depths(uint3 group: SV_GroupID, uint3 sample: SV_GroupThreadID)
             break;
         }
     }
-    brick_sun_target[texel] = depth + beyond;
+    brick_sun_target[texel] = min(depth + beyond, DEPTH_HALF_MAX);
 }
 
 // The density integrated over [from, to) of the walk's stretch, along `dir` from
@@ -369,7 +371,7 @@ void sun_lattice(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     float3 at = brick.low + float3(point) / float(SUN_LATTICE - 1) * brick.edge;
     BrickWalk walk = BrickWalk(at, frame.sun_direction.xyz, 0.0, brick.cascade);
     float depth = walk.plane_depth(at, bench.medium.x * bench.origin.w, FLOAT_MAX, 0.5);
-    lattice_depths[thread] = depth;
+    lattice_depths[thread] = min(depth, DEPTH_HALF_MAX);
     GroupMemoryBarrierWithGroupSync();
     if (thread < SUN_LATTICE_WORDS)
         brick_sun_lattice_target[brick.slot * SUN_LATTICE_WORDS + thread] = f32tof16(lattice_depths[2 * thread]) | (f32tof16(lattice_depths[2 * thread + 1]) << 16);
@@ -446,7 +448,7 @@ float trace_brick(BrickWalk walk, float3 origin, float3 dir, uint2 line, float d
     // The nearest corner lies short of where any line enters the brick, so the first
     // depth is the line's own there.
     float sum = depth;
-    brick_traced_target[first] = sum;
+    brick_traced_target[first] = min(sum, DEPTH_HALF_MAX);
     float from = walk.start;
     for (uint k = 1; k < TRACE_DEPTHS; k++)
     {
@@ -455,7 +457,7 @@ float trace_brick(BrickWalk walk, float3 origin, float3 dir, uint2 line, float d
         sum += deep ? extinction * walk.mean() * gap
             : 0.5 * extinction * gap * (walk.density(origin + (from + 0.25 * gap) * dir) + walk.density(origin + (from + 0.75 * gap) * dir));
         from = to;
-        brick_traced_target[first + uint3(0, 0, k)] = sum;
+        brick_traced_target[first + uint3(0, 0, k)] = min(sum, DEPTH_HALF_MAX);
     }
     uint bit = uint(local.x) + TRACE_LINES * uint(local.y);
     InterlockedOr(traced_written[slot * TRACE_WRITTEN_WORDS + bit / 32], 1u << (bit % 32));
@@ -478,7 +480,7 @@ void trace_beside(BrickWalk walk, float3 origin, float3 dir, uint2 line, float b
     for (uint n = 0; n < 27; n++)
     {
         int3 brick = at + int3(n % 3, n / 3 % 3, n / 9) - 1;
-        if (n == 13 || any(brick < 0 || brick >= int(bricks.size.x)))
+        if (n == 13 || any(brick < 0 || brick >= int3(bricks.extent.xyz)))
             continue;
         // Most bricks about one have no slot, which ends the test soonest.
         uint slot = brick_word(walk.cascade, uint3(brick)) >> BRICK_SLOT_SHIFT;
@@ -495,7 +497,7 @@ void trace_beside(BrickWalk walk, float3 origin, float3 dir, uint2 line, float b
         {
             float t = nearest + float(k) * spacing;
             if (t >= walk.start && t < walk.stop)
-                brick_traced_target[first + uint3(0, 0, k)] = lerp(before, after, (t - walk.start) / length);
+                brick_traced_target[first + uint3(0, 0, k)] = min(lerp(min(before, DEPTH_HALF_MAX), min(after, DEPTH_HALF_MAX), (t - walk.start) / length), DEPTH_HALF_MAX);
         }
     }
 }
@@ -533,7 +535,7 @@ void trace_lines(uint3 id: SV_DispatchThreadID)
     float3 away = -sun;
     float3 line = sun_ray_point(cascade, float2(id.xy * TRACE_SPACING));
     float3 outer = bricks.corners[last].xyz;
-    float entry = box_entry(line, away, safe_inverse(away), outer, outer + brick_edge(last) * float(bricks.size.x));
+    float entry = box_entry(line, away, safe_inverse(away), outer, outer + brick_edge(last) * float3(bricks.extent.xyz));
     // A line beside the last cascade's box has no cloud along it.
     float3 origin = entry == FLOAT_MAX ? line : line + entry * away;
     // The shadows' places as distances along the walk: they lie at heights along the sun
@@ -571,7 +573,7 @@ void trace_lines(uint3 id: SV_DispatchThreadID)
     }
     for (; shadowed && slice < SHADOW_SLICES; slice++)
         sun_shadows_target[slices + uint3(0, 0, slice)] = exp(-share * depth);
-    traced_lines_target[id] = depth;
+    traced_lines_target[id] = min(depth, DEPTH_HALF_MAX);
 }
 
 static groupshared uint traced_written_lines[TRACE_WRITTEN_WORDS];

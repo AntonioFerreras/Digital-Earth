@@ -76,7 +76,12 @@ public void stencil_reads<let MIPS : bool>(float3 pos, float3 view, uint first, 
             uint cascade = cascade_of(tap, near);
             near = min(cascade, bricks.size.y - 1);
             float2 read = 0.0;
-            if (cascade < bricks.size.y && (far >= brick_edge(cascade) || !narrow))
+            // Wide stencil levels (>= 7: 64-256 transport mean free paths) were fitted to
+            // pyramid averages whose std is ~0.001-0.002 (normalization scale up to 1000x).
+            // In coarse cascades (4-6) where `brick_edge(cascade)` exceeds `far`, falling
+            // back to an unblurred single-point sample feeds raw voxel density (~0.2) into
+            // a 1000x-scaled input (z ~ +95), blowing up the sun head into bright spots.
+            if (cascade < bricks.size.y && (far >= brick_edge(cascade) || level >= 7 || !narrow))
                 read = pyramid_reads_in(tap, far, cascade);
             else if (MIPS && cascade < bricks.size.y)
                 read = mip_reads_in(tap, far, cascade);
@@ -187,6 +192,9 @@ half view_input(uint input, float value)
 // `stencil_reads`'.
 public float view_light<let MIPS : bool>(float3 pos, float3 view, uint cascade, float towards, float past, float onward, float density, out float sky[SKY_NODES])
 {
+    towards = isfinite(towards) ? max(towards, 0.0) : 16384.0;
+    past = isfinite(past) ? max(past, 0.0) : 0.0;
+    float safe_onward = isfinite(onward) ? clamp(onward, 0.0, 64.0) : 64.0;
     CoopVec<half, VIEW_CHUNK> chunk = CoopVec<half, VIEW_CHUNK>(half(0.0));
     float own[NETWORK_INPUTS];
     own_reads(own, float2(towards, past), density, cascade);
@@ -208,9 +216,9 @@ public float view_light<let MIPS : bool>(float3 pos, float3 view, uint cascade, 
     float3x3 axes = stencil_frame(frame.sun_direction.xyz, view);
     chunk[NETWORK_OWN + 2 + STENCIL_DIRECTIONS] = view_input(VIEW_INPUTS - VIEW_ONWARD_ARRIVALS - 2, axes[0].y);
     chunk[NETWORK_OWN + 3 + STENCIL_DIRECTIONS] = view_input(VIEW_INPUTS - VIEW_ONWARD_ARRIVALS - 1, axes[2].y);
-    float behind = exp(-onward);
+    float behind = exp(-safe_onward);
     chunk[NETWORK_OWN + 4 + STENCIL_DIRECTIONS] = view_input(VIEW_INPUTS - 2, behind);
-    chunk[NETWORK_OWN + 5 + STENCIL_DIRECTIONS] = view_input(VIEW_INPUTS - 1, onward * behind);
+    chunk[NETWORK_OWN + 5 + STENCIL_DIRECTIONS] = view_input(VIEW_INPUTS - 1, safe_onward * behind);
     // The tensor cores give half floats, so the first layer's chunks are summed as floats.
     CoopVec<float, VIEW_WIDTH> sums = CoopVec<float, VIEW_WIDTH>(coopVecMatMulAdd<half, VIEW_WIDTH, VIEW_CHUNK>(chunk, CoopVecComponentType.Float16, view_weights, VIEW_NORM_BYTES, CoopVecComponentType.Float16, view_weights, VIEW_FIRST_BIAS_AT, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, VIEW_CHUNK * 2));
     // The stencil is read whole before the tensor cores take it, as they run the
@@ -247,10 +255,14 @@ public float view_light<let MIPS : bool>(float3 pos, float3 view, uint cascade, 
     CoopVec<half, VIEW_SKY_ROWS> nodes = coopVecMatMulAdd<half, VIEW_SKY_ROWS, VIEW_WIDTH>(layer, CoopVecComponentType.Float16, view_weights, VIEW_SKY_AT, CoopVecComponentType.Float16, view_weights, VIEW_SKY_AT + VIEW_SKY_ROWS * VIEW_WIDTH * 2, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, VIEW_WIDTH * 2);
     [ForceUnroll]
     for (uint node = 0; node < SKY_NODES; node++)
-        sky[node] = exp(clamp(float(nodes[node]), VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX));
+    {
+        float v = float(nodes[node]);
+        sky[node] = isfinite(v) ? exp(clamp(v, VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX)) : 0.0;
+    }
     CoopVec<float, VIEW_WIDTH> sun_sums = CoopVec<float, VIEW_WIDTH>(sun_stencil) + CoopVec<float, VIEW_WIDTH>(coopVecMatMulAdd<half, VIEW_WIDTH, VIEW_WIDTH>(layer, CoopVecComponentType.Float16, view_weights, VIEW_SUN_AT, CoopVecComponentType.Float16, view_weights, VIEW_SUN_AT + VIEW_WIDTH * VIEW_WIDTH * 2, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, VIEW_WIDTH * 2));
-    float beam = exp(-towards);
-    float shadow[VIEW_SUN_DEPTHS + VIEW_SUN_ARRIVALS] = { float(view_input(0, own[0])), float(view_input(1, own[1])), beam, towards * beam };
+    float safe_towards = min(towards, 64.0);
+    float beam = exp(-safe_towards);
+    float shadow[VIEW_SUN_DEPTHS + VIEW_SUN_ARRIVALS] = { float(view_input(0, own[0])), float(view_input(1, own[1])), beam, safe_towards * beam };
     [ForceUnroll]
     for (uint value = 0; value < VIEW_SUN_DEPTHS + VIEW_SUN_ARRIVALS; value++)
     {
@@ -260,5 +272,6 @@ public float view_light<let MIPS : bool>(float3 pos, float3 view, uint cascade, 
     }
     CoopVec<half, VIEW_WIDTH> sun_layer = silu(sun_sums);
     CoopVec<half, VIEW_SUN_ROWS> sun = coopVecMatMulAdd<half, VIEW_SUN_ROWS, VIEW_WIDTH>(sun_layer, CoopVecComponentType.Float16, view_weights, VIEW_SUN_LAST_AT, CoopVecComponentType.Float16, view_weights, VIEW_SUN_LAST_AT + VIEW_SUN_ROWS * VIEW_WIDTH * 2, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, VIEW_WIDTH * 2);
-    return exp(clamp(float(sun[0]), VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX));
+    float sun_val = float(sun[0]);
+    return isfinite(sun_val) ? exp(clamp(sun_val, VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX)) : 0.0;
 }

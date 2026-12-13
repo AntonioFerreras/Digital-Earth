@@ -229,7 +229,7 @@ public float4 graph_fluence(float3 pos, uint near, float transport, out float4 g
         whole = 1.0;
         return 0.0;
     }
-    uint3 brick = min(uint3((pos - bricks.corners[cascade].xyz) / brick_edge(cascade)), bricks.size.x - 1);
+    uint3 brick = min(uint3((pos - bricks.corners[cascade].xyz) / brick_edge(cascade)), bricks.extent.xyz - 1);
     return graph_fluence(pos, cascade, brick, transport, gradient, whole);
 }
 

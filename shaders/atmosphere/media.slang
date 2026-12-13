@@ -136,15 +136,17 @@ public struct SpectralMedium
     public float rayleigh_sea_level_density;
     public StructuredBuffer<float> ozone_profile;
 
-    // `media` is SceneUniforms.media.
+    // `media` is SceneUniforms.media; `mie_scale` scales aerosol extinction/scattering
+    // without needing to rebake `column_density_lut`.
     public __init(StructuredBuffer<float> ozone_cross_section, StructuredBuffer<float> ozone_profile, float wavelength,
-                  float4 media)
+                  float4 media, float mie_scale = 1.0)
     {
         this.wavelength = wavelength;
         this.ozone_profile = ozone_profile;
         turbidity = media.x;
         rayleigh_sea_level_density = media.w;
         extinction = media_extinction(ozone_cross_section, wavelength, turbidity);
+        extinction.y *= max(mie_scale, 0.0);
         scattering = extinction.xy * float2(RAYLEIGH_ALBEDO, AEROSOL_ALBEDO);
     }
 
@@ -165,12 +167,12 @@ public struct SpectralMediumBundle
     public SpectralMedium first;
 
     public __init(StructuredBuffer<float> ozone_cross_section, StructuredBuffer<float> ozone_profile,
-                  Spectrum wavelength, float4 media)
+                  Spectrum wavelength, float4 media, float mie_scale = 1.0)
     {
         [ForceUnroll]
         for (int k = 0; k < BUNDLE_WAVELENGTH_COUNT; k++)
         {
-            SpectralMedium medium = SpectralMedium(ozone_cross_section, ozone_profile, wavelength[k], media);
+            SpectralMedium medium = SpectralMedium(ozone_cross_section, ozone_profile, wavelength[k], media, mie_scale);
             extinction[k] = medium.extinction;
             scattering[k] = medium.scattering;
             if (k == 0)

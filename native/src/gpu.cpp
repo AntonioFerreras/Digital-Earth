@@ -475,7 +475,10 @@ en_status en_device_create(const en_device_desc *desc, en_device **out) {
         rd.slang.searchPaths = d.shader_search_paths;
         rd.slang.searchPathCount = d.shader_search_path_count;
         rd.persistentShaderCache = device->cache.get();
-        rd.persistentPipelineCache = device->cache.get();
+        // Leave `persistentPipelineCache` unset: slang-rhi's VK_KHR_pipeline_binary path
+        // crashes inside `vkGetPipelineKeyKHR` on current NVIDIA Vulkan drivers, while the
+        // driver already caches compiled pipelines natively once SPIR-V comes from the cache.
+        rd.persistentPipelineCache = nullptr;
         en::DlssRequest dlss;
         if (d.enable_dlss)
             dlss.prepare(rd);

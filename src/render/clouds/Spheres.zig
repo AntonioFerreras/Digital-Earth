@@ -103,7 +103,7 @@ pub fn init(device: gpu.Device, clouds_room: u32) gpu.Kernel.LayoutError!Spheres
     errdefer sizes.deinit();
     const boxes = try initBuffer(device, clouds_room, [4]f32, "cloud boxes");
     errdefer boxes.deinit();
-    const bands = try initBuffer(device, sphere_count, [2]f32, "cloud sphere bands");
+    const bands = try initBuffer(device, sphere_count, [4]f32, "cloud sphere bands");
     errdefer bands.deinit();
     const parts = try initBuffer(device, sphere_count, [4]f32, "cloud sphere parts");
     errdefer parts.deinit();

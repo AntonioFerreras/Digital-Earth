@@ -73,7 +73,7 @@ struct Media
 
     __init(SceneUniforms scene, Spectrum wavelength)
     {
-        rmo = SpectralMediumBundle(ozone_cross_section, ozone_profile, wavelength, scene.media);
+        rmo = SpectralMediumBundle(ozone_cross_section, ozone_profile, wavelength, scene.media, asfloat(scene.config.w));
         if ((scene.config.x & SCENE_CLOUDS_ONLY) != 0)
             rmo.remove();
         // Rayleigh and aerosol densities peak at sea level.

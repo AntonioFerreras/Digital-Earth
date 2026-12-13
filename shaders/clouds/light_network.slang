@@ -113,7 +113,7 @@ public uint4 corner_owner(uint cascade, uint3 at)
     {
         uint3 corner = brick_corner(choice);
         int3 brick = int3(at) - int3(corner);
-        if (any(brick < 0) || any(brick >= int(bricks.size.x)))
+        if (any(brick < 0) || any(brick >= int3(bricks.extent.xyz)))
             continue;
         uint slot = brick_table[brick_index(cascade, uint3(brick))] >> BRICK_SLOT_SHIFT;
         if (slot != 0 && brick_seen(bricks.corners[cascade].xyz + float3(brick) * edge, edge))
@@ -185,13 +185,15 @@ public struct Way
     // axis; none where the least exceeds the most.
     public int2 span(uint2 line)
     {
-        int side = int(bricks.size.x);
+        int3 ext = int3(bricks.extent.xyz);
+        int along_max = along(ext);
+        int2 across_max = across(ext);
         int2 low = int2(line) - shift();
         int2 gain = across(slope);
         // Across an axis the line does not move along, the corners all lie where it does.
-        int2 least = select(gain > 0, -low, select(gain < 0, low - side, select(low >= 0 && low <= side, int2(0), int2(side + 1))));
-        int2 most = select(gain > 0, side - low, select(gain < 0, low, int2(side)));
-        return int2(max(max(least.x, least.y), 0), min(min(most.x, most.y), side));
+        int2 least = select(gain > 0, -low, select(gain < 0, low - across_max, select(low >= 0 && low <= across_max, int2(0), int2(along_max + 1))));
+        int2 most = select(gain > 0, across_max - low, select(gain < 0, low, int2(along_max)));
+        return int2(max(max(least.x, least.y), 0), min(min(most.x, most.y), along_max));
     }
 };
 
@@ -309,7 +311,7 @@ public float[NETWORK_INPUTS] network_reads(uint slot, uint cascade, uint3 brick,
             float3 leaving = pos + side * dir;
             int3 left = int3(floor((leaving - 0.5 * edge * dir - bricks.corners[cascade].xyz) / edge));
             float2 far = 0.0;
-            if (all(left >= 0) && all(left < int(bricks.size.x)))
+            if (all(left >= 0) && all(left < int3(bricks.extent.xyz)))
             {
                 uint4 left_owners[BRICK_CORNERS];
                 for (uint choice = 0; choice < BRICK_CORNERS; choice++)

@@ -122,7 +122,7 @@ struct Light
         bool aerial = (bench.options.z & CLOUD_BENCH_AERIAL_PERSPECTIVE) != 0 && depth >= 0.0;
         float split = aerial ? clamp(depth * bench.origin.w, span.x, span.y) : span.x;
         AirMarch front;
-        air.march(span.x, span.y, split, front);
+        air.march(span.x, span.y, split, front, air_hits_ground(origin, dir));
         // The air behind the clouds is what the whole march gathers past `front`, as the
         // camera sees it: already dimmed by the air in front.
         return front.light() + front.transmittance * cloud + passed * (air.light() - front.light());
@@ -343,7 +343,7 @@ struct ViewMarch : IViewMarch
 
     float depth()
     {
-        return -log(transmittance);
+        return -log(max(transmittance, FLOAT_MIN));
     }
 
     [mutating]
@@ -401,12 +401,15 @@ float march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float 
         float t = walk.start;
         while (t < walk.stop && march.active())
         {
-            float dt = min(deep_steps ? longest * (1.0 + march.depth()) : longest, walk.stop - t);
+            float depth_now = march.depth();
+            float dt = min(deep_steps ? longest * (1.0 + depth_now) : longest, walk.stop - t);
             float3 position = pos + (t + phase * dt) * dir;
             float density = walk.density(position);
-            float allowed = max(STEP_MAJORANT_DEPTH * (1.0 + march.depth()) / (bench.march.x * extinction * density), shortest);
-            if (dt > allowed)
+            for (uint refine = 0; refine < 4; refine++)
             {
+                float allowed = density > 0.0 ? max(STEP_MAJORANT_DEPTH * (1.0 + depth_now) / (bench.march.x * extinction * density), shortest) : dt;
+                if (dt <= allowed)
+                    break;
                 dt = allowed;
                 position = pos + (t + phase * dt) * dir;
                 density = walk.density(position);
@@ -502,7 +505,7 @@ struct LightMarch : IViewMarch
 
     float depth()
     {
-        return -log(transmittance);
+        return -log(max(transmittance, FLOAT_MIN));
     }
 
     [mutating]
@@ -556,14 +559,17 @@ struct NetworkMarch : IViewMarch
     float sun_phase;
     float3 radiance;
     float transmittance;
+    // Cumulative optical depth along the view: additive so `depth()` and `onward()` stay
+    // finite even when `transmittance` underflows to 0 on deep high-cascade steps.
+    float view_depth;
     uint shares;
     float drawn;
     uint found;
     // xyz the point, w its cascade.
     float4 points[VIEW_NETWORK_POINTS_MAX];
-    // How far into its step a point lies, and the view's transmittance at each point.
+    // How far into its step a point lies, and the cumulative optical depth at each point.
     float along;
-    float4 through;
+    float4 through_depth;
     // The transmittance the march goes down to: the view's depth limit behind its last point,
     // so that the cloud behind every point is measured as deep as the view sees into cloud.
     float stop;
@@ -578,12 +584,13 @@ struct NetworkMarch : IViewMarch
         this.sun_phase = sun_phase;
         radiance = 0.0;
         transmittance = 1.0;
+        view_depth = 0.0;
         shares = clamp(bench.detail.w, 1, VIEW_NETWORK_POINTS_MAX);
         this.drawn = drawn;
         found = 0;
         points = {};
         this.along = along;
-        through = 1.0;
+        through_depth = 0.0;
         stop = bench.medium.z;
     }
 
@@ -600,14 +607,14 @@ struct NetworkMarch : IViewMarch
 
     float depth()
     {
-        return -log(transmittance);
+        return view_depth;
     }
 
     // The optical depth of the cloud behind point `point`, followed past the view's limit
     // as the samples' walk follows it.
     float onward(uint point)
     {
-        return log(through[point] / transmittance);
+        return max(view_depth - through_depth[point], 0.0);
     }
 
     [mutating]
@@ -626,13 +633,15 @@ struct NetworkMarch : IViewMarch
             sun_phase = frac(sun_phase + PHASE_STEP);
             radiance += extinction * transmittance * step_integral(step_depth) * dt * light.sun * single_phase * exp(-towards);
         }
+        float point_depth = view_depth + along * step_depth;
         float at_point = transmittance * exp(-along * step_depth);
+        view_depth += step_depth;
         transmittance *= exp(-step_depth);
         float opacity = 1.0 - transmittance;
         while (seen && found < shares && (float(found) + drawn) / float(shares) < opacity)
         {
             points[found] = float4(position, float(walk.cascade));
-            through[found] = at_point;
+            through_depth[found] = point_depth;
             stop = bench.medium.z * at_point;
             found++;
         }

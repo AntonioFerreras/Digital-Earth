@@ -17,8 +17,23 @@ const PresetList = @import("PresetList.zig");
 
 const Panel = @This();
 
+const frame_history_len = 180;
+const pass_stats_max = 48;
+
+const PassStat = struct {
+    name: []const u8 = "",
+    ema_ms: f64 = 0,
+    spike_hold_s: f64 = 0,
+    peak_ms: f64 = 0,
+};
+
 /// Camera response names separated and terminated by NUL, as `ImGui_Combo` takes them.
 camera_response_names: [:0]u8,
+frame_history: [frame_history_len]f32 = @splat(0),
+frame_cursor: usize = 0,
+frame_filled: usize = 0,
+pass_stats: [pass_stats_max]PassStat = @splat(.{}),
+pass_stats_count: usize = 0,
 
 pub const Range = struct { min: f64, max: f64 };
 
@@ -34,6 +49,9 @@ pub const ranges = struct {
     pub const vertical_fov_degrees: Range = .{ .min = View.vertical_fov_degrees_min, .max = 115 };
     pub const aspect_scale: Range = .{ .min = 0.75, .max = 1.25 };
     pub const exposure: Range = .{ .min = -1, .max = 11 };
+    pub const ground_albedo: Range = .{ .min = 0, .max = 1 };
+    /// Multiplier on baseline Mie aerosol scattering/extinction (1.0 = turbidity 1.03, AOD 550 nm ~0.013).
+    pub const mie_scattering: Range = .{ .min = 0, .max = 40 };
     pub const bounce_limit: Range = .{ .min = 1, .max = scene.atmosphere.bounce_count_max };
     pub const wind_speed: Range = .{ .min = 0, .max = 25 };
     pub const texture_strength: Range = .{ .min = 0, .max = 2 };
@@ -196,11 +214,17 @@ pub fn deinit(panel: *Panel, gpa: std.mem.Allocator) void {
     panel.* = undefined;
 }
 
+pub fn recordFrame(panel: *Panel, frame_ms: f64) void {
+    panel.frame_history[panel.frame_cursor] = @floatCast(frame_ms);
+    panel.frame_cursor = (panel.frame_cursor + 1) % frame_history_len;
+    if (panel.frame_filled < frame_history_len) panel.frame_filled += 1;
+}
+
 /// `config.camera_response` must name a loaded camera response; `gpa` owns it and the
 /// config's cloud volumes' names. The network picker edits its list's `selected`, the
 /// preset picker and save field `presets`, and the cloud bench's checkbox `editing`.
 /// `loaded` is the cloud bench as the config was loaded, which its sections reset to.
-pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, loaded: *const scene.CloudBench, networks: *InputList, presets: *PresetList, renderer: *const Renderer, editing: *bool) Actions {
+pub fn draw(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded: *const scene.CloudBench, networks: *InputList, presets: *PresetList, renderer: *const Renderer, editing: *bool) Actions {
     var actions: Actions = .{};
     c.ImGui_SetNextWindowPos(.{ .x = 24, .y = 24 }, c.ImGuiCond_FirstUseEver);
     defer c.ImGui_End();
@@ -211,15 +235,24 @@ pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, loaded: *cons
     c.ImGui_TextUnformatted(std.mem.printSentinel(&text, "{d} spp   {d:.2} ms/frame   {d:.1} Msamples/s", .{
         readout.sample_count, readout.frame_ms, readout.samples_per_second / 1e6,
     }, 0) catch unreachable);
+    drawFrameGraph(panel, &text);
 
     if (c.ImGui_CollapsingHeader("render", c.ImGuiTreeNodeFlags_DefaultOpen)) {
         enumCombo(Renderer.ModeKind, "mode", &config.mode);
     }
     // The cloud bench has a world of its own, which uses none of the Earth's settings.
     if (config.mode == .cloud_bench) {
-        drawCloudBench(gpa, config, loaded, renderer, editing, &text);
+        drawCloudBench(panel, gpa, config, loaded, renderer, editing, &text);
     } else {
         drawEarth(config, networks, renderer, &text, &actions);
+    }
+    if (c.ImGui_CollapsingHeader("atmosphere", 0)) {
+        logSlider("mie scattering", &config.mie_scattering, ranges.mie_scattering);
+        c.ImGui_TextDisabled("%s", (std.mem.printSentinel(&text, "AOD 550 nm ~ {d:.3}", .{config.mie_scattering * 0.0134}, 0) catch unreachable).ptr);
+        if (config.mode == .bruneton or config.mode == .neural) {
+            c.ImGui_TextDisabled("baked into offline LUT / network");
+        }
+        if (c.ImGui_Button("reset atmosphere")) config.mie_scattering = 1.0;
     }
     // Only the ray marcher models the clouds' multiple scattering.
     if (config.mode == .raymarch and c.ImGui_CollapsingHeader("cloud scattering", 0)) {
@@ -278,6 +311,42 @@ pub fn draw(panel: Panel, gpa: std.mem.Allocator, config: *Config, loaded: *cons
     return actions;
 }
 
+/// Rolling per-frame time history with 60 fps (16.7 ms) and 30 fps (33.3 ms) guides.
+fn drawFrameGraph(panel: *const Panel, text: *[96]u8) void {
+    const count = panel.frame_filled;
+    var sum: f64 = 0;
+    var max_ms: f32 = 0;
+    var last_ms: f32 = 0;
+    if (count > 0) {
+        const last_index = (panel.frame_cursor + frame_history_len - 1) % frame_history_len;
+        last_ms = panel.frame_history[last_index];
+        for (0..count) |i| {
+            const idx = (panel.frame_cursor + frame_history_len - count + i) % frame_history_len;
+            const v = panel.frame_history[idx];
+            sum += v;
+            if (v > max_ms) max_ms = v;
+        }
+    }
+    const avg_ms: f32 = if (count > 0) @floatCast(sum / @as(f64, @floatFromInt(count))) else 0;
+    const scale_max: f32 = @max(33.33, max_ms * 1.15);
+    const overlay = std.mem.printSentinel(text, "{d:.1} ms  avg {d:.1}  max {d:.1}", .{ last_ms, avg_ms, max_ms }, 0) catch unreachable;
+    c.ImGui_PlotLinesEx("##frametime", &panel.frame_history, frame_history_len, @intCast(panel.frame_cursor), overlay.ptr, 0, scale_max, .{ .x = 280, .y = 56 }, @sizeOf(f32));
+    const min_pt = c.ImGui_GetItemRectMin();
+    const max_pt = c.ImGui_GetItemRectMax();
+    const draw_list = c.ImGui_GetWindowDrawList();
+    const guides = .{
+        .{ 16.6667, @as(c.ImU32, 0x6655cc55) },
+        .{ 33.3333, @as(c.ImU32, 0x6644aaff) },
+    };
+    inline for (guides) |guide| {
+        const ms: f32 = guide[0];
+        if (ms < scale_max) {
+            const y = max_pt.y - (ms / scale_max) * (max_pt.y - min_pt.y);
+            c.ImDrawList_AddLine(draw_list, .{ .x = min_pt.x, .y = y }, .{ .x = max_pt.x, .y = y }, guide[1]);
+        }
+    }
+}
+
 /// The Earth's settings.
 fn drawEarth(config: *Config, networks: *InputList, renderer: *const Renderer, text: *[96]u8, actions: *Actions) void {
     if (c.ImGui_CollapsingHeader("scene", c.ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -299,14 +368,13 @@ fn drawEarth(config: *Config, networks: *InputList, renderer: *const Renderer, t
         _ = c.ImGui_Checkbox("clouds", &config.clouds);
         c.ImGui_SameLine();
         _ = c.ImGui_Checkbox("clouds only", &config.clouds_only);
-        c.ImGui_SameLine();
-        _ = c.ImGui_Checkbox("earth ground", &config.earth_ground);
         if (config.mode == .raymarch) {
             c.ImGui_SameLine();
             _ = c.ImGui_Checkbox("cloud shadow map", &config.cloud_shadow_map);
         }
         c.ImGui_SameLine();
         _ = c.ImGui_Checkbox("tiles", &config.tiles);
+        slider("ground albedo", &config.ground_albedo, ranges.ground_albedo);
         if (renderer.tileStatus()) |status| {
             c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "tiles: {d} height, {d} surface, {d} wanted{s}", .{
                 status.height, status.surface, status.wanted, if (status.settled) "" else ", streaming",
@@ -343,7 +411,46 @@ fn inputCombo(label: [*:0]const u8, list: *InputList) bool {
     return c.ImGui_Button("rescan");
 }
 
-fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.CloudBench, renderer: *const Renderer, editing: *bool, text: *[96]u8) void {
+/// Draws one GPU pass timing line, highlighting spikes over the pass's rolling EMA
+/// baseline in red with a 1.2 s peak hold so single-frame stutters stay legible.
+fn drawPassTiming(panel: *Panel, name: []const u8, elapsed: f64, dt_s: f64, text: *[96]u8) void {
+    const stat: ?*PassStat = for (panel.pass_stats[0..panel.pass_stats_count]) |*entry| {
+        if (std.mem.eql(u8, entry.name, name)) break entry;
+    } else if (panel.pass_stats_count < pass_stats_max) blk: {
+        const entry = &panel.pass_stats[panel.pass_stats_count];
+        panel.pass_stats_count += 1;
+        entry.* = .{ .name = name, .ema_ms = elapsed };
+        break :blk entry;
+    } else null;
+
+    if (stat) |s| {
+        const spiked = s.ema_ms > 0 and elapsed >= @max(s.ema_ms * 1.75, s.ema_ms + 1.0) and elapsed >= 1.5;
+        if (spiked) {
+            s.spike_hold_s = 1.2;
+            s.peak_ms = @max(s.peak_ms, elapsed);
+        } else {
+            s.spike_hold_s = @max(0.0, s.spike_hold_s - dt_s);
+            if (s.spike_hold_s == 0) s.peak_ms = 0;
+            s.ema_ms += 0.05 * (elapsed - s.ema_ms);
+        }
+        if (s.spike_hold_s > 0) {
+            const fade: f32 = @floatCast(@min(s.spike_hold_s / 0.4, 1.0));
+            const col: c.ImVec4 = .{
+                .x = 0.55 + 0.45 * fade,
+                .y = 0.55 - 0.27 * fade,
+                .z = 0.55 - 0.30 * fade,
+                .w = 1.0,
+            };
+            const line = std.mem.printSentinel(text, "{d:7.3} ms  {s}  (peak {d:.2})", .{ elapsed, name, s.peak_ms }, 0) catch unreachable;
+            c.ImGui_TextColoredUnformatted(col, line.ptr);
+            return;
+        }
+    }
+    const line = std.mem.printSentinel(text, "{d:7.3} ms  {s}", .{ elapsed, name }, 0) catch unreachable;
+    c.ImGui_TextDisabled("%s", line.ptr);
+}
+
+fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded: *const scene.CloudBench, renderer: *const Renderer, editing: *bool, text: *[96]u8) void {
     if (!c.ImGui_CollapsingHeader("cloud bench", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
     const bench = &config.cloud_bench;
     _ = c.ImGui_Checkbox("edit clouds (Tab)", editing);
@@ -376,8 +483,9 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
             const counts = mode.sampleCounts();
             c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "reference {d} spp, approximation {d} spp", .{ counts[0], counts[1] }, 0) catch unreachable).ptr);
             const report = &mode.laps.latest;
+            const dt_s: f64 = @floatCast(@max(c.ImGui_GetIO().*.DeltaTime, 0));
             for (report.names[0..report.count], report.milliseconds[0..report.count]) |name, elapsed| {
-                c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "{d:7.3} ms  {s}", .{ elapsed, name }, 0) catch unreachable).ptr);
+                drawPassTiming(panel, name, elapsed, dt_s, text);
             }
         },
         else => {},
@@ -396,7 +504,7 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
     slider("motion cloud coverage", &bench.motion_cloud_coverage, ranges.bench_motion_cloud_coverage);
     _ = c.ImGui_Checkbox("sun", &bench.sun);
     _ = c.ImGui_Checkbox("sky", &bench.sky);
-    _ = c.ImGui_Checkbox("earth ground", &config.earth_ground);
+    slider("ground albedo", &config.ground_albedo, ranges.ground_albedo);
     if (bench.sky) {
         _ = c.ImGui_Checkbox("aerial perspective", &bench.aerial_perspective);
         _ = c.ImGui_Checkbox("cloud shadows on air", &bench.air_cloud_shadows);
@@ -725,6 +833,8 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .vertical_fov_degrees = defaults.camera.vertical_fov_degrees,
         .aspect_scale = defaults.camera.aspect_scale,
         .exposure = defaults.exposure,
+        .ground_albedo = defaults.ground_albedo,
+        .mie_scattering = defaults.mie_scattering,
         .bounce_limit = @as(f64, @floatFromInt(defaults.bounce_limit)),
         .wind_speed = defaults.water.wind_speed,
         .texture_strength = defaults.water.texture_strength,

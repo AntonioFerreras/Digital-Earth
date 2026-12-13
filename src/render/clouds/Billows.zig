@@ -104,13 +104,13 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, shape: Shape) (gpu.Error
     tables.calibrationParts(parts, shape.distortion, shape.roughness);
     const values = try gpa.create([BillowTables.calibration_points]f32);
     errdefer gpa.destroy(values);
-    const gradient = try initTable(gpa, device, tables.gradient, "cloud billow gradient");
+    const gradient = try initTable(device, tables.gradient, halves, "cloud billow gradient");
     errdefer gradient.deinit();
-    const features = try initTable(gpa, device, tables.features, "cloud billow features");
+    const features = try initTable(device, tables.features, halves, "cloud billow features");
     errdefer features.deinit();
-    const detail = try initTable(gpa, device, tables.detail, "cloud billow detail");
+    const detail = try initTable(device, tables.detail, halves, "cloud billow detail");
     errdefer detail.deinit();
-    const flow = try initTable(gpa, device, tables.flow, "cloud billow flow");
+    const flow = try initTable(device, tables.flow, halves, "cloud billow flow");
     errdefer flow.deinit();
     const wisps, const wisp_range = try initWisps(gpa, device);
     var shared: uniforms.BillowUniforms = .{
@@ -192,9 +192,8 @@ fn bumps(variety: f32) BillowTables.Variety {
     return .{ .largest = 1 + variety, .dimension = scene.CloudBench.Cumulus.surface_dimension };
 }
 
-fn initTable(gpa: std.mem.Allocator, device: gpu.Device, table: []const [4]f32, label: [*:0]const u8) (gpu.Error || std.mem.Allocator.Error)!gpu.Texture {
-    const halves = try BillowTables.halves(gpa, table);
-    defer gpa.free(halves);
+fn initTable(device: gpu.Device, table: []const [4]f32, halves: [][4]f16, label: [*:0]const u8) gpu.Error!gpu.Texture {
+    BillowTables.toHalves(halves, table);
     const texture: gpu.Texture = try .init(device, .{
         .kind = .@"3d",
         .format = .rgba16_float,

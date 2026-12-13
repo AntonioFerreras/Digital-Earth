@@ -364,7 +364,7 @@ pub const CloudBench = struct {
     /// spheres from the cloud's own.
     cumulus_fractus_most: f64 = 12,
     cumulus_fractus_reach: f64 = 0.5,
-    cumulus_fractus_radius_m: f64 = 90,
+    cumulus_fractus_radius_m: f64 = 130,
     cumulus_fractus_mixing_m: f64 = 120,
     /// What keeps a shred from an even grey: it is a middle with a tail to either
     /// side, the tails mixing over `cumulus_fractus_mixing_m` and the middle over as
@@ -935,12 +935,19 @@ pub fn withWater(scene_uniforms: uniforms.SceneUniforms, water: Water) uniforms.
     return result;
 }
 
-/// `scene_uniforms` without the planet ground surface.
-pub fn noGround(scene_uniforms: uniforms.SceneUniforms) uniforms.SceneUniforms {
-    var flags: uniforms.SceneFlags = @bitCast(scene_uniforms.config[0]);
-    flags.no_ground = true;
+/// `scene_uniforms` with a greyscale Lambertian ground albedo in [0, 1].
+pub fn withGroundAlbedo(scene_uniforms: uniforms.SceneUniforms, albedo: f64) uniforms.SceneUniforms {
     var result = scene_uniforms;
-    result.config[0] = @bitCast(flags);
+    result.surface[0] = @floatCast(std.math.clamp(albedo, 0.0, 1.0));
+    return result;
+}
+
+/// `scene_uniforms` with a multiplier on baseline Mie aerosol scattering/extinction
+/// (`1.0` = default turbidity 1.03, `0.0` = pure Rayleigh sky).
+pub fn withMieScattering(scene_uniforms: uniforms.SceneUniforms, mie_scattering: f64) uniforms.SceneUniforms {
+    var result = scene_uniforms;
+    const scale: f32 = @floatCast(@max(mie_scattering, 0.0));
+    result.config[3] = @bitCast(scale);
     return result;
 }
 
@@ -1012,8 +1019,9 @@ const Constants = struct {
 };
 
 fn build(constants: Constants) uniforms.SceneUniforms {
+    const default_mie_scale: f32 = 1.0;
     return .{
-        .config = .{ @bitCast(constants.flags), atmosphere.bounce_count_max, atmosphere.russian_roulette_first_bounce, 0 },
+        .config = .{ @bitCast(constants.flags), atmosphere.bounce_count_max, atmosphere.russian_roulette_first_bounce, @bitCast(default_mie_scale) },
         .media = .{
             atmosphere.turbidity,
             constants.cloud_extinction,

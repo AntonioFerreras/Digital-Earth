@@ -30,7 +30,7 @@ import shared.bindings;
 import shared.uniforms;
 
 RWStructuredBuffer<CloudRecord> cloud_records_target;
-RWStructuredBuffer<float2> sphere_bands_target;
+RWStructuredBuffer<float4> sphere_bands_target;
 RWStructuredBuffer<float4> cloud_spheres_target;
 RWStructuredBuffer<uint> cloud_parents_target;
 RWStructuredBuffer<uint> cloud_sizes_target;
@@ -55,8 +55,12 @@ static groupshared float4 grown[CLOUD_SPHERES_MAX];
 //   w < 0: horizontal outward flank arc around xyz with azimuth half-spread -w (radians)
 //   w == 0: interior / base / fractus (grows no lobes)
 // Also reused as two 256-uint scratch arrays by lane-0 `part()` after growth ends,
-// keeping thread-local memory at zero.
+// and for per-sphere band/wisp staging during `grow`, keeping thread-local memory at zero.
 static groupshared float4 cap_axis[CLOUD_SPHERES_MAX];
+// Scratch LDS for single-pass shoulder hex cell compaction and 64-bucket coarse proxy sorting.
+static groupshared uint scratch_counts[COARSE_SPHERES_MAX];
+static groupshared uint scratch_starts[COARSE_SPHERES_MAX];
+static groupshared uint scratch_buckets[COARSE_SPHERE_BASE];
 
 static const uint NO_GROUP = 0xffffffff;
 // 3 less the root of 5: the golden angle over pi.
@@ -149,9 +153,56 @@ float grad_noise_2d(float2 p, uint ch, uint seed)
 struct MesoField
 {
     float fill;       // [0, 1] Organized cloud occurrence share before coverage blending
-    float size_drive; // Signed drive [-0.35, 0.85] tilting the broken power-law width
+    float size_drive; // Signed drive [-0.45, 1.52] tilting the broken power-law width
     float guide;      // Smooth scalar field for uphill pull
+    float bank;       // [0, 1] Broad regional high-density deck strength
+    float age_bias;   // Signed lifecycle bias [-0.30, +0.34]: negative = fresher/growing, positive = older/decaying
 };
+
+// Occasional sparse regional high-density cumulus decks (domain-warped Poisson hubs
+// spaced ~81 km apart on average, covering ~8.5-9.5% of the sky) so dense banks appear
+// as distinct localized weather regions with a genuinely packed core.
+void macro_density_regime(float2 tile_pos, float w, uint seed, out float bank, out float lull)
+{
+    float bank_cell = w * 6.0;
+    float wind_ang = hash_unit(pcg4d(uint4(0, 0, 99, seed)).x) * PI;
+    float2 warp = float2(
+        grad_noise_2d(tile_pos / (w * 3.0), 70, seed),
+        grad_noise_2d(tile_pos / (w * 3.0), 71, seed)
+    ) * (w * 1.15);
+    float2 wp = (tile_pos + warp) / bank_cell;
+
+    int2 base_c = int2(floor(wp));
+    bank = 0.0;
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 c = base_c + int2(dx, dy);
+            float u_cnt = hash_unit(pcg4d(uint4(uint2(c), 72, seed)).x);
+            if (u_cnt >= 0.35)
+                continue;
+            uint4 h0 = pcg4d(uint4(uint2(c), 73, seed));
+            uint4 h1 = pcg4d(uint4(uint2(c), 74, seed));
+            float2 center = float2(c) + float2(h0.xy) / 4294967296.0;
+            float rad = lerp(0.24, 0.42, hash_unit(h0.z));
+            float strength = lerp(0.90, 1.00, hash_unit(h0.w));
+            float theta = wind_ang + (hash_unit(h1.x) - 0.5) * 1.2;
+            float aspect = lerp(1.0, 1.75, hash_unit(h1.y));
+            float ct = cos(theta);
+            float st = sin(theta);
+            float2 d = wp - center;
+            float2 dr = float2((ct * d.x - st * d.y) / aspect, st * d.x + ct * d.y);
+            float u = length(dr) / rad;
+            if (u < 1.0)
+            {
+                float b = (1.0 - smoothstep(0.45, 1.0, u)) * strength;
+                bank = max(bank, b);
+            }
+        }
+    }
+    lull = 0.0;
+}
 
 // Neyman-Scott convective parent cluster intensity at `tile_pos` (true Poisson 0..3
 // parent hubs per coarse cell with skewed cluster spreads and mild wind-aligned stretch).
@@ -279,13 +330,20 @@ MesoField mesoscale_field(float2 tile_pos, float width, float base_cover, uint s
     bool use_clusters = (bench.options.z & CLOUD_BENCH_SKY_CLUSTERS) != 0;
     bool use_cold_pools = (bench.options.z & CLOUD_BENCH_SKY_COLD_POOLS) != 0;
 
+    float bank, lull;
+    macro_density_regime(tile_pos, w, seed, bank, lull);
+    float lull_atten = lerp(1.0, 0.58, lull);
+    float sat_gain = lerp(1.0, 3.20, bank);
+
     MesoField m;
+    m.bank = bank;
     if (use_clusters && !use_cold_pools)
     {
-        float intensity = neyman_scott_intensity(tile_pos, w, seed);
-        m.fill = saturate(base_cover * 0.05 + (1.0 - exp(-intensity * (1.20 * base_cover + 0.30))));
-        m.size_drive = clamp(0.62 * (intensity - 0.50), -0.35, 0.82);
+        float intensity = neyman_scott_intensity(tile_pos, w, seed) * lull_atten + 1.35 * bank;
+        m.fill = saturate(base_cover * 0.05 + (1.0 - exp(-intensity * (1.20 * base_cover + 0.30) * sat_gain)));
+        m.size_drive = clamp(0.62 * (intensity - 0.50) + 0.58 * bank - 0.18 * lull, -0.45, 1.52);
         m.guide = log(1.0 + intensity);
+        m.age_bias = clamp(0.14 * saturate(1.0 - intensity) - 0.14 * saturate(intensity - 0.8) - 0.08 * bank, -0.26, 0.24);
         return m;
     }
 
@@ -293,33 +351,44 @@ MesoField mesoscale_field(float2 tile_pos, float width, float base_cover, uint s
     {
         float interior_survive, rim_sum, collision;
         sparse_cold_pools(tile_pos, w, seed, interior_survive, rim_sum, collision);
+        // Inside dense banks, cold pools still punch localized dark-ground pockets without
+        // wiping out the entire coalesced deck.
+        float bank_survive = lerp(interior_survive, 1.0, 0.55 * bank);
+        // Gust-front rims & collisions lift fresh young cumulus; cold-pool interiors bias
+        // surviving clouds toward older, detached passive remnants.
+        float cp_age = 0.34 * (1.0 - interior_survive) - 0.20 * saturate(rim_sum) - 0.14 * saturate(collision);
         if (use_clusters)
         {
             float ns = neyman_scott_intensity(tile_pos, w, seed);
-            float activity = ns * interior_survive + 0.68 * rim_sum + 0.62 * collision;
-            m.fill = saturate(base_cover * 0.05 + (1.0 - exp(-max(activity - 0.08, 0.0) * (1.15 * base_cover + 0.30))));
-            m.size_drive = clamp(0.58 * (activity - 0.52) + 0.22 * collision, -0.35, 0.82);
+            float activity = (ns * lull_atten + 1.45 * bank) * bank_survive
+                + (0.68 * rim_sum + 0.62 * collision) * lerp(lull_atten, 1.20, bank);
+            m.fill = saturate(base_cover * 0.05 + (1.0 - exp(-max(activity - 0.08, 0.0) * (1.15 * base_cover + 0.30) * sat_gain)));
+            m.size_drive = clamp(0.58 * (activity - 0.52) + 0.22 * collision + 0.56 * bank - 0.18 * lull, -0.45, 1.52);
             m.guide = log(1.0 + activity);
+            m.age_bias = clamp(cp_age + 0.10 * saturate(0.8 - activity) - 0.08 * bank, -0.30, 0.34);
             return m;
         }
         float bg_n = 0.65 * grad_noise_2d(tile_pos / (w * 2.8), 20, seed)
                    + 0.35 * grad_noise_2d(tile_pos / (w * 1.2), 21, seed);
         float base_bg = clamp(0.45 + 0.28 * bg_n, 0.08, 0.95);
-        float activity = base_bg * interior_survive + 0.82 * rim_sum + 0.72 * collision;
-        m.fill = saturate(base_cover * 0.06 + (1.0 - exp(-max(activity - 0.14, 0.0) * (1.25 * base_cover + 0.35))));
-        m.size_drive = clamp(0.58 * (activity - 0.52) + 0.25 * collision, -0.35, 0.82);
+        float activity = (base_bg * lull_atten + 1.25 * bank) * bank_survive
+            + (0.82 * rim_sum + 0.72 * collision) * lerp(lull_atten, 1.20, bank);
+        m.fill = saturate(base_cover * 0.06 + (1.0 - exp(-max(activity - 0.14, 0.0) * (1.25 * base_cover + 0.35) * sat_gain)));
+        m.size_drive = clamp(0.58 * (activity - 0.52) + 0.25 * collision + 0.56 * bank - 0.18 * lull, -0.45, 1.52);
         m.guide = log(1.0 + activity);
+        m.age_bias = clamp(cp_age + 0.10 * saturate(0.8 - activity) - 0.08 * bank, -0.30, 0.34);
         return m;
     }
 
-    float g = kolmogorov_moisture(tile_pos, w, seed);
+    float g = kolmogorov_moisture(tile_pos, w, seed) + 0.85 * bank - 0.35 * lull;
     float s0 = lerp(0.95, -0.58, saturate(base_cover));
     float excess = g - s0;
     float active = smoothstep(-0.45, 0.55, excess);
     float deep = smoothstep(0.20, 1.35, excess);
-    m.fill = lerp(base_cover * 0.06, saturate(base_cover * 1.55), active);
-    m.size_drive = clamp(0.48 * excess + 0.14 * deep - 0.05, -0.35, 0.80);
+    m.fill = lerp(base_cover * 0.06, saturate(base_cover * lerp(1.55, 2.20, bank)), active);
+    m.size_drive = clamp(0.48 * excess + 0.14 * deep - 0.05 + 0.50 * bank - 0.16 * lull, -0.45, 1.48);
     m.guide = g;
+    m.age_bias = clamp(-0.14 * deep + 0.14 * (1.0 - active) - 0.08 * bank, -0.24, 0.24);
     return m;
 }
 
@@ -363,15 +432,18 @@ struct CumulusProposal
     bool holds;
     float2 pos_tiles;
     float width;
+    float meso;
+    float bank;
+    float age_bias;
     uint priority;
     float moat_draw;
     uint4 hash;
     uint4 drawn_class;
 };
 
-// Deterministic per-tile cumulus proposal: multi-scale mesoscale density, patch-correlated
-// broken power-law width, and uphill cluster attraction that breaks the uniform tile grid.
-CumulusProposal propose_cumulus(int2 tile, float2 widths)
+// Base per-tile cumulus proposal (1x `mesoscale_field`, before uphill pull):
+// multi-scale mesoscale density and patch-correlated broken power-law width.
+CumulusProposal propose_cumulus_base(int2 tile, float2 widths)
 {
     CumulusProposal p;
     uint seed = pool.counts.y;
@@ -384,7 +456,9 @@ CumulusProposal propose_cumulus(int2 tile, float2 widths)
     float2 p0 = float2(tile) + float2(p.hash.xy) / 4294967296.0;
     float base_cover = saturate(pool.cover.x);
     MesoField mf = mesoscale_field(p0, pool.cover.z, base_cover, seed);
-    float meso = mf.guide;
+    p.meso = mf.guide;
+    p.bank = mf.bank;
+    p.age_bias = mf.age_bias;
     float contrast = saturate(pool.cover.y / 1.5);
 
     float share = lerp(base_cover, mf.fill, contrast);
@@ -394,26 +468,31 @@ CumulusProposal propose_cumulus(int2 tile, float2 widths)
     float beta1 = pool.sizes.z;
     float beta2 = beta1 + CUMULUS_POST_BREAK_STEEPEN;
     p.width = broken_power_law(widths.x, CUMULUS_SCALE_BREAK, widths.y, beta1, beta2, u_size);
-
-    // Gentle uphill pull along the spatial guide field so active bands pack into cohesive
-    // banks and chains without collapsing broad cloudy regions into thin skeletons.
     p.pos_tiles = p0;
-    if (p.holds && contrast > 1e-3)
-    {
-        float eps = 0.35;
-        float mx = mesoscale_field(p0 + float2(eps, 0.0), pool.cover.z, base_cover, seed).guide;
-        float my = mesoscale_field(p0 + float2(0.0, eps), pool.cover.z, base_cover, seed).guide;
-        float2 grad = float2(mx - meso, my - meso) / eps;
-        float glen = length(grad);
-        if (glen > 1e-4)
-        {
-            float size_t = saturate((p.width - 90.0) / 130.0);
-            float pull_max = lerp(0.55, 0.25, size_t);
-            float pull = min(pull_max, glen * 1.4) * contrast;
-            p.pos_tiles += (grad / glen) * pull;
-        }
-    }
     return p;
+}
+
+// Applies gentle uphill pull along the spatial guide field so active bands pack into
+// cohesive banks and chains. Deferred for neighbours until after priority & distance filters.
+void apply_cumulus_pull(inout CumulusProposal p)
+{
+    float contrast = saturate(pool.cover.y / 1.5);
+    if (!p.holds || contrast <= 1e-3)
+        return;
+    uint seed = pool.counts.y;
+    float base_cover = saturate(pool.cover.x);
+    float eps = 0.35;
+    float mx = mesoscale_field(p.pos_tiles + float2(eps, 0.0), pool.cover.z, base_cover, seed).guide;
+    float my = mesoscale_field(p.pos_tiles + float2(0.0, eps), pool.cover.z, base_cover, seed).guide;
+    float2 grad = float2(mx - p.meso, my - p.meso) / eps;
+    float glen = length(grad);
+    if (glen > 1e-4)
+    {
+        float size_t = saturate((p.width - 90.0) / 130.0);
+        float pull_max = lerp(0.65, 0.28, size_t);
+        float pull = min(pull_max, glen * 1.55) * contrast;
+        p.pos_tiles += (grad / glen) * pull;
+    }
 }
 
 // A thread to a tile of the sky's square about the camera: the tiles lie on a grid
@@ -441,6 +520,9 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     bool holds;
     float scale;
     float4 shape = float4(pool.cover.w, 0.0, 0.0, 0.0);
+    float lifecycle_stage = 0.5;
+    float base_lift = 0.0;
+    uint4 water = uint4(0);
 
     if (cumulus)
     {
@@ -448,7 +530,8 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
         float2 widths = pool.classes[0].xy;
         for (uint k = 1; k < classes_drawn; k++)
             widths = float2(min(widths.x, pool.classes[3 * k].x), max(widths.y, pool.classes[3 * k].y));
-        CumulusProposal self = propose_cumulus(tile, widths);
+        CumulusProposal self = propose_cumulus_base(tile, widths);
+        apply_cumulus_pull(self);
         hash = self.hash;
         holds = self.holds;
         at = self.pos_tiles * edge + pool.drift.xy;
@@ -464,15 +547,20 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
                 {
                     if (dx == 0 && dy == 0)
                         continue;
-                    CumulusProposal other = propose_cumulus(tile + int2(dx, dy), widths);
+                    CumulusProposal other = propose_cumulus_base(tile + int2(dx, dy), widths);
                     if (!other.holds)
                         continue;
                     if (!(other.width > self.width || (other.width == self.width && other.priority > self.priority)))
                         continue;
-                    float dist = length(self.pos_tiles - other.pos_tiles) * edge;
+                    float bank_pair = max(self.bank, other.bank);
                     float keep_out = (self.width > 80.0 && other.width > 80.0)
-                        ? 0.28 * (self.width + other.width)
-                        : 0.20 * (self.width + other.width);
+                        ? lerp(0.28, 0.17, bank_pair) * (self.width + other.width)
+                        : lerp(0.20, 0.14, bank_pair) * (self.width + other.width);
+                    // Uphill pull moves `other` by at most 0.65 tiles; skip gradient if already out of range.
+                    if (length(self.pos_tiles - other.pos_tiles) * edge >= keep_out + 0.66 * edge)
+                        continue;
+                    apply_cumulus_pull(other);
+                    float dist = length(self.pos_tiles - other.pos_tiles) * edge;
                     if (dist < keep_out)
                     {
                         holds = false;
@@ -483,6 +571,19 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
         }
 
         float width = self.width;
+        // Lifecycle stage in [0, 1] (0 = growing, 0.5 = mature, 1 = decaying/passive):
+        // ~75% independent uniform draw (~30% decaying on small/medium clouds) + ~25%
+        // mesoscale bias. Large multi-pulse mediocris (1.5-4 km) resist uniform whole-cloud
+        // dissipation (their flanks decay locally while cores stay active), while smaller
+        // single-pulse clouds can turn fully passive and shrink in footprint (Dawe & Austin 2012).
+        water = pcg4d(uint4(uint2(tile), 3, pool.counts.y));
+        float contrast = saturate(pool.cover.y / 1.5);
+        float size_t = saturate((width - 80.0) / 180.0);
+        float raw_stage = saturate(hash_unit(water.w) + self.age_bias * contrast);
+        lifecycle_stage = raw_stage * lerp(1.0, 0.60, size_t);
+        float decay_shrink = smoothstep(0.55, 1.0, lifecycle_stage);
+        width = max(width * lerp(1.0, 0.58, decay_shrink), widths.x);
+
         uint holding[CUMULUS_CLASSES];
         uint held = 0;
         for (uint k = 0; k < classes_drawn; k++)
@@ -499,6 +600,11 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
         float2 per_width = pool.classes[3 * kind + 1].xy;
         float shallowest = 1.0 - bench.cumulus_domes.z;
         float depth = bench.cumulus_sides.w * clamp(width * lerp(shallowest * per_width.x, per_width.y, hash_unit(self.drawn_class.w)), shallowest * depths.x, depths.y);
+        float life_depth = lerp(0.88, 1.08, smoothstep(0.0, 0.38, lifecycle_stage))
+            * lerp(1.0, 0.72, smoothstep(0.55, 1.0, lifecycle_stage));
+        depth *= life_depth;
+        // Passive/decaying clouds detach from the LCL and evaporate from the bottom up.
+        base_lift = smoothstep(0.58, 1.0, lifecycle_stage) * min(0.26 * depth, 14.0);
         shape = float4(pool.cover.w, float(kind), depth, turret_width);
     }
     else
@@ -515,12 +621,18 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float turn = float(hash.z) / 4294967296.0 * 2.0 * PI;
     float curve = dot(at, at) / (2.0 * planet);
     CloudRecord record;
-    record.place = float4(at.x, pool.sky.y + ROW_DEPTH * ((cumulus ? 0.0 : scale) - pool.sky.z) - curve, at.y, scale);
+    record.place = float4(at.x, pool.sky.y + ROW_DEPTH * ((cumulus ? 0.0 : scale) - pool.sky.z) - curve + base_lift, at.y, scale);
     if (cumulus)
     {
-        uint4 water = pcg4d(uint4(uint2(tile), 3, pool.counts.y));
-        float droplets = exp(lerp(log(pool.droplets.x), log(pool.droplets.y), hash_unit(water.z)));
-        cloud_profiles_target[block] = float4(record.place.y, lerp(pool.water.x, pool.water.y, hash_unit(water.x)), droplets, lerp(pool.water.z, pool.water.w, hash_unit(water.y)));
+        // Cloud-core adiabatic liquid-water fraction: fresh updrafts (~0.65-0.95),
+        // mature mixed cores (~0.35-0.55), decaying surviving knots (~0.18-0.28);
+        // local intra-cloud decay further thins flanks and older pulses down to ~0.05-0.08.
+        float f0_base = 0.85 * exp(-1.35 * lifecycle_stage);
+        float f0 = clamp(f0_base * lerp(0.78, 1.22, hash_unit(water.x)), 0.08, pool.water.y);
+        // Airmass-coherent droplet number with modest cloud-to-cloud spread and dilution in decay.
+        float sky_n = exp(lerp(log(1.2e8), log(4.2e8), hash_unit(pcg4d(uint4(0, 0, 97, pool.counts.y)).x)));
+        float droplets = clamp(sky_n * exp(lerp(-0.55, 0.55, hash_unit(water.z))) * lerp(1.0, 0.55, lifecycle_stage), pool.droplets.x, pool.droplets.y);
+        cloud_profiles_target[block] = float4(record.place.y, f0, droplets, lerp(pool.water.z, pool.water.w, hash_unit(water.y)));
     }
     // A cloud as many times larger looks as large from as many times farther.
     float away = distance(at, camera) / size;
@@ -528,7 +640,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float spheres = lerp(float(CLOUD_SPHERES_MAX), pool.far.z, thinned);
     float whole = ceil(spheres);
     record.turn = float4(cos(turn), sin(turn), 0.0, spheres - (whole - 1.0));
-    record.seed = uint4(hash.w, holds ? uint(whole) : 0, pool.counts.w, 0);
+    record.seed = uint4(hash.w, holds ? uint(whole) : 0, pool.counts.w, cumulus ? encode_lifecycle(lifecycle_stage) : 0u);
     float span = log(pool.sizes.y / pool.sizes.x);
     record.shape = cumulus ? shape : float4(pool.cover.w, span > 0.0 ? log(size / pool.sizes.x) / span : 0.0, 0.0, 0.0);
     CloudRecord held = cloud_records_target[block];
@@ -682,6 +794,25 @@ struct Footprint
         float hx = envelope(p + float2(eps, 0.0), 0.0, o, d);
         float hz = envelope(p + float2(0.0, eps), 0.0, o, d);
         return float2((h0 - hx) / eps, (h0 - hz) / eps);
+    }
+
+    // Exact analytical bounding intervals along `(axis_u, axis_v)` about `anchor`
+    // from the merged thermal ellipses (cuts empty hex corners by ~40-50%).
+    void uv_bounds(float2 anchor, float2 axis_u, float2 axis_v, out float2 u_range, out float2 v_range)
+    {
+        u_range = float2(FLOAT_MAX, -FLOAT_MAX);
+        v_range = float2(FLOAT_MAX, -FLOAT_MAX);
+        for (uint k = 0; k < count; k++)
+        {
+            float4 th = thermals[k];
+            float2 d = th.xy - anchor;
+            float cu = dot(d, axis_u);
+            float cv = dot(d, axis_v);
+            float ru = length(th.zw * axis_u);
+            float rv = length(th.zw * axis_v);
+            u_range = float2(min(u_range.x, cu - ru), max(u_range.y, cu + ru));
+            v_range = float2(min(v_range.x, cv - rv), max(v_range.y, cv + rv));
+        }
     }
 
     // Exact analytical support function along unit `bearing`: maximum projection
@@ -1279,6 +1410,19 @@ void part_cluster(uint first, inout uint count, float gap)
     }
 }
 
+// Spatially non-uniform local decay age in [0, 1] inside a cloud's recipe frame:
+// combines an asymmetric downwind/thermal gradient, coherent 2D patchiness (so dying
+// remnants keep denser surviving knots), and outside-in shell aging (Heus & Jonker 2008).
+float local_cloud_age(float2 xz, float dom, float stage, float2 primary_center, float2 extent, float w_ref, float2 decay_dir, uint seed)
+{
+    float2 rel = xz - primary_center;
+    float proj = clamp(dot(rel, decay_dir) / max(extent.x, 0.25), -1.0, 1.0);
+    float patch = value_noise_2d(xz / max(0.85 * w_ref, 0.35), 27, seed) * 2.0 - 1.0;
+    float shell = 0.5 - saturate(dom);
+    float spread = lerp(0.28, 1.0, smoothstep(0.0, 0.50, stage));
+    return saturate(stage + spread * (0.34 * proj + 0.24 * patch + 0.22 * shell));
+}
+
 // Constructive parallel growth of a cumulus cloud (humilis, mediocris, or congestus).
 // Returns total sphere count (including fractus); `cloud_end` receives the end of the
 // core cloud before fractus (for bounding-box computation).
@@ -1290,6 +1434,11 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float depth = record.shape.z / scale;
     float turret_width = record.shape.w;
     float2 downwind = record.turn.xy;
+    float stage = record.lifecycle();
+    float d_ang = hash_range(pcg4d(uint4(4, seed, 8, 0)).x, -1.1, 1.1);
+    float cd = cos(d_ang);
+    float sd = sin(d_ang);
+    float2 decay_dir = normalize(float2(cd * downwind.x - sd * downwind.y, sd * downwind.x + cd * downwind.y));
 
     // Reserve slots at the end for detached fractus shreds using a FIXED canonical count
     // (independent of camera-distance LOD `full_limit`), so base spheres, body columns,
@@ -1297,10 +1446,10 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float widest_class = 0.0;
     for (uint k = 0; k < uint(pool.footprint.z); k++)
         widest_class = max(widest_class, pool.classes[3 * k].y);
-    float drawn_shreds = hash_unit(pcg4d(uint4(0, seed, 5, 0)).x);
+    float drawn_shreds = hash_unit(pcg4d(uint4(0, seed, 5, 0)).x) * lerp(0.45, 1.65, stage);
     uint shreds = uint(bench.cumulus_fractus.x * 2.0 * RECIPE_HALF_WIDTH * scale / max(widest_class, 1e-4) * drawn_shreds + hash_unit(pcg4d(uint4(1, seed, 5, 0)).x));
     uint kept_canon = min(shreds * FRACTUS_SPHERES, 32u);
-    uint canon_limit = CLOUD_SPHERES_MAX - min(kept_canon, CLOUD_SPHERES_MAX);
+    uint canon_limit = COARSE_SPHERE_BASE - min(kept_canon, COARSE_SPHERE_BASE);
     uint limit = full_limit - min(kept_canon, full_limit);
 
     // 1. Build merged thermal footprint (<= 8 ellipses, register-only).
@@ -1338,13 +1487,14 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float2 b_u = float2(bcr, bsr);
     float2 b_v = float2(-bsr, bcr);
     float2 b_anchor = fp.thermals[0].xy;
-    float2 b_span = abs(b_anchor) + extent;
-    float b_half_u = abs(bcr) * b_span.x + abs(bsr) * b_span.y + base_spacing;
-    float b_half_v = abs(bsr) * b_span.x + abs(bcr) * b_span.y + base_spacing;
-    int b_max_iv = min(int(ceil(b_half_v / (SQRT3_HALF * base_spacing))), 9);
-    int b_max_iu = min(int(ceil(b_half_u / base_spacing)) + 1, 11);
-    uint b_niv = uint(2 * b_max_iv + 1);
-    uint b_niu = uint(2 * b_max_iu + 1);
+    float2 b_u_range, b_v_range;
+    fp.uv_bounds(b_anchor, b_u, b_v, b_u_range, b_v_range);
+    int b_min_iv = max(int(floor((b_v_range.x - 0.5 * base_spacing) / (SQRT3_HALF * base_spacing))), -9);
+    int b_max_iv = min(int(ceil((b_v_range.y + 0.5 * base_spacing) / (SQRT3_HALF * base_spacing))), 9);
+    int b_min_iu = max(int(floor((b_u_range.x - base_spacing) / base_spacing)) - 1, -11);
+    int b_max_iu = min(int(ceil((b_u_range.y + base_spacing) / base_spacing)) + 1, 11);
+    uint b_niv = uint(max(b_max_iv - b_min_iv + 1, 1));
+    uint b_niu = uint(max(b_max_iu - b_min_iu + 1, 1));
     uint grid_cells = b_niv * b_niu;
     uint base_cap = min(max(uint(round(base_room)), 1u), limit);
     uint base = 0;
@@ -1354,10 +1504,11 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         uint idx = start + lane;
         bool valid = false;
         float4 sphere = 0.0;
+        float b_dom_out = 1.0;
         if (idx < grid_cells)
         {
-            int iv = int(idx / b_niu) - b_max_iv;
-            int iu = int(idx % b_niu) - b_max_iu;
+            int iv = int(idx / b_niu) + b_min_iv;
+            int iu = int(idx % b_niu) + b_min_iu;
             float u_pos = (float(iu) + ((iv & 1) != 0 ? 0.5 : 0.0)) * base_spacing;
             float v_pos = float(iv) * SQRT3_HALF * base_spacing;
             float2 cpos = b_anchor + u_pos * b_u + v_pos * b_v;
@@ -1379,6 +1530,7 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                 float y_target = max(min(lerp(-0.08, 0.16, rim_t) * radius, max_top - radius), -0.18 * radius);
                 float y = y_target + flat * lerp(-ROW_DIP, ROW_DIP, hash_unit(h.w));
                 sphere = float4(p.x, y, p.y, radius);
+                b_dom_out = b_dom;
                 valid = true;
             }
         }
@@ -1386,8 +1538,8 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         if (valid && slot < base_cap)
         {
             grown[slot] = sphere;
-            // Cache base undulation hash in cap_axis[slot].x (base spheres have cap_axis.w == 0).
-            cap_axis[slot] = float4(hash_unit(pcg4d(uint4(slot, seed, 0, 0)).z), 0.0, 0.0, 0.0);
+            // Cache base undulation hash in cap_axis[slot].x and footprint core dom in .y.
+            cap_axis[slot] = float4(hash_unit(pcg4d(uint4(slot, seed, 0, 0)).z), b_dom_out, 0.0, 0.0);
         }
         base = min(base + WaveActiveCountBits(valid), base_cap);
     }
@@ -1399,7 +1551,7 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         {
             float r = flat * VARIED_ROW_RADIUS;
             grown[0] = float4(fp.thermals[0].x, ROW_HEIGHT * r, fp.thermals[0].y, r);
-            cap_axis[0] = float4(hash_unit(pcg4d(uint4(0, seed, 0, 0)).z), 0.0, 0.0, 0.0);
+            cap_axis[0] = float4(hash_unit(pcg4d(uint4(0, seed, 0, 0)).z), 1.0, 0.0, 0.0);
         }
         base = 1;
     }
@@ -1434,9 +1586,14 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float dilution = pool.droplets.w * scale;
     float smoothing = pool.droplets.z * scale * radius_sum / float(max(base, 1u));
     float4 body_part = float4(dilution * extent.y, 0.0, scale, SPHERE_TOWER);
-    float4 base_part = float4(body_part.x, smoothing, flat * scale, SPHERE_BASE);
     for (uint k = lane; k < base; k += GROW_THREADS)
-        sphere_parts_target[first + k] = base_part;
+    {
+        float4 s = grown[k];
+        float b_age = local_cloud_age(s.xz, cap_axis[k].y, stage, fp.thermals[0].xy, extent, w_ref, decay_dir, seed);
+        float b_mix = body_part.x * lerp(1.30, 0.25, b_age * b_age);
+        sphere_parts_target[first + k] = float4(b_mix, smoothing, flat * scale, SPHERE_BASE);
+        sphere_towers_target[first + k] = float4(0.0, 0.0, b_age, 0.0);
+    }
     GroupMemoryBarrierWithWaveSync();
 
     uint count = base;
@@ -1492,25 +1649,34 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         float2 axis_u = float2(cr, sr);
         float2 axis_v = float2(-sr, cr);
 
-        // Bounding extent of [-extent, +extent] in rotated frame around `anchor`.
-        float2 corner_span = abs(anchor) + extent;
-        float half_u = abs(cr) * corner_span.x + abs(sr) * corner_span.y + spacing;
-        float half_v = abs(sr) * corner_span.x + abs(cr) * corner_span.y + spacing;
-        int max_iv = min(int(ceil(half_v / (SQRT3_HALF * spacing))), 12);
-        int max_iu = min(int(ceil(half_u / spacing)) + 1, 14);
-        uint n_iv = uint(2 * max_iv + 1);
-        uint n_iu = uint(2 * max_iu + 1);
+        // Tight asymmetric bounding box of the thermal ellipses in rotated frame around `anchor`.
+        float2 u_range, v_range;
+        fp.uv_bounds(anchor, axis_u, axis_v, u_range, v_range);
+        int min_iv = max(int(floor((v_range.x - 0.5 * spacing) / (SQRT3_HALF * spacing))), -12);
+        int max_iv = min(int(ceil((v_range.y + 0.5 * spacing) / (SQRT3_HALF * spacing))), 12);
+        int min_iu = max(int(floor((u_range.x - spacing) / spacing)) - 1, -14);
+        int max_iu = min(int(ceil((u_range.y + spacing) / spacing)) + 1, 14);
+        uint n_iv = uint(max(max_iv - min_iv + 1, 1));
+        uint n_iu = uint(max(max_iu - min_iu + 1, 1));
         uint total_hex = n_iv * n_iu;
 
-        // Two-pass priority: Pass 0 emits core columns (dom >= 0.38) up to 74% of body_budget
-        // so every thermal core is densely filled while reserving room for Pass 1's shoulders.
+        // Single-pass hex scan: emits core columns (`dom >= 0.38`) up to 74% of `body_budget`
+        // immediately while compacting shoulder cells (`0 < env_h` && `dom < 0.38`) into
+        // `scratch_buckets[]`, so Pass 1 only processes actual shoulder cells instead of
+        // re-evaluating the entire hex grid a second time.
         uint pass0_limit = min(body_first + max(uint(round(0.74 * float(body_budget))), 1u), columns_end);
+        uint shoulder_count = 0;
         for (uint pass = 0; pass < 2 && count < columns_end; pass++)
         {
             uint pass_limit = (pass == 0) ? pass0_limit : columns_end;
-            for (uint start = 0; start < total_hex && count < pass_limit; start += GROW_THREADS)
+            uint pass_items = (pass == 0) ? total_hex : shoulder_count;
+            for (uint start = 0; start < pass_items; start += GROW_THREADS)
             {
-                uint idx = start + lane;
+                if (pass == 1 && count >= pass_limit)
+                    break;
+                uint item = start + lane;
+                bool active_item = item < pass_items;
+                uint idx = (pass == 0) ? item : (active_item ? scratch_buckets[item] : total_hex);
                 uint col_spheres = 0;
                 uint col_id = 0;
                 float2 at = 0.0;
@@ -1523,11 +1689,12 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                 float3 summit_normal = float3(0.0, 1.0, 0.0);
                 float2 flank_out = 0.0;
                 float flank_from_y = FLOAT_MAX;
+                bool is_shoulder = false;
 
                 if (idx < total_hex)
                 {
-                    int iv = int(idx / n_iu) - max_iv;
-                    int iu = int(idx % n_iu) - max_iu;
+                    int iv = int(idx / n_iu) + min_iv;
+                    int iu = int(idx % n_iu) + min_iu;
                     col_id = uint(iu + 64) + 256u * uint(iv + 64);
                     // Hex lattice center in rotated basis.
                     float u_pos = (float(iu) + ((iv & 1) != 0 ? 0.5 : 0.0)) * spacing;
@@ -1545,9 +1712,11 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                     float dom = 0.0;
                     float margin = 0.06 * spacing;
                     float env_h = fp.envelope(at, margin, owner, dom);
-                    bool in_pass = (pass == 0) ? (dom >= 0.38) : (dom < 0.38);
+                    if (pass == 0 && env_h > 0.0 && dom < 0.38)
+                        is_shoulder = true;
+                    bool emit_now = env_h > 0.0 && ((pass == 0) ? (dom >= 0.38 && count < pass0_limit) : (dom < 0.38));
 
-                    if (env_h > 0.0 && in_pass)
+                    if (emit_now)
                     {
                         float4 th = fp.thermals[owner];
                         float half_width = min(th.z, th.w);
@@ -1574,8 +1743,11 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
 
                         if (top > top_base + r0 * 0.40)
                         {
-                            part = float4(body_part.x, 0.0, bench.sky_shape.z * scale * r0 / VARIED_TOWER_RADIUS, SPHERE_TOWER);
-                            spent = saturate(1.0 - (top - base_top) / max(height_span, 1e-4));
+                            float raw_spent = saturate(1.0 - (top - base_top) / max(height_span, 1e-4));
+                            float col_age = local_cloud_age(at, dom, stage, fp.thermals[0].xy, extent, w_ref, decay_dir, seed);
+                            spent = saturate(0.75 * col_age + 0.25 * raw_spent);
+                            float col_mix = body_part.x * lerp(1.35, 0.22, spent * spent);
+                            part = float4(col_mix, 0.0, bench.sky_shape.z * scale * r0 / VARIED_TOWER_RADIUS, SPHERE_TOWER);
                             // Factor 2 (gentle entrainment / erosion): subtle [-0.18, +0.10] range
                             // so plumes stay naturally proportioned without bulbous mushroom heads or
                             // skinny pyramids.
@@ -1601,6 +1773,15 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                     }
                 }
 
+                if (pass == 0)
+                {
+                    uint s_off = shoulder_count + WavePrefixCountBits(is_shoulder);
+                    uint s_add = WaveActiveCountBits(is_shoulder);
+                    if (is_shoulder && s_off < COARSE_SPHERE_BASE)
+                        scratch_buckets[s_off] = idx;
+                    shoulder_count = min(shoulder_count + s_add, COARSE_SPHERE_BASE);
+                }
+
                 uint slot_base = count + WavePrefixSum(col_spheres);
                 uint added = WaveActiveSum(col_spheres);
                 if (col_spheres > 0 && slot_base < pass_limit)
@@ -1610,6 +1791,8 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                 }
                 count = min(count + added, pass_limit);
             }
+            if (pass == 0)
+                GroupMemoryBarrierWithWaveSync();
         }
     }
 
@@ -1648,8 +1831,9 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                 : 2.0 * t_rad * hash_range(pcg4d(uint4(t_idx, seed, 31, 0)).x, turrets.z, turrets.w);
             t_top = surface + out_by;
             widening = bench.cumulus_turrets.y * hash_range(pcg4d(uint4(t_idx, seed, 31, 0)).y, 0.0, 2.0) * (t_top - foot_y) / max(t_rad, 1e-4);
-            t_part = float4(dilution * t_rad, 0.0, scale * t_rad / VARIED_TOWER_RADIUS, SPHERE_TOWER);
-            t_age = hash_unit(pcg4d(uint4(t_idx, seed, 31, 0)).z);
+            float t_local = local_cloud_age(foot_xz, d, stage, fp.thermals[0].xy, extent, w_ref, decay_dir, seed);
+            t_age = saturate(0.75 * t_local + 0.25 * hash_unit(pcg4d(uint4(t_idx, seed, 31, 0)).z));
+            t_part = float4(dilution * t_rad * lerp(1.35, 0.22, t_age * t_age), 0.0, scale * t_rad / VARIED_TOWER_RADIUS, SPHERE_TOWER);
             t_kind = t_idx == 0 ? TOWER_FIRST_TURRET : TOWER_TURRET;
             foot = float3(foot_xz.x, foot_y, foot_xz.y);
             col_spheres = count_column_spheres(seed, 60000u + t_idx, foot_y - t_rad, t_rad, t_top, widening, float4(0.0, 0.0, 0.0, TOWER_RISE));
@@ -1731,6 +1915,7 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                 grown[slot_base] = mid_s;
                 cloud_parents_target[first + slot_base] = NO_PARENT;
                 sphere_parts_target[first + slot_base] = float4(bench.cumulus_fractus.w * pow(bench.cumulus_shreds.y, hash_unit(hs2.y)), smoothing_f * radius, unit_f * radius, SPHERE_BASE);
+                sphere_towers_target[first + slot_base] = float4(0.0);
 
                 // Two tails stepping outward from middle (in registers, zero shared mem reads).
                 float2 tail_at[2] = { middle, middle };
@@ -1748,6 +1933,7 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                     grown[slot] = float4(tail_at[side].x, lift + ROW_HEIGHT * tr, tail_at[side].y, tr);
                     cloud_parents_target[first + slot] = NO_PARENT;
                     sphere_parts_target[first + slot] = float4(bench.cumulus_fractus.w, smoothing_f * tr, unit_f * tr, SPHERE_BASE);
+                    sphere_towers_target[first + slot] = float4(0.0);
                 }
             }
             count = min(count + added, full_limit);
@@ -1879,36 +2065,39 @@ uint grow_recipe_or_varied(uint lane, uint first, CloudRecord record, uint limit
     return count;
 }
 
-// Where `sphere`'s surface may lie, of the part `part`, a wave's lanes each probing a
-// point of it: the least and the most the coarsest scale of its cloud's billows moves
-// its surface, over points spread evenly on it, which every reading of that scale on
-// the sphere is then held to; and with what the finer scales may add either way. A
-// sphere small beside the scale's billows sees little of them, and so its band is
-// narrow.
-float2 sphere_band(CloudRecord cloud, float4 sphere, float4 part, uint probe)
+// 16-lane sub-warp min/max butterfly reduction (lanes 0..15 and 16..31 reduce independently).
+float2 subwave16_minmax(float val, uint lane)
 {
-    // A cumulus's spheres blend with their neighbours, which reaches out by the most
-    // of the blend, and its base's edge fades over its fringe: `part_reach`.
-    float reach = part_reach(part);
+    float lo = val;
+    float hi = val;
+    [unroll]
+    for (uint delta = 1; delta < 16; delta <<= 1)
+    {
+        lo = min(lo, WaveReadLaneAt(lo, lane ^ delta));
+        hi = max(hi, WaveReadLaneAt(hi, lane ^ delta));
+    }
+    return float2(lo, hi);
+}
+
+// Measures two spheres per 32-lane warp simultaneously (16 Fibonacci probes each) using
+// hoisted cloud-constant `rest_unit` / `wisp_unit` and LDS-staged part metadata.
+float2 sphere_band_16(CloudRecord cloud, float4 sphere, float part_unit, float reach, bool is_base, bool is_tower, float2 rest_unit, float wisp_unit, uint lane)
+{
     if (cloud.seed.z == 0)
         return float2(0.0, reach);
-    // In the sphere's billows' own units.
-    float deep = billow_deepening(part.z);
-    float shift = billow_shift(0, cloud.seed.x, (cloud.to_recipe(sphere.xyz) * cloud.place.w + sphere.w * fibonacci_direction(probe, GROW_THREADS)) / part.z, UNHELD, billow_scales.stretch.w, 0.0, deep).w;
-    float2 shifted = float2(WaveActiveMin(shift), WaveActiveMax(shift));
-    float2 rest = billow_reach(1, cloud.seed.z, billow_scales.stretch.w, deep);
-    float2 band = part.z * float2(shifted.x - rest.x, shifted.y + rest.y);
-    // A base's bottom moves by its wisps either way, and its upper flanks billow. A
-    // cumulus's tower's billows lean out less where it is aged, down to not at all,
-    // which moves its surface in by as much as the lean moved it out.
-    float wisp = part.w == SPHERE_BASE ? part.z * wisp_reach(0, cloud.seed.z, deep) : 0.0;
-    float unleaned = sky_cumulus() && part.w == SPHERE_TOWER ? billow_scales.stretch.w * part.z * wisp_reach(0, cloud.seed.z, deep) : 0.0;
+    float deep = billow_deepening(part_unit);
+    float shift = billow_shift(0, cloud.seed.x, (cloud.to_recipe(sphere.xyz) * cloud.place.w + sphere.w * fibonacci_direction(lane & 15u, 16u)) / part_unit, UNHELD, billow_scales.stretch.w, 0.0, deep).w;
+    float2 shifted = subwave16_minmax(shift, lane);
+    float2 rest = deep * rest_unit;
+    float2 band = part_unit * float2(shifted.x - rest.x, shifted.y + rest.y);
+    float wisp = is_base ? part_unit * deep * wisp_unit : 0.0;
+    float unleaned = is_tower ? billow_scales.stretch.w * part_unit * deep * wisp_unit : 0.0;
     return float2(min(band.x - unleaned, -wisp), max(band.y, wisp) + reach);
 }
 
 [shader("compute")]
 [numthreads(GROW_THREADS, 1, 1)]
-[require(spvGroupNonUniform, spvGroupNonUniformVote, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot)]
+[require(spvGroupNonUniform, spvGroupNonUniformVote, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot, spvGroupNonUniformShuffle)]
 void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
 {
     if (group.x >= pool.counts.x || cloud_grows_target[group.x] == 0)
@@ -1916,16 +2105,12 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
     CloudRecord record = cloud_records[group.x];
     uint first = CLOUD_SPHERES_MAX * group.x;
     bool cumulus = sky_cumulus();
-    uint full_limit = min(record.seed.y, cumulus ? CLOUD_SPHERES_MAX : RECIPE_SPHERES_MAX);
+    uint full_limit = min(record.seed.y, cumulus ? COARSE_SPHERE_BASE : RECIPE_SPHERES_MAX);
 
-    // Fast path for empty sky tiles: zero slots in 8 vectorized writes per lane and exit.
+    // Fast path for empty sky tiles: downstream readers guard on `cloud_sizes[cloud]`,
+    // so zeroing 10 KB of unused sphere/parent slots is unnecessary.
     if (full_limit == 0)
     {
-        for (uint k = lane; k < CLOUD_SPHERES_MAX; k += GROW_THREADS)
-        {
-            cloud_spheres_target[first + k] = float4(0.0);
-            cloud_parents_target[first + k] = NO_PARENT;
-        }
         if (lane == 0)
         {
             cloud_sizes_target[group.x] = 0;
@@ -1957,44 +2142,271 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
     count = WaveReadLaneFirst(count);
 
     // Parallel transform from recipe frame (`groupshared grown[]`) to bench frame
-    // (8 spheres per lane, single coalesced VRAM write!) + AABB reduction.
+    // + AABB reduction + LDS staging of `(wisp_attrs, part_unit, encoded_reach)` for `sphere_band_16`.
     float3 low = FLOAT_MAX;
     float3 high = -FLOAT_MAX;
-    for (uint k = lane; k < CLOUD_SPHERES_MAX; k += GROW_THREADS)
+    float cloud_stage = cumulus ? record.lifecycle() : 0.5;
+    for (uint k = lane; k < count; k += GROW_THREADS)
     {
-        float4 sphere = k < count ? grown[k] : float4(0.0);
+        float4 sphere = grown[k];
         float3 turned = float3(record.turn.x * sphere.x + record.turn.y * sphere.z, sphere.y, record.turn.x * sphere.z - record.turn.y * sphere.x);
         float4 placed = float4(record.place.xyz + record.place.w * turned, record.place.w * sphere.w);
         cloud_spheres_target[first + k] = placed;
         grown[k] = placed;
-        if (k >= count)
-        {
-            cloud_parents_target[first + k] = NO_PARENT;
-            continue;
-        }
         if (k < cloud_end)
         {
             low = min(low, placed.xyz - placed.w);
             high = max(high, placed.xyz + placed.w);
         }
-        if (cumulus && sphere_parts_target[first + k].w == SPHERE_TOWER)
+        float4 part = cumulus ? sphere_parts_target[first + k] : float4(0.0, 0.0, record.place.w, 0.0);
+        bool is_base = cumulus && part.w == SPHERE_BASE;
+        bool is_tower = cumulus && part.w == SPHERE_TOWER;
+        float reach = cumulus ? part_reach(part) : 0.0;
+        float encoded_reach = is_base ? (-1.0 - reach) : reach;
+        float4 tower_data = cumulus ? sphere_towers_target[first + k] : float4(0.0);
+        float wisp_stage = is_tower ? tower_data.z : cloud_stage;
+        cap_axis[k] = float4(sphere_wisp_attrs(sphere.xyz, k, record.seed.x, is_tower, wisp_stage), part.z, encoded_reach);
+        if (is_tower)
         {
-            float4 tower_data = sphere_towers_target[first + k];
             sphere_towers_target[first + k] = float4(record.place.y + record.place.w * tower_data.x, 1.0 / max(record.place.w * (tower_data.y - tower_data.x), 1e-5), tower_data.zw);
         }
     }
     low = WaveActiveMin(low);
     high = WaveActiveMax(high);
     GroupMemoryBarrierWithWaveSync();
-    for (uint k = 0; k < count; k++)
+
+    // Measure 2 spheres per warp simultaneously (16 Fibonacci probes each), staging bands
+    // in `cap_axis[k].zw` and flushing all `count` bands in coalesced 32-lane stores.
+    float2 rest_unit = billow_reach(1, record.seed.z, billow_scales.stretch.w, 1.0);
+    float wisp_unit = wisp_reach(0, record.seed.z, 1.0);
+    uint half_id = lane >> 4;
+    bool half_leader = (lane & 15u) == 0;
+    for (uint base = 0; base < count; base += 2)
     {
-        uint index = first + k;
-        float2 band = sphere_band(record, grown[k], cumulus ? sphere_parts_target[index] : float4(0.0, 0.0, record.place.w, 0.0), lane);
-        if (lane == 0)
-            sphere_bands_target[index] = band;
+        uint k = min(base + half_id, count - 1);
+        float4 meta = cap_axis[k];
+        bool is_base = meta.w < 0.0;
+        float reach = is_base ? (-meta.w - 1.0) : meta.w;
+        float2 band = sphere_band_16(record, grown[k], meta.z, reach, is_base, cumulus && !is_base, rest_unit, wisp_unit, lane);
+        if (half_leader && base + half_id < count)
+            cap_axis[base + half_id].zw = band;
     }
+    GroupMemoryBarrierWithWaveSync();
+    for (uint k = lane; k < count; k += GROW_THREADS)
+        sphere_bands_target[first + k] = float4(cap_axis[k].zw, cap_axis[k].xy);
+
+    // Build up to 64 tight coarse proxy spheres in slots [COARSE_SPHERE_BASE..CLOUD_SPHERES_MAX)
+    // for far coarse brick cascades (cascades >= 4, voxel >= 128 m, 32+ km away) using a
+    // 64-bucket LDS counting sort (~40 iterations/lane instead of 1,792).
+    uint coarse_count = 0;
+    if (cumulus && cloud_end > 0)
+    {
+        if (cloud_end <= COARSE_SPHERES_MAX)
+        {
+            // Small cloud: copy fine spheres 1:1 into the coarse proxy range.
+            coarse_count = cloud_end;
+            for (uint k = lane; k < coarse_count; k += GROW_THREADS)
+            {
+                uint src = first + k;
+                uint dst = first + COARSE_SPHERE_BASE + k;
+                cloud_spheres_target[dst] = grown[k];
+                cloud_parents_target[dst] = NO_PARENT;
+                sphere_parts_target[dst] = sphere_parts_target[src];
+                sphere_towers_target[dst] = sphere_towers_target[src];
+                sphere_bands_target[dst] = float4(cap_axis[k].zw, cap_axis[k].xy);
+            }
+        }
+        else
+        {
+            // Aspect-adaptive 64-cell grid over the cloud's bench AABB so cells stay roughly
+            // cubic and preserve irregular footprints & turret relief.
+            float3 ext = max(high - low, float3(1e-4));
+            uint3 grid = (ext.y > 0.65 * max(ext.x, ext.z)) ? uint3(4, 4, 4)
+                       : (ext.x >= ext.z) ? uint3(8, 2, 4) : uint3(4, 2, 8);
+            float3 inv_ext = float3(grid) / ext;
+
+            scratch_counts[lane] = 0;
+            scratch_counts[lane + 32] = 0;
+            GroupMemoryBarrierWithWaveSync();
+
+            // Bucket Pass 1: classify each fine sphere into 0..63 and count per cell.
+            for (uint k = lane; k < cloud_end; k += GROW_THREADS)
+            {
+                float4 s = grown[k];
+                uint3 cc = min(uint3(max(floor((s.xyz - low) * inv_ext), 0.0)), grid - 1);
+                uint cid = (cc.y * grid.z + cc.z) * grid.x + cc.x;
+                cap_axis[k].z = asfloat(cid);
+                InterlockedAdd(scratch_counts[cid], 1);
+            }
+            GroupMemoryBarrierWithWaveSync();
+
+            // Prefix sum over the 64 cell counts.
+            uint c0 = scratch_counts[lane];
+            uint p0 = WavePrefixSum(c0);
+            uint total0 = WaveActiveSum(c0);
+            scratch_starts[lane] = p0;
+            scratch_counts[lane] = p0;
+
+            uint c1 = scratch_counts[lane + 32];
+            uint p1 = total0 + WavePrefixSum(c1);
+            scratch_starts[lane + 32] = p1;
+            scratch_counts[lane + 32] = p1;
+            GroupMemoryBarrierWithWaveSync();
+
+            // Bucket Pass 2: scatter fine sphere indices into contiguous per-cell ranges.
+            for (uint k = lane; k < cloud_end; k += GROW_THREADS)
+            {
+                uint cid = asuint(cap_axis[k].z);
+                uint pos;
+                InterlockedAdd(scratch_counts[cid], 1, pos);
+                scratch_buckets[pos] = k;
+            }
+            GroupMemoryBarrierWithWaveSync();
+
+            // Bucket Pass 3: each cell loops ONLY over its own ~7 spheres.
+            for (uint pass = 0; pass < 2; pass++)
+            {
+                uint cell_id = pass * GROW_THREADS + lane;
+                uint b_start = scratch_starts[cell_id];
+                uint b_end = scratch_counts[cell_id];
+                uint member_count = b_end - b_start;
+
+                float3 sum_p = 0.0;
+                float sum_w = 0.0;
+                float sum_r = 0.0;
+                float3 min_b = FLOAT_MAX;
+                float3 max_b = -FLOAT_MAX;
+                float max_r = 0.0;
+                float sum_mix = 0.0;
+                float sum_unit = 0.0;
+                float sum_age = 0.0;
+                float base_w = 0.0;
+                float sum_wisp = 0.0;
+                float wisp_w = 0.0;
+                float best_tower_top = -FLOAT_MAX;
+                uint best_tower_idx = ~0u;
+
+                for (uint bi = b_start; bi < b_end; bi++)
+                {
+                    uint k = scratch_buckets[bi];
+                    float4 s = grown[k];
+                    float w = s.w * s.w * s.w;
+                    sum_p += w * s.xyz;
+                    sum_w += w;
+                    sum_r += w * s.w;
+                    min_b = min(min_b, s.xyz - s.w);
+                    max_b = max(max_b, s.xyz + s.w);
+                    max_r = max(max_r, s.w);
+                    float4 pt = sphere_parts_target[first + k];
+                    sum_mix += w * pt.x;
+                    sum_unit += w * pt.z;
+                    sum_age += w * sphere_towers_target[first + k].z;
+                    if (pt.w == SPHERE_BASE)
+                        base_w += w;
+                    else
+                    {
+                        float ws = cap_axis[k].x;
+                        if (ws >= 0.0)
+                        {
+                            sum_wisp += w * ws;
+                            wisp_w += w;
+                        }
+                        if (s.y + s.w > best_tower_top)
+                        {
+                            best_tower_top = s.y + s.w;
+                            best_tower_idx = k;
+                        }
+                    }
+                }
+
+                bool occupied = member_count > 0 && sum_w > 0.0;
+                float3 c = occupied ? (sum_p / sum_w) : float3(0.0);
+                float sum_d2 = 0.0;
+                float r_cover = max_r;
+                if (member_count > 1)
+                {
+                    for (uint bi = b_start; bi < b_end; bi++)
+                    {
+                        uint k = scratch_buckets[bi];
+                        float4 s = grown[k];
+                        float w = s.w * s.w * s.w;
+                        float3 d = s.xyz - c;
+                        sum_d2 += w * dot(d, d);
+                        r_cover = max(r_cover, length(d) + s.w);
+                    }
+                }
+
+                float r = max_r;
+                float4 c_part = float4(0.0);
+                float2 c_wisp = float2(-1.0, 0.0);
+                float4 c_tower = float4(0.0);
+                float c_enc_reach = 0.0;
+                if (occupied)
+                {
+                    float mean_r = sum_r / sum_w;
+                    float rms_d = sqrt(sum_d2 / sum_w);
+                    float3 half_ext = 0.5 * (max_b - min_b);
+                    // Tight volume-faithful radius from RMS spread + mean radius (never fills
+                    // the whole bounding-box diagonal), clamped by cell thickness so thin
+                    // shelves and multi-turret tops don't puff into meatballs.
+                    float r_spread = rms_d + 0.78 * mean_r;
+                    float r_thick = max(max(half_ext.y, min(half_ext.x, half_ext.z)) * 1.15, max_r);
+                    r = (member_count == 1) ? max_r : clamp(r_spread, max_r, min(r_cover, r_thick));
+                    // Keep proxy sphere inside the cell's vertical envelope [min_b.y, max_b.y].
+                    if (c.y + r > max_b.y)
+                        c.y = max_b.y - r;
+                    if (c.y - r < min_b.y)
+                        c.y = 0.5 * (min_b.y + max_b.y);
+                    bool is_base = base_w > 0.5 * sum_w;
+                    float mixing = sum_mix / sum_w;
+                    float unit = sum_unit / sum_w;
+                    float blend = is_base ? pool.droplets.z * r : 0.0;
+                    c_part = float4(mixing, blend, unit, is_base ? SPHERE_BASE : SPHERE_TOWER);
+                    float c_reach = part_reach(c_part);
+                    c_enc_reach = is_base ? (-1.0 - c_reach) : c_reach;
+                    c_wisp = is_base ? float2(-1.0, 0.0) : float2(wisp_w > 0.0 ? sum_wisp / wisp_w : -1.0, 0.5);
+                    if (!is_base && best_tower_idx != ~0u)
+                        c_tower = sphere_towers_target[first + best_tower_idx];
+                    c_tower.z = sum_age / sum_w;
+                }
+
+                uint pass_count = WaveActiveCountBits(occupied);
+                uint pass_prefix = WavePrefixCountBits(occupied);
+                if (occupied)
+                {
+                    uint c_slot = COARSE_SPHERE_BASE + coarse_count + pass_prefix;
+                    uint dst = first + c_slot;
+                    grown[c_slot] = float4(c, r);
+                    cap_axis[c_slot] = float4(c_wisp, c_part.z, c_enc_reach);
+                    cloud_spheres_target[dst] = float4(c, r);
+                    cloud_parents_target[dst] = NO_PARENT;
+                    sphere_parts_target[dst] = c_part;
+                    sphere_towers_target[dst] = c_tower;
+                }
+                coarse_count += pass_count;
+            }
+            GroupMemoryBarrierWithWaveSync();
+            for (uint base = 0; base < coarse_count; base += 2)
+            {
+                uint c_slot = COARSE_SPHERE_BASE + min(base + half_id, coarse_count - 1);
+                float4 meta = cap_axis[c_slot];
+                bool is_base = meta.w < 0.0;
+                float reach = is_base ? (-meta.w - 1.0) : meta.w;
+                float2 band = sphere_band_16(record, grown[c_slot], meta.z, reach, is_base, !is_base, rest_unit, wisp_unit, lane);
+                if (half_leader && base + half_id < coarse_count)
+                    cap_axis[COARSE_SPHERE_BASE + base + half_id].zw = band;
+            }
+            GroupMemoryBarrierWithWaveSync();
+            for (uint k = lane; k < coarse_count; k += GROW_THREADS)
+            {
+                uint c_slot = COARSE_SPHERE_BASE + k;
+                sphere_bands_target[first + c_slot] = float4(cap_axis[c_slot].zw, cap_axis[c_slot].xy);
+            }
+        }
+    }
+
     if (lane != 0)
         return;
-    cloud_sizes_target[group.x] = count;
+    cloud_sizes_target[group.x] = count | (coarse_count << 16);
     cloud_boxes_target[group.x] = count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);
 }
