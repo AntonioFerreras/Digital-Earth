@@ -51,6 +51,7 @@ const usage =
     \\                                 its multiple-scattering table), for accuracy studies
     \\  --no-clouds                    leave the cloud shell out of presets that have one
     \\  --clouds-only                  the clouds alone: no air and a black surface
+    \\  --no-ground                    omit Earth's ground surface (atmosphere continues below horizon)
     \\  --bench-view reference|approximation|split|error|coverage|preview|cascades
     \\                                 what the cloud_bench mode shows (default: the config's)
     \\  --out-graph <file>             also the cloud bench's sphere light's cells as the
@@ -137,6 +138,7 @@ const RenderArguments = struct {
     single_scattering: bool = false,
     no_clouds: bool = false,
     clouds_only: bool = false,
+    no_ground: bool = false,
     bench_view: ?render.scene.CloudBench.View = null,
 };
 
@@ -271,6 +273,8 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.render.no_clouds = true;
         } else if (std.mem.eql(u8, arg, "--clouds-only")) {
             arguments.render.clouds_only = true;
+        } else if (std.mem.eql(u8, arg, "--no-ground")) {
+            arguments.render.no_ground = true;
         } else if (std.mem.eql(u8, arg, "--texture-quality")) {
             arguments.texture_quality = try parseEnum(assets.EarthMaps.Quality, arg, try nextValue(args, &index));
         } else if (std.mem.eql(u8, arg, "--sampling")) {
@@ -493,6 +497,7 @@ fn renderImage(gpa: std.mem.Allocator, io: Io, arguments: Arguments) !void {
             return error.InvalidArguments;
         }
         renderer.cloud_bench = job_config.cloud_bench;
+        renderer.setEarthGround(job_config.earth_ground and !options.no_ground);
         renderer.restart();
         switch (renderer.mode) {
             .cloud_bench => |*mode| mode.bricks.forget(),
@@ -620,6 +625,7 @@ fn initOfflineRenderer(
         .cloud_scattering = config.cloud_scattering,
         .cloud_bench = config.cloud_bench,
         .clouds_only = config.clouds_only or arguments.render.clouds_only,
+        .earth_ground = config.earth_ground and !arguments.render.no_ground,
         .seed = arguments.seed,
         .texture_quality = config.texture_quality,
         .earth_map_cache = if (cache_dir) |dir| .{ .io = io, .dir = dir } else null,

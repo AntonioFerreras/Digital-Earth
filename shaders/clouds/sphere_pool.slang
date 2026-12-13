@@ -137,16 +137,62 @@ public float advection_reach()
     return sky_cumulus() ? CARRY_MOST * bench.advection.x + bench.advection_edges.y : 0.0;
 }
 
+// Smooth 3D value noise on a unit lattice for spatially clustered sphere attributes.
+float sphere_cluster_noise_3d(float3 p, uint seed)
+{
+    float3 cell = floor(p);
+    float3 f = p - cell;
+    f = f * f * (3.0 - 2.0 * f);
+    float c[8];
+    for (uint k = 0; k < 8; k++)
+    {
+        int3 corner = int3(cell) + int3(int(k & 1u), int((k >> 1u) & 1u), int((k >> 2u) & 1u));
+        uint h = pcg4d(uint4(uint(corner.x), uint(corner.y), uint(corner.z), seed ^ 0x9e3779b9u)).x;
+        c[k] = hash_unit(h);
+    }
+    float x00 = lerp(c[0], c[1], f.x);
+    float x10 = lerp(c[2], c[3], f.x);
+    float x01 = lerp(c[4], c[5], f.x);
+    float x11 = lerp(c[6], c[7], f.x);
+    return lerp(lerp(x00, x10, f.y), lerp(x01, x11, f.y), f.z);
+}
+
+// Fast rational approximation of the standard normal inverse CDF for p in (0, 1).
+float normal_quantile(float p)
+{
+    float q = clamp(p, 1e-4, 1.0 - 1e-4);
+    float s = q < 0.5 ? -1.0 : 1.0;
+    float r = q < 0.5 ? q : 1.0 - q;
+    float t = sqrt(-2.0 * log(r));
+    float z = t - (2.30753 + 0.27061 * t) / (1.0 + 0.99229 * t + 0.04481 * t * t);
+    return s * z;
+}
+
 // How much of a cumulus sky's wisps' push the pool's sphere `index` takes past its
-// billows, on its own: a tower's sphere drawn among `cumulus_density.z` of them as
-// much as it draws up to `cumulus_density.w`; any other none.
+// billows, on its own: spatially clustered across neighbouring spheres in the cloud's
+// recipe frame (evaporating/aging flank patches rather than uniform salt-and-pepper),
+// matching the requested share `cumulus_density.z` (default 25%).
 public float sphere_wisp(uint index)
 {
-    if (bench.cumulus_density.z <= 0.0 || sphere_parts[index].w != SPHERE_TOWER)
+    float share = bench.cumulus_density.z;
+    if (share <= 0.0 || sphere_parts[index].w != SPHERE_TOWER)
         return 0.0;
     uint cloud = index / CLOUD_SPHERES_MAX;
-    uint4 drawn = pcg4d(uint4(index - cloud * CLOUD_SPHERES_MAX, cloud_records[cloud].seed.x, 0, 0));
-    return hash_unit(drawn.z) < bench.cumulus_density.z ? bench.cumulus_density.w * hash_unit(drawn.w) : 0.0;
+    CloudRecord rec = cloud_records[cloud];
+    uint4 drawn = pcg4d(uint4(index - cloud * CLOUD_SPHERES_MAX, rec.seed.x, 0, 0));
+    if (share >= 1.0)
+        return bench.cumulus_density.w * hash_unit(drawn.w);
+    // Smooth 3D field in recipe space (~2.2 recipe-unit patches) blended with light
+    // per-sphere jitter so nearby spheres wisp together with organic edges.
+    float3 local = rec.to_recipe(cloud_spheres[index].xyz);
+    float field = sphere_cluster_noise_3d(local * 0.45, rec.seed.x);
+    float score = 0.82 * field + 0.18 * hash_unit(drawn.z);
+    // Exact std of 0.82 * smoothstep3D(U[0,1]) + 0.18 * U[0,1] is ~0.1602 around 0.5.
+    float threshold = 0.5 + 0.1602 * normal_quantile(1.0 - share);
+    if (score <= threshold)
+        return 0.0;
+    float edge_ramp = saturate((score - threshold) / 0.14);
+    return bench.cumulus_density.w * lerp(0.35, 1.0, edge_ramp) * lerp(0.65, 1.0, hash_unit(drawn.w));
 }
 
 // The band of the pool's sphere `index` widened by as far as the wisps push its edge in

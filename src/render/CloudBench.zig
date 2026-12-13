@@ -148,7 +148,7 @@ fn graphSettings(clouds_room: u32) SphereGraph.Settings {
 /// the spheres' lists 8,388,608 words, room for a cumulus sky's where each cascade
 /// lists the spheres under the cascade before as well, as it does where a frame
 /// fills one cascade.
-const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 6.4, .pool_side = 64, .pool_depth = 256, .list_words = 1 << 23 };
+const brick_settings: BrickMap.Settings = .{ .bricks = 128, .cascades = 7, .edge = 6.4, .pool_side = 64, .pool_depth = 256, .list_words = 16 << 20 };
 
 const network_bricks: LightNetwork.Bricks = .{ .bricks = brick_settings.bricks, .cascades = brick_settings.cascades, .pool_side = brick_settings.pool_side, .pool_depth = brick_settings.pool_depth };
 
@@ -339,8 +339,8 @@ fn sized(comptime Targets: type, device: gpu.Device, held: *?Targets, size: [2]u
     return &held.*.?;
 }
 
-/// The sky's light also depends on where it is taken.
-pub const LightKey = struct { sun_direction: [4]f32, media: [4]f32, centre: [4]f32 };
+/// The sky's light also depends on where it is taken and whether Earth's ground is present.
+pub const LightKey = struct { sun_direction: [4]f32, media: [4]f32, centre: [4]f32, no_ground: bool };
 
 /// The clouds the config names, as the sphere pool grows them where they are placed.
 const Clouds = struct {
@@ -393,11 +393,19 @@ const Clouds = struct {
 const Key = struct {
     frame: uniforms.FrameUniforms,
     media: [4]f32,
+    no_ground: bool,
     bench: uniforms.CloudBenchUniforms,
     clouds: Clouds,
 
     fn init(frame: *const Renderer.Frame, clouds: Clouds) Key {
-        var key: Key = .{ .frame = frame.uniforms, .media = frame.scene.media, .bench = frame.cloud_bench, .clouds = clouds };
+        const scene_flags: uniforms.SceneFlags = @bitCast(frame.scene.config[0]);
+        var key: Key = .{
+            .frame = frame.uniforms,
+            .media = frame.scene.media,
+            .no_ground = scene_flags.no_ground,
+            .bench = frame.cloud_bench,
+            .clouds = clouds,
+        };
         key.frame.frame[0] = 0;
         key.bench.options[0] = 0;
         key.bench.march = @splat(0);
@@ -628,7 +636,13 @@ pub fn record(
         mode.atmosphere_stale = false;
         mode.light_key = null;
     }
-    const light_key: LightKey = .{ .sun_direction = frame.uniforms.sun_direction, .media = frame.scene.media, .centre = bench.centre };
+    const scene_flags: uniforms.SceneFlags = @bitCast(frame.scene.config[0]);
+    const light_key: LightKey = .{
+        .sun_direction = frame.uniforms.sun_direction,
+        .media = frame.scene.media,
+        .centre = bench.centre,
+        .no_ground = scene_flags.no_ground,
+    };
     if (mode.light_key == null or !std.meta.eql(mode.light_key.?, light_key)) {
         try mode.dispatch(mode.air_bake, command_list, shared, &bench_frame, mode.air_bake.groups(.{ air_size[0], air_size[1], 1 }));
         const sky_groups = mode.sky_bake.groups(.{ sky_size[0], sky_size[1], 1 });

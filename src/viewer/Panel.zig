@@ -110,7 +110,7 @@ pub const ranges = struct {
     pub const bench_cumulus_fractus_stretch: Range = .{ .min = 0.5, .max = 2.5 };
     pub const bench_cumulus_fractus_lift: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_fractus_wisps: Range = .{ .min = 0.5, .max = 2 };
-    pub const bench_sky_cumulus_tile_m: Range = .{ .min = 1500, .max = 8000 };
+    pub const bench_sky_cumulus_tile_m: Range = .{ .min = 1000, .max = 8000 };
     pub const bench_cumulus_billow_size: Range = .{ .min = 0.2, .max = 1.5 };
     pub const bench_cumulus_dilution_radii: Range = .{ .min = 0.25, .max = 8 };
     pub const bench_cumulus_profile_drop_m: Range = .{ .min = 0, .max = 1000 };
@@ -299,6 +299,8 @@ fn drawEarth(config: *Config, networks: *InputList, renderer: *const Renderer, t
         _ = c.ImGui_Checkbox("clouds", &config.clouds);
         c.ImGui_SameLine();
         _ = c.ImGui_Checkbox("clouds only", &config.clouds_only);
+        c.ImGui_SameLine();
+        _ = c.ImGui_Checkbox("earth ground", &config.earth_ground);
         if (config.mode == .raymarch) {
             c.ImGui_SameLine();
             _ = c.ImGui_Checkbox("cloud shadow map", &config.cloud_shadow_map);
@@ -394,6 +396,7 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
     slider("motion cloud coverage", &bench.motion_cloud_coverage, ranges.bench_motion_cloud_coverage);
     _ = c.ImGui_Checkbox("sun", &bench.sun);
     _ = c.ImGui_Checkbox("sky", &bench.sky);
+    _ = c.ImGui_Checkbox("earth ground", &config.earth_ground);
     if (bench.sky) {
         _ = c.ImGui_Checkbox("aerial perspective", &bench.aerial_perspective);
         _ = c.ImGui_Checkbox("cloud shadows on air", &bench.air_cloud_shadows);
@@ -430,7 +433,11 @@ fn drawCloudBench(gpa: std.mem.Allocator, config: *Config, loaded: *const scene.
     slider("sky size power", &bench.sky_size_power, ranges.bench_sky_size_power);
     enumCombo(scene.CloudBench.SkyShapes, "sky shapes", &bench.sky_shapes);
     const cumulus = bench.sky_shapes == .cumulus;
-    if (cumulus) logSlider("sky cumulus tile m", &bench.sky_cumulus_tile_m, ranges.bench_sky_cumulus_tile_m);
+    if (cumulus) {
+        logSlider("sky cumulus tile m", &bench.sky_cumulus_tile_m, ranges.bench_sky_cumulus_tile_m);
+        _ = c.ImGui_Checkbox("sky clusters", &bench.sky_clusters);
+        _ = c.ImGui_Checkbox("sky cold pools", &bench.sky_cold_pools);
+    }
     section("billows", bench, loaded, &billows_fields);
     if (cumulus) {
         // A cumulus's spheres: where they stand, then how its density fills them.

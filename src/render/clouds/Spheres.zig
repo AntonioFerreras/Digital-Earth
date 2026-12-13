@@ -38,7 +38,7 @@ frames: u32,
 /// The clouds the pool has blocks for at most.
 pub const clouds_max = 96 * 96;
 /// CLOUD_SPHERES_MAX in shaders/clouds/cloud_record.slang.
-pub const cloud_spheres_max = 256;
+pub const cloud_spheres_max = 512;
 /// THREAD_ROW there.
 const thread_row = 1 << 16;
 

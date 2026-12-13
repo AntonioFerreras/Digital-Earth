@@ -185,10 +185,13 @@ public struct AirMarch
 };
 
 // How far the ray from `origin` along `dir` runs through the air: to the planet, or
-// out of the atmosphere; its start where it enters from above.
+// out of the atmosphere; its start where it enters from above. With SCENE_NO_GROUND,
+// rays below the horizon continue past sea level instead of stopping on a black planet.
 public float2 air_span(float3 origin, float3 dir)
 {
     float2 atmosphere = ray_sphere(origin, dir, ATMOSPHERE_RADIUS);
     float2 planet = ray_sphere(origin, dir, PLANET_RADIUS);
+    if ((scene.config.x & SCENE_NO_GROUND) != 0)
+        return float2(max(atmosphere.x, 0.0), planet.x > 0.0 ? min(atmosphere.y, planet.x + 250e3) : atmosphere.y);
     return float2(max(atmosphere.x, 0.0), planet.x > 0.0 ? planet.x : atmosphere.y);
 }

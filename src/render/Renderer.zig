@@ -94,6 +94,8 @@ cloud_scattering: scene.CloudScattering,
 cloud_bench: scene.CloudBench,
 /// On renders `scene.cloudsOnly` of the preset.
 clouds_only: bool,
+/// Off renders `scene.noGround` of the preset.
+earth_ground: bool,
 /// Off renders `scene.marchedCloudShadows` of the preset.
 cloud_shadow_map: bool,
 /// Renders `scene.withBounceLimit` of the preset.
@@ -232,6 +234,7 @@ pub const Options = struct {
     cloud_scattering: scene.CloudScattering = .{},
     cloud_bench: scene.CloudBench = .{},
     clouds_only: bool = false,
+    earth_ground: bool = true,
     cloud_shadow_map: bool = true,
     bounce_limit: u32 = scene.atmosphere.bounce_count_max,
     /// Keys the random numbers of frame i by i + seed, so renders seeded `n` samples
@@ -303,6 +306,7 @@ pub fn init(gpa: std.mem.Allocator, device: gpu.Device, luts: *const Luts, optio
         .cloud_scattering = options.cloud_scattering,
         .cloud_bench = options.cloud_bench,
         .clouds_only = options.clouds_only,
+        .earth_ground = options.earth_ground,
         .cloud_shadow_map = options.cloud_shadow_map,
         .bounce_limit = options.bounce_limit,
         .tiles = options.tiles and options.tile_files != null,
@@ -485,6 +489,12 @@ pub fn setCloudsOnly(renderer: *Renderer, clouds_only: bool) void {
     renderer.restart();
 }
 
+pub fn setEarthGround(renderer: *Renderer, earth_ground: bool) void {
+    if (renderer.earth_ground == earth_ground) return;
+    renderer.earth_ground = earth_ground;
+    renderer.restart();
+}
+
 pub fn setCloudShadowMap(renderer: *Renderer, cloud_shadow_map: bool) void {
     if (renderer.cloud_shadow_map == cloud_shadow_map) return;
     renderer.cloud_shadow_map = cloud_shadow_map;
@@ -510,6 +520,7 @@ fn sceneUniforms(renderer: *const Renderer) uniforms.SceneUniforms {
     result = scene.withWater(result, renderer.water);
     result = scene.withCloudScattering(result, renderer.cloud_scattering);
     if (renderer.clouds_only) result = scene.cloudsOnly(result);
+    if (!renderer.earth_ground) result = scene.noGround(result);
     if (!renderer.cloud_shadow_map) result = scene.marchedCloudShadows(result);
     result = scene.withBounceLimit(result, renderer.bounce_limit);
     if (renderer.tiles) result = scene.withTiles(result);

@@ -41,6 +41,8 @@ pub const Intent = struct {
     /// button is still down.
     sun_drag: [2]f64,
     sun_drag_held: bool,
+    /// Mouse-wheel zoom notches (positive = scroll up = zoom in).
+    zoom: f64,
     save_config: bool,
     load_config: bool,
     screenshot: bool,
@@ -75,6 +77,7 @@ pub fn map(controls: Controls, input: Window.Input, editing: bool) Intent {
         },
         .sun_drag = if (editing) .{ 0, 0 } else input.right_drag,
         .sun_drag_held = !editing and input.right_held,
+        .zoom = input.wheel,
         .save_config = pressed.isSet(controls.save_config),
         .load_config = pressed.isSet(controls.load_config),
         .screenshot = pressed.isSet(controls.screenshot),

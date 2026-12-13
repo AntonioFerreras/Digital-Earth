@@ -28,7 +28,8 @@ pub const SceneFlags = packed struct(u32) {
     roughness_texture: bool = false,
     clouds_only: bool = false,
     march_cloud_shadows: bool = false,
-    _: u16 = 0,
+    no_ground: bool = false,
+    _: u15 = 0,
 };
 
 pub const SceneUniforms = extern struct {
@@ -73,7 +74,11 @@ pub const CloudBenchFlags = packed struct(u32) {
     /// Read by the host alone: a sky's clouds grow their spheres in
     /// `1 << spheres_rounds_log2` rounds (clouds/Spheres.zig).
     spheres_rounds_log2: u3 = 0,
-    _: u3 = 0,
+    /// Neyman-Scott convective parent clusters in cumulus placement.
+    sky_clusters: bool = false,
+    /// Sparse random-radius cold pools and gust-front collision arcs in cumulus placement.
+    sky_cold_pools: bool = false,
+    _: u1 = 0,
 };
 
 pub const CloudBenchUniforms = extern struct {

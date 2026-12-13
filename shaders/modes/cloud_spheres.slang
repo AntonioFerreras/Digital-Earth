@@ -62,8 +62,9 @@ static const uint NO_GROUP = 0xffffffff;
 // 3 less the root of 5: the golden angle over pi.
 static const float GOLDEN_TURN = 0.7639320225002103;
 // Max radial jitter of a hex-lattice pulse centre, as a share of lattice spacing S.
-// Provable pairwise separation between any two pulse axes: >= (1 - 2 * HEX_JITTER) * S = 0.52 * S.
-static const float HEX_JITTER = 0.24;
+// Provable pairwise separation between any two pulse axes: >= (1 - 2 * HEX_JITTER) * S = 0.64 * S,
+// and worst-case neighbour distance <= (1 + 2 * HEX_JITTER) * S = 1.36 * S.
+static const float HEX_JITTER = 0.18;
 static const float SQRT3_HALF = 0.8660254037844386;
 
 // Direction `index` of `count` spread evenly over the sphere by a Fibonacci spiral
@@ -105,19 +106,221 @@ static const float VARIED_TOWER_RADIUS = 0.5 * (VARIED_TOWER_RADII.x + VARIED_TO
 static const float ROW_DEPTH = (1.0 - ROW_HEIGHT) * ROW_RADII.y + ROW_DIP;
 static const float ROW_TOP = (1.0 + ROW_HEIGHT) * ROW_RADII.y + ROW_DIP;
 
-// The cover's patches at `tile` of the sky's grid, from 0 in a gap to 1 in a patch's
-// middle: values drawn at the points of a lattice `width` tiles apart, blended
-// smoothly between them.
-float cover_patch(float2 tile, float width, uint seed)
+// Smooth 2D value noise on a unit lattice, channel `ch`.
+float value_noise_2d(float2 at, uint ch, uint seed)
 {
-    float2 at = tile / width;
     float2 cell = floor(at);
     float2 within = at - cell;
     within = within * within * (3.0 - 2.0 * within);
     float corners[4];
     for (uint k = 0; k < 4; k++)
-        corners[k] = hash_unit(pcg4d(uint4(uint2(int2(cell) + int2(k & 1, k >> 1)), 2, seed)).x);
+        corners[k] = hash_unit(pcg4d(uint4(uint2(int2(cell) + int2(k & 1, k >> 1)), ch, seed)).x);
     return lerp(lerp(corners[0], corners[1], within.x), lerp(corners[2], corners[3], within.x), within.y);
+}
+
+// The cover's patches at `tile` of the sky's grid, from 0 in a gap to 1 in a patch's
+// middle: values drawn at the points of a lattice `width` tiles apart, blended
+// smoothly between them.
+float cover_patch(float2 tile, float width, uint seed)
+{
+    return value_noise_2d(tile / width, 2, seed);
+}
+
+// Unit-length 2D pseudo-random gradient at integer lattice corner `cell`.
+float2 hash_grad2(int2 cell, uint ch, uint seed)
+{
+    float ang = hash_unit(pcg4d(uint4(uint2(cell), ch, seed)).x) * 2.0 * PI;
+    return float2(cos(ang), sin(ang));
+}
+
+// Smooth quintic 2D gradient noise, approximately zero-mean and unit-variance.
+float grad_noise_2d(float2 p, uint ch, uint seed)
+{
+    int2 i = int2(floor(p));
+    float2 f = p - float2(i);
+    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float n00 = dot(hash_grad2(i + int2(0, 0), ch, seed), f - float2(0.0, 0.0));
+    float n10 = dot(hash_grad2(i + int2(1, 0), ch, seed), f - float2(1.0, 0.0));
+    float n01 = dot(hash_grad2(i + int2(0, 1), ch, seed), f - float2(0.0, 1.0));
+    float n11 = dot(hash_grad2(i + int2(1, 1), ch, seed), f - float2(1.0, 1.0));
+    return lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y) * 3.0;
+}
+
+struct MesoField
+{
+    float fill;       // [0, 1] Organized cloud occurrence share before coverage blending
+    float size_drive; // Signed drive [-0.35, 0.85] tilting the broken power-law width
+    float guide;      // Smooth scalar field for uphill pull
+};
+
+// Neyman-Scott convective parent cluster intensity at `tile_pos` (true Poisson 0..3
+// parent hubs per coarse cell with skewed cluster spreads and mild wind-aligned stretch).
+float neyman_scott_intensity(float2 tile_pos, float w, uint seed)
+{
+    float cell = w * 1.15;
+    float wind_ang = hash_unit(pcg4d(uint4(0, 0, 99, seed)).x) * PI;
+    float2 p_cell = tile_pos / cell;
+    int2 base_c = int2(floor(p_cell));
+    float intensity = 0.0;
+
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 c = base_c + int2(dx, dy);
+            float u_cnt = hash_unit(pcg4d(uint4(uint2(c), 30, seed)).x);
+            uint n_parents = u_cnt < 0.35 ? 0u : (u_cnt < 0.72 ? 1u : (u_cnt < 0.91 ? 2u : 3u));
+            for (uint k = 0; k < n_parents; k++)
+            {
+                uint4 h0 = pcg4d(uint4(uint2(c), 40 + 2 * k, seed));
+                uint4 h1 = pcg4d(uint4(uint2(c), 41 + 2 * k, seed));
+                float2 center = float2(c) + float2(h0.xy) / 4294967296.0;
+                float u_sig = hash_unit(h0.z);
+                float sigma = lerp(0.18, 0.56, u_sig * u_sig);
+                float amp = lerp(0.60, 1.35, hash_unit(h0.w));
+                float theta = wind_ang + (hash_unit(h1.x) - 0.5) * 1.4;
+                float aspect = lerp(1.0, 2.0, hash_unit(h1.y));
+                float ct = cos(theta);
+                float st = sin(theta);
+                float2 d = p_cell - center;
+                float2 dr = float2((ct * d.x - st * d.y) / aspect, st * d.x + ct * d.y);
+                float r2 = dot(dr, dr) / max(sigma * sigma, 1e-4);
+                intensity += amp * exp(-0.5 * r2);
+            }
+        }
+    }
+    return intensity;
+}
+
+// Sparse random-radius cold pools (Haerter et al. 2019, Nissen & Haerter 2021):
+// true-Poisson cold-pool events with 3.5x radius spread whose interiors suppress clouds
+// while expanding gust-front rims and two-pool collisions lift new cumulus arcs.
+void sparse_cold_pools(float2 tile_pos, float w, uint seed, out float interior_survive, out float rim_sum, out float collision)
+{
+    float cp_cell = w * 1.9;
+    float2 warp = float2(
+        grad_noise_2d(tile_pos / (w * 1.6), 10, seed),
+        grad_noise_2d(tile_pos / (w * 1.6), 11, seed)
+    ) * (w * 0.22);
+    float2 wp = (tile_pos + warp) / cp_cell;
+
+    int2 base_c = int2(floor(wp));
+    interior_survive = 1.0;
+    rim_sum = 0.0;
+    float rim_sq = 0.0;
+
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 c = base_c + int2(dx, dy);
+            float u_cnt = hash_unit(pcg4d(uint4(uint2(c), 50, seed)).x);
+            uint n_pools = u_cnt < 0.48 ? 0u : (u_cnt < 0.86 ? 1u : 2u);
+            for (uint k = 0; k < n_pools; k++)
+            {
+                uint4 h = pcg4d(uint4(uint2(c), 60 + k, seed));
+                float2 center = float2(c) + float2(h.xy) / 4294967296.0;
+                float rad = lerp(0.22, 0.78, hash_unit(h.z));
+                float str = lerp(0.58, 1.00, hash_unit(h.w));
+
+                float u = length(wp - center) / rad;
+                if (u < 1.75)
+                {
+                    float clear_k = (1.0 - smoothstep(0.52, 0.92, u)) * str;
+                    interior_survive *= (1.0 - 0.88 * clear_k);
+
+                    float rim_k = exp(-pow((u - 1.0) / 0.24, 2.0)) * str;
+                    rim_sum += rim_k;
+                    rim_sq += rim_k * rim_k;
+                }
+            }
+        }
+    }
+    collision = sqrt(max(0.0, rim_sum * rim_sum - rim_sq));
+}
+
+// 5-octave Kolmogorov (k^-5/3, H = 1/3) mildly sheared turbulent moisture field.
+float kolmogorov_moisture(float2 tile_pos, float w, uint seed)
+{
+    float l0 = w * 3.6;
+    float ang = hash_unit(pcg4d(uint4(0, 0, 99, seed)).x) * PI;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float2 rot = float2(ca * tile_pos.x - sa * tile_pos.y, sa * tile_pos.x + ca * tile_pos.y);
+    float2 aniso = float2(rot.x / 1.35, rot.y);
+    float2 warp = float2(
+        grad_noise_2d(aniso / (l0 * 0.75), 10, seed),
+        grad_noise_2d(aniso / (l0 * 0.75), 11, seed)
+    ) * (l0 * 0.14);
+    float2 q = (aniso + warp) / l0;
+
+    static const float amps[5] = { 1.0, 0.7937, 0.6300, 0.5000, 0.3400 };
+    float sum = 0.0;
+    float var_sum = 0.0;
+    float freq = 1.0;
+    for (uint o = 0; o < 5; o++)
+    {
+        float a = amps[o];
+        sum += a * grad_noise_2d(q * freq, 20 + o, seed);
+        var_sum += a * a;
+        freq *= 2.0;
+    }
+    return sum / sqrt(var_sum);
+}
+
+// Cumulus mesoscale spatial organization controlled by the viewer checkboxes:
+// - sky_clusters: Neyman-Scott convective parent clusters
+// - sky_cold_pools: sparse random-radius cold pools & colliding gust-front arcs
+// - both: Neyman-Scott clusters modulated by sparse cold pools
+// - neither: thresholded Kolmogorov (k^-5/3) turbulent moisture field
+MesoField mesoscale_field(float2 tile_pos, float width, float base_cover, uint seed)
+{
+    float w = max(width, 1.0);
+    bool use_clusters = (bench.options.z & CLOUD_BENCH_SKY_CLUSTERS) != 0;
+    bool use_cold_pools = (bench.options.z & CLOUD_BENCH_SKY_COLD_POOLS) != 0;
+
+    MesoField m;
+    if (use_clusters && !use_cold_pools)
+    {
+        float intensity = neyman_scott_intensity(tile_pos, w, seed);
+        m.fill = saturate(base_cover * 0.05 + (1.0 - exp(-intensity * (1.20 * base_cover + 0.30))));
+        m.size_drive = clamp(0.62 * (intensity - 0.50), -0.35, 0.82);
+        m.guide = log(1.0 + intensity);
+        return m;
+    }
+
+    if (use_cold_pools)
+    {
+        float interior_survive, rim_sum, collision;
+        sparse_cold_pools(tile_pos, w, seed, interior_survive, rim_sum, collision);
+        if (use_clusters)
+        {
+            float ns = neyman_scott_intensity(tile_pos, w, seed);
+            float activity = ns * interior_survive + 0.68 * rim_sum + 0.62 * collision;
+            m.fill = saturate(base_cover * 0.05 + (1.0 - exp(-max(activity - 0.08, 0.0) * (1.15 * base_cover + 0.30))));
+            m.size_drive = clamp(0.58 * (activity - 0.52) + 0.22 * collision, -0.35, 0.82);
+            m.guide = log(1.0 + activity);
+            return m;
+        }
+        float bg_n = 0.65 * grad_noise_2d(tile_pos / (w * 2.8), 20, seed)
+                   + 0.35 * grad_noise_2d(tile_pos / (w * 1.2), 21, seed);
+        float base_bg = clamp(0.45 + 0.28 * bg_n, 0.08, 0.95);
+        float activity = base_bg * interior_survive + 0.82 * rim_sum + 0.72 * collision;
+        m.fill = saturate(base_cover * 0.06 + (1.0 - exp(-max(activity - 0.14, 0.0) * (1.25 * base_cover + 0.35))));
+        m.size_drive = clamp(0.58 * (activity - 0.52) + 0.25 * collision, -0.35, 0.82);
+        m.guide = log(1.0 + activity);
+        return m;
+    }
+
+    float g = kolmogorov_moisture(tile_pos, w, seed);
+    float s0 = lerp(0.95, -0.58, saturate(base_cover));
+    float excess = g - s0;
+    float active = smoothstep(-0.45, 0.55, excess);
+    float deep = smoothstep(0.20, 1.35, excess);
+    m.fill = lerp(base_cover * 0.06, saturate(base_cover * 1.55), active);
+    m.size_drive = clamp(0.48 * excess + 0.14 * deep - 0.05, -0.35, 0.80);
+    m.guide = g;
+    return m;
 }
 
 // A size between `sizes.x` and `sizes.y` for `unit` of [0, 1), so that the sizes of
@@ -129,6 +332,88 @@ float drawn_size(float3 sizes, float unit)
     if (abs(power) < 1e-3)
         return sizes.x * pow(sizes.y / sizes.x, unit);
     return pow(lerp(pow(sizes.x, power), pow(sizes.y, power), unit), 1.0 / power);
+}
+
+// Continuous broken (double) power law on [w_min, w_max] with a scale break at w_break
+// (Neggers et al. 2003, Benner & Curry 1998, Mieslinger et al. 2019): shallow slope
+// -beta1 below the break, steepening to -beta2 above it so giant clouds stay rare.
+float broken_power_law(float w_min, float w_break, float w_max, float beta1, float beta2, float unit)
+{
+    if (w_break <= w_min || w_break >= w_max)
+        return drawn_size(float3(w_min, w_max, beta1), unit);
+    float a0 = w_min / w_break;
+    float a1 = w_max / w_break;
+    float p1 = 1.0 - beta1;
+    float p2 = 1.0 - beta2;
+    float i1 = abs(p1) < 1e-3 ? log(1.0 / a0) : (1.0 - pow(a0, p1)) / p1;
+    float i2 = abs(p2) < 1e-3 ? log(a1) : (pow(a1, p2) - 1.0) / p2;
+    float split = i1 / max(i1 + i2, 1e-6);
+    if (unit < split)
+        return drawn_size(float3(w_min, w_break, beta1), unit / max(split, 1e-6));
+    return drawn_size(float3(w_break, w_max, beta2), (unit - split) / max(1.0 - split, 1e-6));
+}
+
+// Scale break of fair-weather cumulus in bench units (1200 m; Neggers et al. 2003: 700-1250 m).
+static const float CUMULUS_SCALE_BREAK = 120.0;
+// Steepening of the power-law exponent above the scale break (1.7 -> 3.05; Benner & Curry 1998: ~3.1).
+static const float CUMULUS_POST_BREAK_STEEPEN = 1.35;
+
+struct CumulusProposal
+{
+    bool holds;
+    float2 pos_tiles;
+    float width;
+    uint priority;
+    float moat_draw;
+    uint4 hash;
+    uint4 drawn_class;
+};
+
+// Deterministic per-tile cumulus proposal: multi-scale mesoscale density, patch-correlated
+// broken power-law width, and uphill cluster attraction that breaks the uniform tile grid.
+CumulusProposal propose_cumulus(int2 tile, float2 widths)
+{
+    CumulusProposal p;
+    uint seed = pool.counts.y;
+    p.hash = pcg4d(uint4(uint2(tile), 0, seed));
+    uint4 drawn = pcg4d(uint4(uint2(tile), 1, seed));
+    p.drawn_class = pcg4d(uint4(uint2(tile), 4, seed));
+    p.priority = drawn.z;
+    p.moat_draw = hash_unit(drawn.w);
+
+    float2 p0 = float2(tile) + float2(p.hash.xy) / 4294967296.0;
+    float base_cover = saturate(pool.cover.x);
+    MesoField mf = mesoscale_field(p0, pool.cover.z, base_cover, seed);
+    float meso = mf.guide;
+    float contrast = saturate(pool.cover.y / 1.5);
+
+    float share = lerp(base_cover, mf.fill, contrast);
+    p.holds = hash_unit(drawn.x) < share;
+
+    float u_size = pow(max(hash_unit(p.drawn_class.x), 1e-6), exp(-2.05 * mf.size_drive * contrast));
+    float beta1 = pool.sizes.z;
+    float beta2 = beta1 + CUMULUS_POST_BREAK_STEEPEN;
+    p.width = broken_power_law(widths.x, CUMULUS_SCALE_BREAK, widths.y, beta1, beta2, u_size);
+
+    // Gentle uphill pull along the spatial guide field so active bands pack into cohesive
+    // banks and chains without collapsing broad cloudy regions into thin skeletons.
+    p.pos_tiles = p0;
+    if (p.holds && contrast > 1e-3)
+    {
+        float eps = 0.35;
+        float mx = mesoscale_field(p0 + float2(eps, 0.0), pool.cover.z, base_cover, seed).guide;
+        float my = mesoscale_field(p0 + float2(0.0, eps), pool.cover.z, base_cover, seed).guide;
+        float2 grad = float2(mx - meso, my - meso) / eps;
+        float glen = length(grad);
+        if (glen > 1e-4)
+        {
+            float size_t = saturate((p.width - 90.0) / 130.0);
+            float pull_max = lerp(0.55, 0.25, size_t);
+            float pull = min(pull_max, glen * 1.4) * contrast;
+            p.pos_tiles += (grad / glen) * pull;
+        }
+    }
+    return p;
 }
 
 // A thread to a tile of the sky's square about the camera: the tiles lie on a grid
@@ -148,29 +433,56 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float2 camera = to_bench(frame.camera_position.xyz).xz;
     int2 tile = sky_tile(camera) - int(side / 2) + int2(thread.x % side, thread.x / side);
     uint block = sky_block(tile);
-    uint4 hash = pcg4d(uint4(uint2(tile), 0, pool.counts.y));
-    uint4 drawn = pcg4d(uint4(uint2(tile), 1, pool.counts.y));
-    float2 at = (float2(tile) + float2(hash.xy) / 4294967296.0) * edge + pool.drift.xy;
-    float turn = float(hash.z) / 4294967296.0 * 2.0 * PI;
     float planet = PLANET_RADIUS / bench.origin.w;
-    float size = drawn_size(pool.sizes.xyz, hash_unit(drawn.y));
-    float share = saturate(pool.cover.x + pool.cover.y * (2.0 * cover_patch(float2(tile) + 0.5, pool.cover.z, pool.counts.y) - 1.0));
-    bool holds = hash_unit(drawn.x) < share;
-    CloudRecord record;
-    float scale = pool.sky.z * size;
-    float curve = dot(at, at) / (2.0 * planet);
-    // A cumulus's recipe origin is its base, where the rows of the recipe's own lie
-    // lowest; the planet's curve over a cloud is a few metres.
     bool cumulus = sky_cumulus();
+    uint4 hash;
+    float2 at;
+    float size;
+    bool holds;
+    float scale;
     float4 shape = float4(pool.cover.w, 0.0, 0.0, 0.0);
+
     if (cumulus)
     {
-        uint4 drawn_class = pcg4d(uint4(uint2(tile), 4, pool.counts.y));
         uint classes_drawn = uint(pool.footprint.z);
         float2 widths = pool.classes[0].xy;
         for (uint k = 1; k < classes_drawn; k++)
             widths = float2(min(widths.x, pool.classes[3 * k].x), max(widths.y, pool.classes[3 * k].y));
-        float width = drawn_size(float3(widths, pool.sizes.z), hash_unit(drawn_class.x));
+        CumulusProposal self = propose_cumulus(tile, widths);
+        hash = self.hash;
+        holds = self.holds;
+        at = self.pos_tiles * edge + pool.drift.xy;
+
+        // Minimal dead-center anti-stacking over the 5x5 tile neighbourhood: prevents two
+        // updraft cores from coinciding while allowing neighbours along convergence ridges
+        // to overlap their flanks, chain, and merge (short-range pair correlation g(r) > 1).
+        if (holds)
+        {
+            for (int dy = -2; dy <= 2 && holds; dy++)
+            {
+                for (int dx = -2; dx <= 2; dx++)
+                {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    CumulusProposal other = propose_cumulus(tile + int2(dx, dy), widths);
+                    if (!other.holds)
+                        continue;
+                    if (!(other.width > self.width || (other.width == self.width && other.priority > self.priority)))
+                        continue;
+                    float dist = length(self.pos_tiles - other.pos_tiles) * edge;
+                    float keep_out = (self.width > 80.0 && other.width > 80.0)
+                        ? 0.28 * (self.width + other.width)
+                        : 0.20 * (self.width + other.width);
+                    if (dist < keep_out)
+                    {
+                        holds = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        float width = self.width;
         uint holding[CUMULUS_CLASSES];
         uint held = 0;
         for (uint k = 0; k < classes_drawn; k++)
@@ -178,17 +490,31 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
             if (width >= pool.classes[3 * k].x && width <= pool.classes[3 * k].y)
                 holding[held++] = k;
         }
-        uint kind = holding[min(uint(hash_unit(drawn_class.y) * float(held)), held - 1)];
+        uint kind = holding[min(uint(hash_unit(self.drawn_class.y) * float(held)), held - 1)];
         float4 turrets = pool.classes[3 * kind + 2];
-        float turret_width = min(lerp(turrets.x, turrets.y, hash_unit(drawn_class.z)), width);
+        float turret_width = min(lerp(turrets.x, turrets.y, hash_unit(self.drawn_class.z)), width);
         scale = 0.5 * width / RECIPE_HALF_WIDTH;
         size = scale / pool.sky.z;
         float2 depths = pool.classes[3 * kind].zw;
         float2 per_width = pool.classes[3 * kind + 1].xy;
         float shallowest = 1.0 - bench.cumulus_domes.z;
-        float depth = bench.cumulus_sides.w * clamp(width * lerp(shallowest * per_width.x, per_width.y, hash_unit(drawn_class.w)), shallowest * depths.x, depths.y);
+        float depth = bench.cumulus_sides.w * clamp(width * lerp(shallowest * per_width.x, per_width.y, hash_unit(self.drawn_class.w)), shallowest * depths.x, depths.y);
         shape = float4(pool.cover.w, float(kind), depth, turret_width);
     }
+    else
+    {
+        hash = pcg4d(uint4(uint2(tile), 0, pool.counts.y));
+        uint4 drawn = pcg4d(uint4(uint2(tile), 1, pool.counts.y));
+        at = (float2(tile) + float2(hash.xy) / 4294967296.0) * edge + pool.drift.xy;
+        size = drawn_size(pool.sizes.xyz, hash_unit(drawn.y));
+        float share = saturate(pool.cover.x + pool.cover.y * (2.0 * cover_patch(float2(tile) + 0.5, pool.cover.z, pool.counts.y) - 1.0));
+        holds = hash_unit(drawn.x) < share;
+        scale = pool.sky.z * size;
+    }
+
+    float turn = float(hash.z) / 4294967296.0 * 2.0 * PI;
+    float curve = dot(at, at) / (2.0 * planet);
+    CloudRecord record;
     record.place = float4(at.x, pool.sky.y + ROW_DEPTH * ((cumulus ? 0.0 : scale) - pool.sky.z) - curve, at.y, scale);
     if (cumulus)
     {
@@ -249,7 +575,8 @@ static const float RECIPE_HALF_WIDTH = 0.5 * ROW_APART * float(ROWS - 1) + VARIE
 
 // A cumulus's footprint: the thermals that merged into its base, each an ellipse,
 // its middle in xy and its half extents in zw, the largest first.
-static const uint THERMALS_MAX = 8;
+static const uint THERMALS_MAX = 10;
+static const uint BITES_MAX = 2;
 static const uint FRACTUS_SPHERES = 5;
 static const float FRACTUS_SHRINK = 0.5;
 static const float FRACTUS_WANDER = 0.6;
@@ -262,7 +589,9 @@ float thermal_dome(float2 across, float2 apex)
     float along = dot(apex, from);
     float span = dot(from, from);
     float out_r = span > 0.0 ? span / (sqrt(along * along + span * (1.0 - dot(apex, apex))) - along) : 0.0;
-    return pow(saturate(1.0 - out_r * out_r), bench.cumulus_domes.y);
+    // Shift exponent past 1.0 so the analytical dome slope stays finite at the rim
+    // instead of forming vertical-walled ellipsoids on compact mediocris.
+    return pow(saturate(1.0 - out_r * out_r), bench.cumulus_domes.y + 0.38);
 }
 
 struct Footprint
@@ -270,46 +599,39 @@ struct Footprint
     float4 thermals[THERMALS_MAX];
     float rises[THERMALS_MAX];
     float2 apexes[THERMALS_MAX];
+    // Concave entrainment bay cutouts on the outer flank: xy = centre, z = radius, w = active.
+    float4 bites[BITES_MAX];
     float tallest;
     uint count;
+    uint bite_count;
 
-    // The runs along x the thermals cover at `z`, each `shrink` short of its
-    // thermal's rim, merged where they overlap, in order; how many.
-    uint runs(float z, float shrink, out float2 merged[THERMALS_MAX])
+    // Smooth bite factor in [0, 1]: 0 inside a carved concave bay, ramping smoothly to 1
+    // over a transition rim so bays taper organically instead of cutting vertical cliffs.
+    float bite_mask(float2 p)
     {
-        uint found = 0;
-        for (uint k = 0; k < count; k++)
+        float mask = 1.0;
+        for (uint b = 0; b < bite_count; b++)
         {
-            float4 thermal = thermals[k];
-            float across = (z - thermal.y) / thermal.w;
-            float half_run = (thermal.z - shrink) * sqrt(saturate(1.0 - across * across));
-            if (half_run <= 0.0)
-                continue;
-            uint at = found++;
-            for (; at > 0 && merged[at - 1].x > thermal.x - half_run; at--)
-                merged[at] = merged[at - 1];
-            merged[at] = float2(thermal.x - half_run, thermal.x + half_run);
+            float4 bite = bites[b];
+            float d = distance(p, bite.xy);
+            float t = saturate((d - bite.z) / max(0.38 * bite.z, 1e-4));
+            mask = min(mask, t * t * (3.0 - 2.0 * t));
         }
-        uint kept = 0;
-        for (uint k = 0; k < found; k++)
-        {
-            if (kept > 0 && merged[k].x <= merged[kept - 1].y)
-                merged[kept - 1].y = max(merged[kept - 1].y, merged[k].y);
-            else
-                merged[kept++] = merged[k];
-        }
-        return kept;
+        return mask;
     }
 
-    // Whether 2D point `p` lies inside any thermal ellipse shrunk by `shrink`.
+    // Whether 2D point `p` lies inside any thermal ellipse shrunk by `shrink` and outside bays.
     bool inside_shrunk(float2 p, float shrink)
     {
+        for (uint b = 0; b < bite_count; b++)
+        {
+            if (distance(p, bites[b].xy) < bites[b].z)
+                return false;
+        }
         for (uint k = 0; k < count; k++)
         {
             float4 thermal = thermals[k];
-            float2 half_ext = thermal.zw - shrink;
-            if (half_ext.x <= 0.0 || half_ext.y <= 0.0)
-                continue;
+            float2 half_ext = max(thermal.zw - shrink, 0.22 * thermal.zw);
             float2 rel = (p - thermal.xy) / half_ext;
             if (dot(rel, rel) <= 1.0)
                 return true;
@@ -317,10 +639,17 @@ struct Footprint
         return false;
     }
 
-    // Analytical merged dome height in [0, 1] at 2D point `p` (0 outside all thermals),
-    // plus the owning thermal index `owner` and its normalized `dome_val`.
+    // Analytical merged dome height in [0, 1] at 2D point `p` (0 outside all thermals or
+    // inside a carved bay), plus the owning thermal index `owner` and normalized `dome_val`.
     float envelope(float2 p, float margin, out uint owner, out float dome_val)
     {
+        float bmask = bite_mask(p);
+        if (bmask <= 0.0)
+        {
+            owner = 0;
+            dome_val = 0.0;
+            return 0.0;
+        }
         float best = 0.0;
         owner = 0;
         dome_val = 0.0;
@@ -341,7 +670,8 @@ struct Footprint
                 dome_val = d;
             }
         }
-        return best;
+        dome_val *= bmask;
+        return best * bmask;
     }
 
     // Analytical downhill direction (-grad envelope) at `p`, reusing already-computed `h0`.
@@ -369,21 +699,39 @@ struct Footprint
     }
 };
 
-// Build a cumulus's merged thermal footprint using stateless hashes.
+// Build an irregular, branching 2D cumulus footprint using stateless hashes.
+// Avoids global X-stretching into smooth ovals or ruler-straight bars by mixing natural
+// 2D branching archetypes (irregular island clusters, L/Y/crescent forks, ragged multi-lobe
+// patches, and occasional wind-sheared streaks) plus concave flank entrainment bays.
 Footprint build_footprint(uint seed, inout float2 extent)
 {
     Footprint fp;
-    uint most = clamp(uint(round(bench.cumulus_updrafts.x)), 1, THERMALS_MAX);
-    uint least = (most + 1) / 2;
+    fp.bite_count = 0;
+    for (uint b = 0; b < BITES_MAX; b++)
+        fp.bites[b] = float4(0.0);
+
+    uint most_cfg = clamp(uint(round(bench.cumulus_updrafts.x)), 1, THERMALS_MAX);
+    uint most = clamp(max(most_cfg + 3, 6), 1, THERMALS_MAX);
+    uint least = min(max(4u, (most + 1) / 2), most);
     uint4 h0 = pcg4d(uint4(0, seed, 1, 0));
     fp.count = least + (h0.x % (most - least + 1));
-    float spacing = hash_range(h0.y, bench.cumulus_footprints.w, bench.cumulus_updrafts.y);
+
+    // Archetype: 0 = irregular island cluster (35%), 1 = bent L/Y/crescent fork (35%),
+    // 2 = loose multi-lobe archipelago (20%), 3 = elongated wind-sheared streak (10%).
+    float arch_u = hash_unit(h0.z);
+    uint archetype = arch_u < 0.35 ? 0u : (arch_u < 0.70 ? 1u : (arch_u < 0.90 ? 2u : 3u));
+
+    float base_spacing = hash_range(h0.y, bench.cumulus_footprints.w, bench.cumulus_updrafts.y);
+    float spacing = archetype == 2u ? lerp(base_spacing, 0.72, 0.55) : lerp(base_spacing, 0.42, 0.35);
+
+    // Balanced-yet-varied thermal shares so 4-8 lobes actively shape the silhouette.
+    float evenness = max(bench.cumulus_footprints.z, 0.38);
     float shares[THERMALS_MAX];
     float total = 0.0;
     for (uint k = 0; k < fp.count; k++)
     {
         uint4 hk = pcg4d(uint4(k, seed, 2, 0));
-        shares[k] = lerp(-log(max(1.0 - hash_unit(hk.x), 1e-6)), 1.0, bench.cumulus_footprints.z);
+        shares[k] = lerp(-log(max(1.0 - hash_unit(hk.x), 1e-6)), 1.0, evenness);
         total += shares[k];
     }
     for (uint k = 1; k < fp.count; k++)
@@ -395,80 +743,191 @@ Footprint build_footprint(uint seed, inout float2 extent)
             shares[k] = first;
         }
     }
+
     float2 low = FLOAT_MAX;
     float2 high = -FLOAT_MAX;
+    float main_dir = hash_range(h0.w, 0.0, 2.0 * PI);
+    float branch_dir = main_dir + (hash_unit(pcg4d(uint4(1, seed, 1, 0)).x) < 0.5 ? 1.0 : -1.0) * hash_range(pcg4d(uint4(1, seed, 1, 0)).y, 1.05, 2.05);
+
     for (uint k = 0; k < fp.count; k++)
     {
         float radius = sqrt(shares[k] / total);
+        // Mild independent per-thermal eccentricity (never globally aligned cigars).
+        uint4 he = pcg4d(uint4(k, seed, 6, 0));
+        float ecc = lerp(0.84, 1.18, hash_unit(he.x));
+        float2 rad = float2(radius * ecc, radius / ecc);
         float2 middle = 0.0;
         if (k > 0)
         {
             uint4 hk = pcg4d(uint4(k, seed, 3, 0));
-            bool chained = hash_unit(hk.x) < bench.cumulus_footprints.x;
-            uint earlier = hk.y % k;
-            float4 on = fp.thermals[chained ? k - 1 : earlier];
-            float turn = hash_range(hk.z, 0.0, 2.0 * PI);
-            middle = on.xy + (on.z + spacing * radius) * float2(cos(turn), sin(turn));
+            // Pick parent thermal according to archetype.
+            uint parent_idx = 0;
+            if (archetype == 0u)
+                parent_idx = (hash_unit(hk.x) < 0.30) ? (k - 1) : (hk.y % k);
+            else if (archetype == 1u)
+                parent_idx = (k == 1 || k == 3) ? 0u : (hash_unit(hk.x) < 0.55 ? (k - 1) : (hk.y % k));
+            else if (archetype == 2u)
+                parent_idx = (hash_unit(hk.x) < 0.45) ? (k - 1) : (hk.y % k);
+            else
+                parent_idx = (hash_unit(hk.x) < 0.72) ? (k - 1) : (hk.y % k);
+
+            float4 on = fp.thermals[parent_idx];
+            float on_r = 0.5 * (on.z + on.w);
+
+            // Evaluate 4 candidate attachment angles and pick the one that branches out
+            // cleanly without collapsing back onto existing thermals.
+            float best_score = -1e9;
+            float2 best_mid = on.xy;
+            for (uint c = 0; c < 4; c++)
+            {
+                uint4 hc = pcg4d(uint4(k * 4 + c, seed, 31, 0));
+                float turn;
+                if (archetype == 1u)
+                {
+                    // Fork into two main arms (L / Y / crescent) with natural bend.
+                    float arm = ((k & 1u) == 0u) ? branch_dir : main_dir;
+                    turn = arm + hash_range(hc.x, -0.85, 0.85);
+                }
+                else if (archetype == 3u)
+                {
+                    // Gentle meandering streak (only 10% of clouds).
+                    turn = main_dir + hash_range(hc.x, -0.55, 0.55);
+                }
+                else
+                {
+                    turn = hash_range(hc.x, 0.0, 2.0 * PI);
+                }
+                float local_sp = spacing * lerp(0.85, 1.15, hash_unit(hc.y));
+                float2 cand = on.xy + (on_r * 0.78 + local_sp * radius) * float2(cos(turn), sin(turn));
+                float min_clear = 1e9;
+                for (uint j = 0; j < k; j++)
+                {
+                    if (j == parent_idx)
+                        continue;
+                    float jr = 0.5 * (fp.thermals[j].z + fp.thermals[j].w);
+                    min_clear = min(min_clear, distance(cand, fp.thermals[j].xy) - (jr + radius));
+                }
+                float score = (k == 1) ? hash_unit(hc.z) : min_clear + 0.15 * hash_unit(hc.z);
+                if (score > best_score)
+                {
+                    best_score = score;
+                    best_mid = cand;
+                }
+            }
+            middle = best_mid;
         }
-        fp.thermals[k] = float4(middle, radius, radius);
-        low = min(low, middle - radius);
-        high = max(high, middle + radius);
+        fp.thermals[k] = float4(middle, rad.x, rad.y);
+        low = min(low, middle - rad);
+        high = max(high, middle + rad);
     }
+
+    // Rotate longest bounding axis to X, then scale UNIFORMLY so thermals never stretch into
+    // smooth aligned ellipses or artificial straight sausages.
     bool across = high.y - low.y > high.x - low.x;
     float2 middle = across ? 0.5 * (low + high).yx : 0.5 * (low + high);
     float2 spread = across ? 0.5 * (high - low).yx : 0.5 * (high - low);
-    float lying = extent.y * spread.x / max(spread.y, 1e-4);
-    extent.x = min(max(lerp(lying, extent.x, bench.cumulus_footprints.y), lying), extent.y * max(bench.cumulus_updrafts.w, pool.footprint.x));
-    float2 stretch = extent / max(spread, 1e-4);
+    float aspect = clamp(spread.x / max(spread.y, 1e-4), 1.0, max(bench.cumulus_updrafts.w, pool.footprint.x));
+    // Preserve natural area: scale uniformly so geometric mean radius matches extent.y.
+    float target_y = extent.y;
+    float target_x = target_y * aspect;
+    extent = float2(target_x, target_y);
+    float uniform_s = target_y / max(spread.y, 1e-4);
+    float2 stretch = float2(min(uniform_s, target_x / max(spread.x, 1e-4)), uniform_s);
+
     fp.tallest = 0.0;
     for (uint k = 0; k < fp.count; k++)
     {
         float4 th = fp.thermals[k];
-        fp.thermals[k] = float4(((across ? th.yx : th.xy) - middle) * stretch, th.zw * stretch);
+        float2 pos = ((across ? th.yx : th.xy) - middle) * stretch;
+        float2 r = (across ? th.wz : th.zw) * stretch;
+        fp.thermals[k] = float4(pos, r.x, r.y);
     }
+    // Assign dramatic, realistic convective height hierarchy across the cloud's thermals:
+    // 1-2 dominant towering peaks (0.70..1.0), medium secondary shoulders (0.38..0.68),
+    // and wide low bumpy aprons/shelves (0.16..0.40) so mediocris have true multi-level
+    // relief instead of a uniform dome.
     for (uint k = 0; k < fp.count; k++)
     {
         float4 th = fp.thermals[k];
         uint4 drawn = pcg4d(uint4(k, seed, 4, 0));
-        fp.rises[k] = sqrt(th.z * th.w / max(fp.thermals[0].z * fp.thermals[0].w, 1e-6)) * (1.0 - bench.cumulus_updrafts.z * hash_unit(drawn.x));
+        float area_ratio = sqrt(th.z * th.w / max(fp.thermals[0].z * fp.thermals[0].w, 1e-6));
+        float base_rise = area_ratio * (1.0 - bench.cumulus_updrafts.z * hash_unit(drawn.x));
+        // Keep thermal 0 as the dominant peak, let thermal 1 optionally form a secondary peak,
+        // and step outer lobes down more steeply into lower shoulders and ragged aprons.
+        float tier = (k == 0) ? 1.0 : (k == 1 ? lerp(0.50, 0.96, hash_unit(drawn.w)) : lerp(0.18, 0.68, pow(hash_unit(drawn.w), 1.45)));
+        fp.rises[k] = (k == 0) ? max(base_rise, 0.85) : min(base_rise, tier);
         fp.tallest = max(fp.tallest, fp.rises[k]);
         float turn = 2.0 * PI * hash_unit(drawn.z);
         fp.apexes[k] = bench.cumulus_domes.x * sqrt(hash_unit(drawn.y)) * float2(cos(turn), sin(turn));
     }
+
+    // Carve 1-2 smooth concave entrainment bays along the outer flank of larger footprints
+    // (never touching thermal 0's core) so perimeters read as jagged C/kidney/island shapes.
+    if (fp.count >= 4)
+    {
+        uint4 hb = pcg4d(uint4(0, seed, 32, 0));
+        uint want_bites = (hash_unit(hb.x) < 0.72) ? ((hash_unit(hb.y) < 0.40) ? 2u : 1u) : 0u;
+        float4 core = fp.thermals[0];
+        float core_r = 0.5 * (core.z + core.w);
+        for (uint b = 0; b < want_bites && fp.bite_count < BITES_MAX; b++)
+        {
+            uint4 hbi = pcg4d(uint4(b, seed, 33, 0));
+            float ang = hash_range(hbi.x, 0.0, 2.0 * PI);
+            float2 dir = float2(cos(ang), sin(ang));
+            float rim = fp.rim_along(dir);
+            float br = lerp(0.28, 0.52, hash_unit(hbi.y)) * extent.y;
+            float2 bpos = dir * (rim + 0.15 * br);
+            if (distance(bpos, core.xy) > 0.75 * core_r + br)
+            {
+                fp.bites[fp.bite_count++] = float4(bpos, br, 1.0);
+            }
+        }
+    }
     return fp;
 }
 
-// Compute how many spheres a column will emit (exact, register-only, no memory writes).
-uint count_column_spheres(float bottom, float width, float top, float swell, float4 sway)
+// Thermal radius at normalized height `way` in [0, 1] using two clean physical factors:
+// (1) characteristic parcel radius `r0` (similarly scaled across the cloud, no giant beachballs),
+// (2) gentle entrainment/erosion `swell` in [-0.18, +0.10] (no bulbous mushroom heads or
+//     skinny pyramids), plus mild +/-8% turbulent puff variation.
+float column_radius_at(float r0, float swell, float way, float turb)
 {
-    float of_width = 1.0 / (1.0 + sway.z);
-    float radius = of_width * width;
+    return r0 * (1.0 + swell * (swell < 0.0 ? way * way : way)) * turb;
+}
+
+// Compute how many spheres a meandering thermal plume will emit (exact, register-only).
+uint count_column_spheres(uint seed, uint col_id, float bottom, float width, float top, float swell, float4 sway)
+{
+    float r0 = width / (1.0 + sway.z);
+    float radius = column_radius_at(r0, swell, 0.0, 1.0);
     float first_y = bottom + radius;
     float y = first_y;
     uint added = 0;
     for (uint k = 0; k < COLUMN_SPHERES_MAX; k++)
     {
-        float rise = radius * sway.w;
+        float rise = max(radius * sway.w, 0.04);
         float way = saturate((y + rise - first_y) / max(top - first_y, 1e-5));
-        float next = of_width * width * (1.0 + swell * (swell < 0.0 ? way * way : way));
-        bool last = y + rise + next >= top || k + 1 == COLUMN_SPHERES_MAX;
+        float turb = lerp(0.92, 1.08, hash_unit(pcg4d(uint4(col_id * 16u + k + 1, seed, 74, 0)).x));
+        float next_r = column_radius_at(r0, swell, way, turb);
+        bool last = y + rise + next_r >= top || k + 1 == COLUMN_SPHERES_MAX;
         added++;
         if (last)
             break;
         y += rise;
-        radius = next;
+        radius = next_r;
     }
     return added;
 }
 
-// Emit a single column's spheres directly into slots [start .. start + limit_n - 1],
-// tagging summit and exposed outer-flank spheres with analytical cap axes so later
-// lobe passes need zero overlap checks.
+// Emit a single meandering thermal plume directly into slots [start .. start + limit_n - 1]:
+// traces a curving 3D random-walk spine with clean entrainment/erosion radius scaling,
+// tagging summit and exposed flank/elbow spheres for asymmetric cauliflower lobes.
 void emit_column(
     uint first,
     uint start,
     uint limit_n,
     uint seed,
+    uint col_id,
     float3 foot,
     float width,
     float top,
@@ -483,44 +942,70 @@ void emit_column(
 {
     float bottom = foot.y - width;
     float4 tower_data = float4(bottom, top, age, kind);
-    float of_width = 1.0 / (1.0 + sway.z);
-    float radius = of_width * width;
+    float r0 = width / (1.0 + sway.z);
+    uint4 hs = pcg4d(uint4(col_id, seed, 73, 0));
+    float radius = column_radius_at(r0, swell, 0.0, 1.0);
     float first_y = bottom + radius;
     float3 at = float3(foot.x, first_y, foot.z);
-    float turn = 2.0 * PI * hash_unit(pcg4d(uint4(start, seed, 7, 0)).x);
     bool has_flank = dot(flank_out_dir, flank_out_dir) > 0.25;
+
+    // Initial curving plume tilt: combines downwind shear, gentle outward lean, and random azimuth.
+    float init_ang = hash_range(hs.z, 0.0, 2.0 * PI);
+    float init_mag = lerp(0.12, 0.42, hash_unit(hs.w)) * max(sway.z, 0.25);
+    float2 bend = sway.xy + (has_flank ? 0.16 * flank_out_dir : float2(0.0)) + init_mag * float2(cos(init_ang), sin(init_ang));
+    float turn = 2.0 * PI * hash_unit(pcg4d(uint4(col_id, seed, 7, 0)).x);
 
     for (uint k = 0; k < limit_n && k < COLUMN_SPHERES_MAX; k++)
     {
-        float rise = radius * sway.w;
+        float rise = max(radius * sway.w, 0.04);
+        float cur_way = saturate((at.y - first_y) / max(top - first_y, 1e-5));
         float way = saturate((at.y + rise - first_y) / max(top - first_y, 1e-5));
-        float next = of_width * width * (1.0 + swell * (swell < 0.0 ? way * way : way));
-        bool last = (at.y + rise + next >= top) || (k + 1 == COLUMN_SPHERES_MAX) || (k + 1 == limit_n);
+        uint4 hk = pcg4d(uint4(col_id * 16u + k + 1, seed, 74, 0));
+        float turb = lerp(0.92, 1.08, hash_unit(hk.x));
+        float next_r = column_radius_at(r0, swell, way, turb);
+        bool last = (at.y + rise + next_r >= top) || (k + 1 == COLUMN_SPHERES_MAX) || (k + 1 == limit_n);
         if (last)
             at.y = max(top - radius, first_y);
-        float4 sphere = float4(at + sway.z * radius * float3(cos(turn), 0.0, sin(turn)), radius);
+
+        // Local puff jitter around the curving spine (anchored near foot, freer higher up).
+        float jitter_amp = sway.z * lerp(0.25, 0.72, cur_way) * radius;
+        float4 sphere = float4(at + jitter_amp * float3(cos(turn), 0.0, sin(turn)), radius);
         uint slot = start + k;
         grown[slot] = sphere;
         cloud_parents_target[first + slot] = NO_PARENT;
         sphere_parts_target[first + slot] = part;
         sphere_towers_target[first + slot] = tower_data;
 
-        // Analytical cap tagging (zero overlap checks!):
-        // - Summit sphere: upper dome cap aligned with analytical cloud surface normal
-        // - Exposed outer flank sphere: horizontal outward arc (provably clears k-1 and k+1)
-        // - Interior column sphere: buried, grows 0 lobes
+        // Analytical cap tagging:
+        // - Summit sphere: tilted along the plume's meandering tip so crown lobes break up any dome cap
+        // - Upper/mid flank or protruding meander elbow: horizontal outward arc for side cauliflower puffs
+        float2 bend_dir = length(bend) > 0.05 ? normalize(bend) : (has_flank ? flank_out_dir : float2(cos(turn), sin(turn)));
         if (last)
-            cap_axis[slot] = float4(summit_normal, 1.05);
-        else if (has_flank && sphere.y + 0.30 * radius > flank_exposed_from_y)
-            cap_axis[slot] = float4(flank_out_dir.x, 0.0, flank_out_dir.y, -0.62);
+        {
+            float3 tip_axis = normalize(summit_normal + 0.50 * float3(bend.x, 0.0, bend.y));
+            cap_axis[slot] = float4(tip_axis, 1.15);
+        }
+        else if ((has_flank && sphere.y + 0.35 * radius > flank_exposed_from_y) || (k >= 1 && cur_way > 0.42))
+        {
+            float2 out_dir = has_flank ? normalize(lerp(flank_out_dir, bend_dir, 0.45)) : bend_dir;
+            cap_axis[slot] = float4(out_dir.x, 0.0, out_dir.y, -0.80);
+        }
         else
             cap_axis[slot] = float4(0.0);
 
         if (last)
             break;
-        at += rise * float3(sway.x, 1.0, sway.y);
-        radius = next;
-        turn += PI * GOLDEN_TURN;
+        // Correlated 3D meander: smoothly curves the rising thermal plume instead of a straight pole.
+        float step_ang = hash_range(hk.y, 0.0, 2.0 * PI);
+        float step_kick = lerp(0.18, 0.52, hash_unit(hk.z)) * max(sway.z, 0.25);
+        bend = bend * 0.72 + step_kick * float2(cos(step_ang), sin(step_ang));
+        float bend_len = length(bend);
+        if (bend_len > 0.76)
+            bend *= 0.76 / bend_len;
+        float bend_ramp = lerp(0.30, 1.0, way);
+        at += rise * float3(bend.x * bend_ramp, 1.0, bend.y * bend_ramp);
+        radius = next_r;
+        turn += PI * GOLDEN_TURN + hash_range(hk.w, -0.45, 0.45);
     }
 }
 
@@ -587,6 +1072,7 @@ uint grow_lobe_generation(
     uint2 parents,
     uint count,
     uint gen_limit,
+    uint canon_budget,
     float scale,
     float2 radius_range,
     bool is_cumulus,
@@ -595,7 +1081,7 @@ uint grow_lobe_generation(
     if (parents.y == 0 || count >= gen_limit)
         return count;
 
-    uint budget = gen_limit - count;
+    uint budget = max(canon_budget, 1u);
 
     // Pass 1: total desired lobes across all parents in this generation (32 lanes parallel).
     uint total_wanted = 0;
@@ -659,7 +1145,10 @@ uint grow_lobe_generation(
                 float r_child = is_cumulus
                     ? parent_s.w * pow(share, hash_range(h_child.z, radius_range.x, radius_range.y))
                     : hash_range(h_child.z, radius_range.x, radius_range.y);
-                float4 lobe_s = float4(parent_s.xyz + ATTACHMENT * parent_s.w * dir, r_child);
+                // Embed cumulus lobes deeper into their parent (0.64..0.88) so they reshape
+                // spherical caps into organic irregular cauliflower crowns instead of floating marbles.
+                float attach = is_cumulus ? lerp(0.64, 0.88, hash_unit(h_child.w)) : ATTACHMENT;
+                float4 lobe_s = float4(parent_s.xyz + attach * parent_s.w * dir, r_child);
                 uint slot = slot_base + j;
                 grown[slot] = lobe_s;
                 cloud_parents_target[first + slot] = p_idx;
@@ -802,14 +1291,17 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float turret_width = record.shape.w;
     float2 downwind = record.turn.xy;
 
-    // Reserve slots at the end for detached fractus shreds.
+    // Reserve slots at the end for detached fractus shreds using a FIXED canonical count
+    // (independent of camera-distance LOD `full_limit`), so base spheres, body columns,
+    // and primary lobes NEVER shift position as the camera moves between cascades!
     float widest_class = 0.0;
     for (uint k = 0; k < uint(pool.footprint.z); k++)
         widest_class = max(widest_class, pool.classes[3 * k].y);
     float drawn_shreds = hash_unit(pcg4d(uint4(0, seed, 5, 0)).x);
     uint shreds = uint(bench.cumulus_fractus.x * 2.0 * RECIPE_HALF_WIDTH * scale / max(widest_class, 1e-4) * drawn_shreds + hash_unit(pcg4d(uint4(1, seed, 5, 0)).x));
-    uint kept = shreds * FRACTUS_SPHERES * full_limit / CLOUD_SPHERES_MAX;
-    uint limit = full_limit - min(kept, full_limit);
+    uint kept_canon = min(shreds * FRACTUS_SPHERES, 32u);
+    uint canon_limit = CLOUD_SPHERES_MAX - min(kept_canon, CLOUD_SPHERES_MAX);
+    uint limit = full_limit - min(kept_canon, full_limit);
 
     // 1. Build merged thermal footprint (<= 8 ellipses, register-only).
     float4 counts = pool.classes[3 * kind + 1];
@@ -818,34 +1310,42 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float2 extent = RECIPE_HALF_WIDTH * float2(length_ratio, 1.0);
     Footprint fp = build_footprint(seed, extent);
 
-    // 2. Solve base sphere size `flat` and emit base spheres in parallel on a bounded-jitter
-    //    staggered lattice (provably non-overlapping, zero serial row stepping).
-    float flat_wanted = min(depth / ROW_TOP, bench.cumulus_shape.x * hash_unit(pcg4d(uint4(0, seed, 3, 0)).x));
-    float base_room = max(bench.cumulus_columns.z * float(limit), 1.0);
-    float flat_most = min(0.5 * min(fp.thermals[0].z, fp.thermals[0].w) / VARIED_ROW_RADIUS, 1.0);
-    float flat = max(flat_most, 0.15);
-    float2 runs[THERMALS_MAX];
-    uint rows = ROWS;
-    for (uint fits = 0; fits <= BASE_FITS; fits++)
+    // Estimate merged footprint area and characteristic thermal half-width once for base & body.
+    float area_est = 0.0;
+    float w_sum = 0.0;
+    for (uint k = 0; k < fp.count; k++)
     {
-        rows = max(1u, 1u + uint(round(2.0 * max(extent.y - flat * VARIED_ROW_RADIUS, 0.0) / max(ROW_APART * flat, 1e-4))));
-        if (fits == BASE_FITS)
-            break;
-        float row_spheres_lane = 0.0;
-        for (uint r = lane; r < rows; r += GROW_THREADS)
-        {
-            uint run_count = fp.runs(ROW_APART * flat * (float(r) - 0.5 * float(rows - 1)), flat * VARIED_ROW_RADIUS, runs);
-            for (uint k = 0; k < run_count; k++)
-                row_spheres_lane += (runs[k].y - runs[k].x) / (0.5 * (ROW_STEPS.x + ROW_STEPS.y) * VARIED_ROW_RADIUS * flat) + 0.5;
-        }
-        float row_spheres = WaveActiveSum(row_spheres_lane);
-        flat = min(max(flat_wanted, flat * sqrt(max(row_spheres, 1.0) / base_room)), flat_most);
+        float a = PI * fp.thermals[k].z * fp.thermals[k].w;
+        area_est += a;
+        w_sum += a * min(fp.thermals[k].z, fp.thermals[k].w);
     }
+    float w_ref = w_sum / max(area_est, 1e-4);
+    float foot_area = min(area_est * 0.72, 3.2 * extent.x * extent.y);
 
-    float dx = 0.5 * (ROW_STEPS.x + ROW_STEPS.y) * VARIED_ROW_RADIUS * flat;
-    float dz = ROW_APART * flat;
-    uint cols = max(1u, 1u + uint(ceil(2.0 * extent.x / max(dx, 1e-4))));
-    uint grid_cells = rows * cols;
+    // 2. Emit gap-free, row-free base spheres on a randomly rotated hexagonal lattice.
+    //    Radii overlap solidly across the interior while tapering smoothly toward the rim
+    //    and sitting low near y = 0 so bases stay slim and feathered (no burger patty)
+    //    without bloating underground brick lists.
+    // Compute base layout purely from `canon_limit` (camera-independent!) and cap to <= 80
+    // spheres so ~280 slots remain for densely packed, smaller meandering body pulses.
+    float base_room = min(max(bench.cumulus_columns.z * float(canon_limit) * 0.65, 1.0), 80.0);
+    float base_spacing = max(sqrt(foot_area / max(SQRT3_HALF * base_room * 0.80, 1.0)), 0.16);
+    float flat = min(base_spacing * 0.48, max(depth / (1.8 * ROW_TOP), 0.10));
+
+    float base_rot = hash_range(pcg4d(uint4(3, seed, 8, 0)).x, 0.0, PI / 3.0);
+    float bcr = cos(base_rot);
+    float bsr = sin(base_rot);
+    float2 b_u = float2(bcr, bsr);
+    float2 b_v = float2(-bsr, bcr);
+    float2 b_anchor = fp.thermals[0].xy;
+    float2 b_span = abs(b_anchor) + extent;
+    float b_half_u = abs(bcr) * b_span.x + abs(bsr) * b_span.y + base_spacing;
+    float b_half_v = abs(bsr) * b_span.x + abs(bcr) * b_span.y + base_spacing;
+    int b_max_iv = min(int(ceil(b_half_v / (SQRT3_HALF * base_spacing))), 9);
+    int b_max_iu = min(int(ceil(b_half_u / base_spacing)) + 1, 11);
+    uint b_niv = uint(2 * b_max_iv + 1);
+    uint b_niu = uint(2 * b_max_iu + 1);
+    uint grid_cells = b_niv * b_niu;
     uint base_cap = min(max(uint(round(base_room)), 1u), limit);
     uint base = 0;
 
@@ -856,19 +1356,29 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         float4 sphere = 0.0;
         if (idx < grid_cells)
         {
-            uint r = idx / cols;
-            uint c = idx % cols;
-            uint4 h = pcg4d(uint4(idx, seed, 10, 0));
-            float z0 = dz * (float(r) - 0.5 * float(rows - 1));
-            float stagger = ((r & 1u) != 0) ? 0.5 * dx : 0.0;
-            float x0 = -extent.x + stagger + (float(c) + 0.5) * dx;
-            float x = x0 + (hash_unit(h.x) - 0.5) * 0.36 * dx;
-            float z = z0 + (hash_unit(h.y) - 0.5) * 0.30 * dz;
-            if (fp.inside_shrunk(float2(x, z), flat * VARIED_ROW_RADIUS))
+            int iv = int(idx / b_niu) - b_max_iv;
+            int iu = int(idx % b_niu) - b_max_iu;
+            float u_pos = (float(iu) + ((iv & 1) != 0 ? 0.5 : 0.0)) * base_spacing;
+            float v_pos = float(iv) * SQRT3_HALF * base_spacing;
+            float2 cpos = b_anchor + u_pos * b_u + v_pos * b_v;
+            uint4 h = pcg4d(uint4(uint(iu + 64) + 256u * uint(iv + 64), seed, 10, 0));
+            float j_ang = hash_range(h.x, 0.0, 2.0 * PI);
+            float j_rad = 0.20 * base_spacing * sqrt(hash_unit(h.y));
+            float2 p = cpos + j_rad * float2(cos(j_ang), sin(j_ang));
+            uint b_own = 0;
+            float b_dom = 0.0;
+            float b_env = fp.envelope(p, 0.15 * base_spacing, b_own, b_dom);
+            if (b_env > 0.0 || fp.inside_shrunk(p, 0.30 * base_spacing))
             {
-                float radius = flat * lerp(ROW_RADII.x, ROW_RADII.y, hash_unit(h.z));
-                float y = ROW_HEIGHT * radius + flat * lerp(-ROW_DIP, ROW_DIP, hash_unit(h.w));
-                sphere = float4(x, y, z, radius);
+                float rim_t = saturate(sqrt(max(b_dom, 0.06)));
+                float radius = base_spacing * lerp(0.72, 0.90, hash_unit(h.z)) * lerp(0.62, 1.0, rim_t);
+                // Keep base sphere centres right near y = 0 (never deep underground, which would
+                // shrink the cross-section at y = 0 and bloat underground brick lists), while
+                // keeping tops slim and feathered around the rim.
+                float max_top = max(0.36 * depth * lerp(0.55, 1.0, rim_t), 0.72 * radius);
+                float y_target = max(min(lerp(-0.08, 0.16, rim_t) * radius, max_top - radius), -0.18 * radius);
+                float y = y_target + flat * lerp(-ROW_DIP, ROW_DIP, hash_unit(h.w));
+                sphere = float4(p.x, y, p.y, radius);
                 valid = true;
             }
         }
@@ -913,14 +1423,14 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                 continue;
             weigh_gaussian(least, weighed, d2, float4(cap_axis[j].x, 0.0, 0.0, 1.0));
         }
-        sphere.y += weighed.x / max(weighed.w, FLOAT_MIN) * (1.0 - ROW_HEIGHT) * sphere.w;
+        sphere.y += (weighed.x / max(weighed.w, FLOAT_MIN) - 0.5) * 0.22 * sphere.w;
         grown[k] = sphere;
         cloud_parents_target[first + k] = NO_PARENT;
         radius_sum_lane += sphere.w;
         base_top_lane = max(base_top_lane, sphere.y + sphere.w);
     }
     float radius_sum = WaveActiveSum(radius_sum_lane);
-    float base_top = WaveActiveMax(base_top_lane);
+    float base_top = min(WaveActiveMax(base_top_lane), 0.32 * depth);
     float dilution = pool.droplets.w * scale;
     float smoothing = pool.droplets.z * scale * radius_sum / float(max(base, 1u));
     float4 body_part = float4(dilution * extent.y, 0.0, scale, SPHERE_TOWER);
@@ -940,32 +1450,38 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float body_share = turret_count > 0 ? bench.cumulus_shape.y : 1.0;
     float body_top = base_top + body_share * (max(depth - middle_out, base_top) - base_top);
     uint body_first = count;
-    uint columns_end = max(uint((1.0 - bench.cumulus_columns.w) * float(limit)), count);
-    uint body_budget = columns_end - count;
+    // Compute ALL body & lobe budgets from `canon_limit` (100% camera-independent!), allocating
+    // ~70% of non-base slots (up to ~280 spheres) to densely packed, smaller meandering pulses
+    // so clouds read as cohesive multi-sphere cumulus masses rather than spaced-out sprouts.
+    float depth_share = saturate((depth - 0.35) / 1.15);
+    uint canon_effective_limit = max(count + uint(round(float(canon_limit - count) * lerp(0.24, 1.0, depth_share))), count);
+    uint effective_limit = min(canon_effective_limit, limit);
+    uint canon_body_budget = min(uint(round(0.70 * float(canon_effective_limit - count))), 280u);
+    uint canon_columns_end = min(count + canon_body_budget, canon_effective_limit);
+    uint columns_end = min(canon_columns_end, effective_limit);
+    uint body_budget = canon_columns_end - count;
 
-    if (body_budget > 0 && body_top > base_top)
+    if (body_budget > 0 && columns_end > count && body_top > base_top)
     {
-        // Choose unified hex spacing S so that:
-        // (a) Provable clearance (1 - 2 * HEX_JITTER) * S >= pulse clearance scale
-        // (b) Total columns cover the whole footprint cleanly within `body_budget`
-        float area_est = 0.0;
-        float w_sum = 0.0;
-        for (uint k = 0; k < fp.count; k++)
-        {
-            float a = PI * fp.thermals[k].z * fp.thermals[k].w;
-            area_est += a;
-            w_sum += a * min(fp.thermals[k].z, fp.thermals[k].w);
-        }
-        float w_ref = w_sum / max(area_est, 1e-4);
-        // Merged ellipses overlap roughly ~22%.
-        float foot_area = min(area_est * 0.78, 3.2 * extent.x * extent.y);
-        float s_phys = 0.85 * bench.cumulus_columns.x * w_ref / (1.0 - 2.0 * HEX_JITTER);
-        float mean_col_h = base_top + 0.55 * (body_top - base_top);
-        float mean_r = max(min(bench.cumulus_girths.x * mean_col_h, w_ref) / (1.0 + bench.cumulus_pulses.z), 0.12);
-        float est_spheres_per_col = clamp(mean_col_h / max(mean_r * bench.cumulus_girths.z, 0.15), 2.5, 7.0);
-        float target_cols = max(float(body_budget) / est_spheres_per_col, 3.0);
+        // Cloud-wide characteristic pulse sphere radius `r_char`: decouples sphere size from
+        // individual column height `top` so tall peaks are built from MORE smaller, similar-sized
+        // meandering spheres instead of giant beachballs.
+        float height_span = body_top - base_top;
+        float mean_col_h = base_top + 0.55 * height_span;
+        float r_char = clamp(
+            min(0.62 * bench.cumulus_girths.x * mean_col_h, 0.34 * w_ref) / (1.0 + 0.35 * bench.cumulus_pulses.z),
+            0.09,
+            0.42 * w_ref
+        );
+        // Estimate spheres per column at `r_char` and pack hex lattice tightly (~1.15 * r_char)
+        // so neighbouring plumes overlap shoulder-to-shoulder with zero spaced-out sprout gaps.
+        float est_spheres_per_col = clamp(mean_col_h / max(r_char * bench.cumulus_girths.z, 0.10), 3.0, 8.0);
+        float target_cols = max(float(body_budget) / est_spheres_per_col, 8.0);
         float s_budget = sqrt(foot_area / (SQRT3_HALF * target_cols));
-        float spacing = max(s_phys, 0.82 * s_budget);
+        float spacing = max(1.15 * r_char, 0.85 * s_budget);
+        // Keep r_char proportional to actual spacing so columns always stay cohesive even on
+        // very wide footprints where s_budget governs.
+        r_char = max(r_char, 0.62 * spacing);
 
         // Anchor rotated hex lattice at thermal 0's apex so site (0, 0) always lands at the
         // primary peak, with random per-cloud orientation in [0, pi/3) to prevent any grid feel.
@@ -980,21 +1496,23 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         float2 corner_span = abs(anchor) + extent;
         float half_u = abs(cr) * corner_span.x + abs(sr) * corner_span.y + spacing;
         float half_v = abs(sr) * corner_span.x + abs(cr) * corner_span.y + spacing;
-        int max_iv = min(int(ceil(half_v / (SQRT3_HALF * spacing))), 6);
-        int max_iu = min(int(ceil(half_u / spacing)) + 1, 8);
+        int max_iv = min(int(ceil(half_v / (SQRT3_HALF * spacing))), 12);
+        int max_iu = min(int(ceil(half_u / spacing)) + 1, 14);
         uint n_iv = uint(2 * max_iv + 1);
         uint n_iu = uint(2 * max_iu + 1);
         uint total_hex = n_iv * n_iu;
-        float height_span = body_top - base_top;
 
-        // Two-pass priority: Pass 0 emits core columns (dom >= 0.55) across ALL thermals
-        // first so no thermal peak is ever clipped; Pass 1 emits lower flank columns.
+        // Two-pass priority: Pass 0 emits core columns (dom >= 0.38) up to 74% of body_budget
+        // so every thermal core is densely filled while reserving room for Pass 1's shoulders.
+        uint pass0_limit = min(body_first + max(uint(round(0.74 * float(body_budget))), 1u), columns_end);
         for (uint pass = 0; pass < 2 && count < columns_end; pass++)
         {
-            for (uint start = 0; start < total_hex && count < columns_end; start += GROW_THREADS)
+            uint pass_limit = (pass == 0) ? pass0_limit : columns_end;
+            for (uint start = 0; start < total_hex && count < pass_limit; start += GROW_THREADS)
             {
                 uint idx = start + lane;
                 uint col_spheres = 0;
+                uint col_id = 0;
                 float2 at = 0.0;
                 float width = 0.0;
                 float top = 0.0;
@@ -1010,51 +1528,62 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                 {
                     int iv = int(idx / n_iu) - max_iv;
                     int iu = int(idx % n_iu) - max_iu;
+                    col_id = uint(iu + 64) + 256u * uint(iv + 64);
                     // Hex lattice center in rotated basis.
                     float u_pos = (float(iu) + ((iv & 1) != 0 ? 0.5 : 0.0)) * spacing;
                     float v_pos = float(iv) * SQRT3_HALF * spacing;
                     float2 center = anchor + u_pos * axis_u + v_pos * axis_v;
 
                     // Bounded disc jitter ||delta|| <= HEX_JITTER * spacing:
-                    // guarantees ||p_i - p_j|| >= (1 - 2 * HEX_JITTER) * spacing for ALL pairs!
-                    uint4 hj = pcg4d(uint4(uint(iu + 64) + 256u * uint(iv + 64), seed, 20, 0));
+                    // guarantees ||p_i - p_j|| in [0.64, 1.36] * spacing for all hex neighbours.
+                    uint4 hj = pcg4d(uint4(col_id, seed, 20, 0));
                     float j_ang = hash_range(hj.x, 0.0, 2.0 * PI);
                     float j_rad = HEX_JITTER * spacing * sqrt(hash_unit(hj.y));
                     at = center + j_rad * float2(cos(j_ang), sin(j_ang));
 
-                    uint owner;
-                    float dom;
-                    float margin = 0.18 * spacing;
+                    uint owner = 0;
+                    float dom = 0.0;
+                    float margin = 0.06 * spacing;
                     float env_h = fp.envelope(at, margin, owner, dom);
-                    bool in_pass = (pass == 0) ? (dom >= 0.55) : (dom < 0.55);
+                    bool in_pass = (pass == 0) ? (dom >= 0.38) : (dom < 0.38);
 
                     if (env_h > 0.0 && in_pass)
                     {
                         float4 th = fp.thermals[owner];
                         float half_width = min(th.z, th.w);
-                        // Only the single hex cell right over a thermal's apex gets full core
-                        // size = 1.0; surrounding cells draw freely across [cumulus_shape.z, 1.0]
-                        // for crisp, stepped, turbulent cumulus silhouettes instead of uniform domes.
-                        float2 apex_world = th.xy + fp.apexes[owner] * th.zw;
-                        bool is_apex_core = distance(center, apex_world) < 0.58 * spacing;
-                        float size = is_apex_core ? 1.0 : lerp(bench.cumulus_shape.z, 1.0, hash_unit(hj.z));
+                        // Multi-scale coherent convective relief: groups of tightly-packed plumes
+                        // rise together into bold billowing turrets separated by deep saddles and
+                        // low bumpy shelves (matching real mediocris mountain-range relief without
+                        // isolated single-column sprouts or flat pillow domes).
+                        float coh_turret = value_noise_2d(at / max(2.1 * spacing, 0.30), 17, seed);
+                        float coh_detail = value_noise_2d(at / max(0.95 * spacing, 0.16), 18, seed);
+                        float turret_ridge = pow(saturate(coh_turret), 1.45);
+                        float relief = lerp(0.34, 1.14, 0.72 * turret_ridge + 0.28 * (0.65 * coh_detail + 0.35 * hash_unit(hj.z)));
+                        float size = relief * lerp(0.58, 1.0, dom);
 
-                        top = base_top + height_span * env_h * size;
-                        uint4 shaped = pcg4d(uint4(uint(iu + 64) + 256u * uint(iv + 64), seed, 21, 0));
-                        float girth = hash_unit(shaped.w) < bench.cumulus_girths.y
-                            ? lerp(bench.cumulus_girths.x, 0.5, hash_unit(shaped.w) / max(bench.cumulus_girths.y, 1e-5))
-                            : bench.cumulus_girths.x;
-                        width = min(girth * top, half_width);
+                        float top_base = base_top * lerp(0.30, 0.90, saturate(dom * 1.4));
+                        top = min(top_base + (body_top - top_base) * env_h * size, body_top * 1.15);
+                        uint4 shaped = pcg4d(uint4(col_id, seed, 21, 0));
+                        uint4 shaped2 = pcg4d(uint4(col_id, seed, 22, 0));
 
-                        if (top > base_top + width * (1.0 - ROW_HEIGHT))
+                        // Factor 1 (similar-sized smaller spheres): based on cloud-wide `r_char`
+                        // with mild +/-22% natural variation (never giant 4x beachballs on tall peaks).
+                        sway = float4(bench.cumulus_pulses.w * hash_unit(shaped.z) * downwind, bench.cumulus_pulses.z, bench.cumulus_girths.z);
+                        float r0 = min(r_char * lerp(0.78, 1.22, hash_unit(shaped2.x)), min(0.55 * half_width, 0.42 * top));
+                        width = r0 * (1.0 + sway.z);
+
+                        if (top > top_base + r0 * 0.40)
                         {
-                            sway = float4(bench.cumulus_pulses.w * hash_unit(shaped.z) * downwind, bench.cumulus_pulses.z, bench.cumulus_girths.z);
-                            part = float4(body_part.x, 0.0, bench.sky_shape.z * scale * width / ((1.0 + sway.z) * VARIED_TOWER_RADIUS), SPHERE_TOWER);
-                            spent = 1.0 - (top - base_top) / max(height_span, 1e-4);
-                            swell = hash_unit(shaped.x) < bench.cumulus_pulses.x
-                                ? bench.cumulus_domes.w * hash_unit(shaped.y)
-                                : -bench.cumulus_pulses.y * hash_unit(shaped.y);
-                            col_spheres = count_column_spheres(0.0, width, top, swell, sway);
+                            part = float4(body_part.x, 0.0, bench.sky_shape.z * scale * r0 / VARIED_TOWER_RADIUS, SPHERE_TOWER);
+                            spent = saturate(1.0 - (top - base_top) / max(height_span, 1e-4));
+                            // Factor 2 (gentle entrainment / erosion): subtle [-0.18, +0.10] range
+                            // so plumes stay naturally proportioned without bulbous mushroom heads or
+                            // skinny pyramids.
+                            float active_chance = lerp(0.65, 0.25, spent);
+                            swell = hash_unit(shaped.x) < active_chance
+                                ? lerp(0.0, min(bench.cumulus_domes.w * 0.28, 0.12), hash_unit(shaped.y))
+                                : -lerp(0.0, min(bench.cumulus_pulses.y * 0.36, 0.18), hash_unit(shaped.y));
+                            col_spheres = min(count_column_spheres(seed, col_id, 0.0, width, top, swell, sway), 10u);
 
                             // Fast 2-sample analytical dome normal & flank exposure (register-only).
                             float2 g_out = fp.outward_gradient(at, env_h, 0.25 * spacing);
@@ -1066,8 +1595,6 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
                                 uint nb_o;
                                 float nb_d;
                                 float nb_env = fp.envelope(at + 0.85 * spacing * flank_out, 0.0, nb_o, nb_d);
-                                // Neighbouring pulses average ~0.70 of the full dome envelope, so taller
-                                // core columns expose their upper flanks into open sky too.
                                 flank_from_y = base_top + height_span * nb_env * 0.72;
                             }
                         }
@@ -1076,12 +1603,12 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
 
                 uint slot_base = count + WavePrefixSum(col_spheres);
                 uint added = WaveActiveSum(col_spheres);
-                if (col_spheres > 0 && slot_base < columns_end)
+                if (col_spheres > 0 && slot_base < pass_limit)
                 {
-                    uint emit_n = min(col_spheres, columns_end - slot_base);
-                    emit_column(first, slot_base, emit_n, seed, float3(at.x, width, at.y), width, top, swell, sway, part, TOWER_BODY, spent, summit_normal, flank_out, flank_from_y);
+                    uint emit_n = min(col_spheres, pass_limit - slot_base);
+                    emit_column(first, slot_base, emit_n, seed, col_id, float3(at.x, width, at.y), width, top, swell, sway, part, TOWER_BODY, spent, summit_normal, flank_out, flank_from_y);
                 }
-                count = min(count + added, columns_end);
+                count = min(count + added, pass_limit);
             }
         }
     }
@@ -1125,14 +1652,14 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
             t_age = hash_unit(pcg4d(uint4(t_idx, seed, 31, 0)).z);
             t_kind = t_idx == 0 ? TOWER_FIRST_TURRET : TOWER_TURRET;
             foot = float3(foot_xz.x, foot_y, foot_xz.y);
-            col_spheres = count_column_spheres(foot_y - t_rad, t_rad, t_top, widening, float4(0.0, 0.0, 0.0, TOWER_RISE));
+            col_spheres = count_column_spheres(seed, 60000u + t_idx, foot_y - t_rad, t_rad, t_top, widening, float4(0.0, 0.0, 0.0, TOWER_RISE));
         }
         uint slot_base = count + WavePrefixSum(col_spheres);
         uint added = WaveActiveSum(col_spheres);
         if (col_spheres > 0 && slot_base < columns_end)
         {
             uint emit_n = min(col_spheres, columns_end - slot_base);
-            emit_column(first, slot_base, emit_n, seed, foot, t_rad, t_top, widening, float4(0.0, 0.0, 0.0, TOWER_RISE), t_part, t_kind, t_age, t_norm, float2(0.0), FLOAT_MAX);
+            emit_column(first, slot_base, emit_n, seed, 60000u + t_idx, foot, t_rad, t_top, widening, float4(0.0, 0.0, 0.0, TOWER_RISE), t_part, t_kind, t_age, t_norm, float2(0.0), FLOAT_MAX);
         }
         count = min(count + added, columns_end);
     }
@@ -1140,27 +1667,32 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     GroupMemoryBarrierWithWaveSync();
 
     // 6. Parallel constructive hierarchical cauliflower lobes (ZERO 96-probe loops,
-    //    ZERO overlap scans, ZERO rejection loops!).
+    //    ZERO overlap scans, ZERO rejection loops!): canonical lobe budgets keep every lobe's
+    //    slot and position fixed regardless of camera distance LOD (`effective_limit`).
     uint2 parents = uint2(body_first, count - body_first);
-    if (parents.y > 0 && count < limit)
+    if (parents.y > 0 && count < effective_limit)
     {
-        uint lobe_budget = limit - count;
-        // Generation 0: primary lobes on exposed column summits & outer flanks (~65% of lobe budget).
-        uint gen0_limit = count + max(uint(round(0.65 * float(lobe_budget))), min(lobe_budget, 1u));
+        uint canon_lobe_budget = canon_effective_limit > count ? canon_effective_limit - count : 0u;
+        uint gen0_canon = max(uint(round(0.54 * float(canon_lobe_budget))), min(canon_lobe_budget, 1u));
+        uint gen0_limit = min(count + gen0_canon, effective_limit);
         uint gen0_first = count;
-        count = grow_lobe_generation(lane, first, seed, 0, parents, count, gen0_limit, scale, float2(1.0, 2.0), true, 3.8);
+        count = grow_lobe_generation(lane, first, seed, 0, parents, count, gen0_limit, gen0_canon, scale, float2(0.65, 1.75), true, 4.5);
 
-        // Generation 1: secondary cauliflower puffs on Generation 0's outer caps (~remaining budget).
         uint2 gen0_range = uint2(gen0_first, count - gen0_first);
-        if (gen0_range.y > 0 && count < limit)
+        if (gen0_range.y > 0 && count < effective_limit)
         {
+            uint rem_canon = canon_effective_limit > count ? canon_effective_limit - count : 0u;
+            uint gen1_canon = max(uint(round(0.65 * float(rem_canon))), min(rem_canon, 1u));
+            uint gen1_limit = min(count + gen1_canon, effective_limit);
             uint gen1_first = count;
-            count = grow_lobe_generation(lane, first, seed, 1, gen0_range, count, limit, scale, float2(1.0, 1.75), true, 2.4);
+            count = grow_lobe_generation(lane, first, seed, 1, gen0_range, count, gen1_limit, gen1_canon, scale, float2(0.85, 1.75), true, 2.6);
 
-            // Generation 2: fine cauliflower detail if slots still remain.
             uint2 gen1_range = uint2(gen1_first, count - gen1_first);
-            if (gen1_range.y > 0 && count < limit)
-                count = grow_lobe_generation(lane, first, seed, 2, gen1_range, count, limit, scale, float2(1.0, 1.5), true, 1.5);
+            if (gen1_range.y > 0 && count < effective_limit)
+            {
+                uint gen2_canon = canon_effective_limit > count ? canon_effective_limit - count : 0u;
+                count = grow_lobe_generation(lane, first, seed, 2, gen1_range, count, effective_limit, gen2_canon, scale, float2(1.0, 1.70), true, 1.8);
+            }
         }
     }
 
@@ -1183,8 +1715,9 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
             if (s_count > 0 && slot_base < full_limit)
             {
                 uint4 hs = pcg4d(uint4(s, seed, 70, 0));
-                // Stratified bearings around [0, 2pi) keep shreds naturally spaced around the cloud.
-                float turn = (float(s) + 0.15 + 0.70 * hash_unit(hs.x)) * (2.0 * PI / float(max_shreds));
+                // Stratified bearings around [0, 2pi) keyed to canonical `shreds` so shreds
+                // never rotate when distance LOD changes `full_limit`.
+                float turn = (float(s) + 0.15 + 0.70 * hash_unit(hs.x)) * (2.0 * PI / float(max(shreds, 1u)));
                 float2 bearing = float2(cos(turn), sin(turn));
                 float rim = fp.rim_along(bearing);
                 float radius = bench.cumulus_fractus.z / scale * hash_range(hs.y, FRACTUS_SHRINK, 1.0);
@@ -1337,11 +1870,11 @@ uint grow_recipe_or_varied(uint lane, uint first, CloudRecord record, uint limit
     }
 
     uint step0_first = count;
-    count = grow_lobe_generation(lane, first, seed, 0, uint2(0, row_count), count, min(count + uint(wanted[0]), limit), 1.0, grow_steps[0].radii, false, 2.0);
-    count = grow_lobe_generation(lane, first, seed, 1, towers, count, min(count + uint(wanted[1]), limit), 1.0, grow_steps[1].radii, false, 2.5);
+    count = grow_lobe_generation(lane, first, seed, 0, uint2(0, row_count), count, min(count + uint(wanted[0]), limit), uint(wanted[0]), 1.0, grow_steps[0].radii, false, 2.0);
+    count = grow_lobe_generation(lane, first, seed, 1, towers, count, min(count + uint(wanted[1]), limit), uint(wanted[1]), 1.0, grow_steps[1].radii, false, 2.5);
     uint step2_first = count;
-    count = grow_lobe_generation(lane, first, seed, 2, uint2(step0_first, count - step0_first), count, min(count + uint(wanted[2]), limit), 1.0, grow_steps[2].radii, false, 3.0);
-    count = grow_lobe_generation(lane, first, seed, 3, uint2(step2_first, count - step2_first), count, min(count + uint(wanted[3]), limit), 1.0, grow_steps[3].radii, false, 2.5);
+    count = grow_lobe_generation(lane, first, seed, 2, uint2(step0_first, count - step0_first), count, min(count + uint(wanted[2]), limit), uint(wanted[2]), 1.0, grow_steps[2].radii, false, 3.0);
+    count = grow_lobe_generation(lane, first, seed, 3, uint2(step2_first, count - step2_first), count, min(count + uint(wanted[3]), limit), uint(wanted[3]), 1.0, grow_steps[3].radii, false, 2.5);
 
     return count;
 }

@@ -48,6 +48,8 @@ public static const uint SCENE_CLOUDS_ONLY = 1u << 14;
 // Temporary switch: the ray marcher marches every cloud shadow instead of reading
 // distant ones from its shadow map.
 public static const uint SCENE_MARCH_CLOUD_SHADOWS = 1u << 15;
+// Omit the planet ground surface so rays looking below the horizon continue through air.
+public static const uint SCENE_NO_GROUND = 1u << 16;
 
 public struct SceneUniforms {
     // x: SCENE_* flags, y: max bounces, z: first bounce with Russian roulette, w: unused.
@@ -132,6 +134,10 @@ public static const uint CLOUD_BENCH_NARROW_MIPS = 1u << 23;
 // Every optical depth to the sun is read from one trace of each cascade's lines
 // (clouds/brick_map.slang's `traced_depth`), as are the shadows on the air.
 public static const uint CLOUD_BENCH_SUN_TRACE = 1u << 24;
+// Cumulus sky mesoscale organization modes (modes/cloud_spheres.slang's `place_clouds`):
+// Neyman-Scott convective parent clusters, sparse random-radius cold pools, or both.
+public static const uint CLOUD_BENCH_SKY_CLUSTERS = 1u << 29;
+public static const uint CLOUD_BENCH_SKY_COLD_POOLS = 1u << 30;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {

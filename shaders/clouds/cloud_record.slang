@@ -7,7 +7,7 @@ module cloud_record;
 
 // The most spheres a cloud grows: a congestus's base, its tall body's columns, its
 // turrets and what grows on them.
-public static const uint CLOUD_SPHERES_MAX = 256;
+public static const uint CLOUD_SPHERES_MAX = 512;
 // The most a cloud of the recipe's grows, its two rows, its tower and every sphere
 // grown on them, as it was made.
 public static const uint RECIPE_SPHERES_MAX = 128;

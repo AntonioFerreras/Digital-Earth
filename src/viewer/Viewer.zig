@@ -56,6 +56,10 @@ sun_velocities: [2]f64,
 /// The camera's eased thrust (forward, left, up) and the look not yet turned.
 thrust_shown: [3]f64,
 look_pending: [2]f64,
+/// The camera's vertical FOV wheel-zoom goal and the value shown last frame, so manual
+/// slider edits or config loads override the goal immediately.
+fov_goal: f64,
+fov_shown: f64,
 /// The axis a sun drag has locked to, 0 azimuth and 1 elevation, and the travel before
 /// it has, until the button comes up.
 sun_drag_axis: ?u1,
@@ -114,6 +118,8 @@ const azimuth_lead_max = 0.9 * std.math.pi;
 /// stops, so that accumulation resumes.
 const move_smoothing_s = 0.15;
 const look_smoothing_s = 0.05;
+const fov_smoothing_s = 0.12;
+const fov_zoom_factor = 1.12;
 const motion_settled = 1e-3;
 const high_sun_cos_zenith = 0.2;
 /// Bounds the camera step after a stall (window drag, breakpoint).
@@ -179,6 +185,7 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .cloud_scattering = config.cloud_scattering,
         .cloud_bench = config.cloud_bench,
         .clouds_only = config.clouds_only,
+        .earth_ground = config.earth_ground,
         .cloud_shadow_map = config.cloud_shadow_map,
         .bounce_limit = config.bounce_limit,
         .tile_files = options.tile_files,
@@ -222,6 +229,8 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .sun_velocities = @splat(0),
         .thrust_shown = @splat(0),
         .look_pending = @splat(0),
+        .fov_goal = config.camera.vertical_fov_degrees,
+        .fov_shown = config.camera.vertical_fov_degrees,
         .sun_drag_axis = null,
         .sun_drag_pending = @splat(0),
         .data_root = options.data_root,
@@ -274,6 +283,7 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
             motion.speed_altitude_min_m = cloud_bench_speed_altitude_min_m;
         }
         _ = viewer.config.camera.update(motion, dt_s);
+        viewer.easeFov(intent.zoom, dt_s);
         if (intent.toggle_gui) viewer.config.gui_visible = !viewer.config.gui_visible;
         if (intent.toggle_edit) viewer.editor.active = !viewer.editor.active;
         if (viewer.config.mode == .cloud_bench) viewer.dragSun(intent.sun_drag, intent.sun_drag_held);
@@ -338,6 +348,31 @@ fn easeMotion(viewer: *Viewer, motion: *Camera.Motion, dt_s: f64) void {
         drag.* = if (@abs(pending.*) < motion_settled * 1e-3) pending.* else pending.* * look_blend;
         pending.* -= drag.*;
     }
+}
+
+/// Eases the camera's vertical field of view logarithmically towards its wheel goal,
+/// like a zoom lens; slider edits or config loads override the goal immediately.
+fn easeFov(viewer: *Viewer, zoom: f64, dt_s: f64) void {
+    const fov = &viewer.config.camera.vertical_fov_degrees;
+    if (fov.* != viewer.fov_shown) viewer.fov_goal = fov.*;
+    const range = Panel.ranges.vertical_fov_degrees;
+    if (zoom != 0) {
+        viewer.fov_goal = std.math.clamp(
+            viewer.fov_goal * std.math.pow(f64, fov_zoom_factor, -zoom),
+            range.min,
+            range.max,
+        );
+    }
+    if (fov.* != viewer.fov_goal) {
+        const log_fov = @log(fov.*);
+        const gap = @log(viewer.fov_goal) - log_fov;
+        if (@abs(gap) < motion_settled * 0.25) {
+            fov.* = viewer.fov_goal;
+        } else {
+            fov.* = @exp(log_fov + gap * (1 - @exp(-dt_s / fov_smoothing_s)));
+        }
+    }
+    viewer.fov_shown = fov.*;
 }
 
 /// Sideways turns the azimuth through its slider's range per `sun_drag_azimuth_px`, up
@@ -425,6 +460,7 @@ fn applySelections(viewer: *Viewer) void {
     // The editor shows the preview while it places the clouds, which runs no accumulation.
     if (viewer.editor.active) viewer.renderer.cloud_bench.view = .preview;
     viewer.renderer.setCloudsOnly(viewer.config.clouds_only);
+    viewer.renderer.setEarthGround(viewer.config.earth_ground);
     viewer.renderer.setCloudShadowMap(viewer.config.cloud_shadow_map);
     viewer.renderer.setBounceLimit(viewer.config.bounce_limit);
     viewer.renderer.setTiles(viewer.config.tiles);
@@ -506,6 +542,8 @@ fn loadConfig(viewer: *Viewer, path: []const u8) void {
     viewer.config.deinit(viewer.gpa);
     viewer.config = config;
     viewer.loaded_bench = config.cloud_bench;
+    viewer.fov_goal = config.camera.vertical_fov_degrees;
+    viewer.fov_shown = config.camera.vertical_fov_degrees;
     log.info("loaded {s}", .{path});
 }
 

@@ -36,6 +36,8 @@ pub const Input = struct {
     /// The left button went down off ImGui's windows, or up anywhere.
     left_pressed: bool = false,
     left_released: bool = false,
+    /// Vertical mouse-wheel scroll off ImGui's windows (positive = up / away from user).
+    wheel: f64 = 0,
 };
 
 /// The mouse button that looks around: the cursor hides while it is held, and comes
@@ -146,6 +148,9 @@ pub fn pump(window: Window, look: LookButton) Input {
                     input.right_drag[0] += event.motion.xrel;
                     input.right_drag[1] += event.motion.yrel;
                 }
+            },
+            c.SDL_EVENT_MOUSE_WHEEL => if (!imgui_io.*.WantCaptureMouse) {
+                input.wheel += event.wheel.y;
             },
             else => {},
         }

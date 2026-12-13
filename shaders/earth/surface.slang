@@ -80,6 +80,8 @@ float3 land_normal(float3 position, SceneUniforms scene)
 // or SURFACE_MISS; `cone` sets the detail of the tiles the march reads.
 public float intersect_surface(float3 origin, float3 dir, SceneUniforms scene, RayCone cone, float t_max = FLOAT_MAX)
 {
+    if ((scene.config.x & SCENE_NO_GROUND) != 0)
+        return SURFACE_MISS;
     if ((scene.config.x & (SCENE_TERRAIN | SCENE_TILES)) == (SCENE_TERRAIN | SCENE_TILES))
         return tile_intersect(origin, dir, cone, t_max);
     float2 ground = ray_sphere(origin, dir, PLANET_RADIUS);
