@@ -195,7 +195,7 @@
         .sphere_light_radius = 0.95,
         .sphere_light_read = .bricks,
         .sun_depth_read = .rays,
-        .cascades_about = .view,
+        .cascades_about = .camera,
         .bricks_fill = .one_cascade,
         .sphere_light_cells = .cut,
         .sphere_light_cell_depth = 5.2,

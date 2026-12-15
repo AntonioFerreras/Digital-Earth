@@ -24,6 +24,7 @@ const CloudEditor = @import("CloudEditor.zig");
 const Panel = @import("Panel.zig");
 const InputList = @import("InputList.zig");
 const PresetList = @import("PresetList.zig");
+const SettingToast = @import("SettingToast.zig");
 
 const Viewer = @This();
 
@@ -36,6 +37,7 @@ surface: gpu.Surface,
 vsync: bool,
 renderer: Renderer,
 panel: Panel,
+toast: SettingToast = .{},
 config: Config,
 /// The cloud bench as the config was last loaded, which the panel's sections reset to.
 loaded_bench: scene.CloudBench,
@@ -53,9 +55,15 @@ sun_elevation: f64,
 sun_azimuth: f64,
 sun_azimuth_goal: f64,
 sun_velocities: [2]f64,
-/// The camera's eased thrust (forward, left, up) and the look not yet turned.
+/// The camera's eased thrust (forward, left, up) and two-stage smoothed mouse look.
 thrust_shown: [3]f64,
 look_pending: [2]f64,
+look_filtered: [2]f64,
+/// Filtered frame delta (seconds) for jitter-free camera integration and easing.
+dt_smooth: f64,
+/// Bounds CPU/GPU frames in flight to 2 for consistent frame pacing and low latency.
+frame_fence: gpu.Fence,
+frame_submitted: u64,
 /// The camera's vertical FOV wheel-zoom goal and the value shown last frame, so manual
 /// slider edits or config loads override the goal immediately.
 fov_goal: f64,
@@ -157,6 +165,8 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
 
     const surface: gpu.Surface = try .init(device, try window.nativeHandle());
     errdefer surface.deinit();
+    const frame_fence: gpu.Fence = try .init(device);
+    errdefer frame_fence.deinit();
     try surface.configure(window.pixelSize(), options.config.vsync);
     logDlss(device, window.pixelSize());
     try gpu.check(c.en_ui_init(device.handle, surface.handle, window.sdl_window), "en_ui_init");
@@ -231,6 +241,10 @@ pub fn init(gpa: std.mem.Allocator, io: Io, options: Options) Error!Viewer {
         .sun_velocities = @splat(0),
         .thrust_shown = @splat(0),
         .look_pending = @splat(0),
+        .look_filtered = @splat(0),
+        .dt_smooth = 0,
+        .frame_fence = frame_fence,
+        .frame_submitted = 0,
         .fov_goal = config.camera.vertical_fov_degrees,
         .fov_shown = config.camera.vertical_fov_degrees,
         .sun_drag_axis = null,
@@ -248,6 +262,7 @@ pub fn deinit(viewer: *Viewer) void {
     viewer.config.deinit(viewer.gpa);
     viewer.renderer.deinit();
     c.en_ui_shutdown();
+    viewer.frame_fence.deinit();
     viewer.surface.deinit();
     viewer.window.deinit();
     viewer.device.deinit();
@@ -257,6 +272,11 @@ pub fn deinit(viewer: *Viewer) void {
 pub fn run(viewer: *Viewer) Post.RecordError!void {
     var frame_start = Io.Timestamp.now(viewer.io, .awake);
     while (true) {
+        // Cap in-flight GPU work to 2 frames so CPU/GPU overlap cleanly without erratic
+        // swapchain queue stalls or multi-frame input latency bursts.
+        if (viewer.frame_submitted >= 2) {
+            try viewer.frame_fence.wait(viewer.device, viewer.frame_submitted - 1);
+        }
         const editing = viewer.config.mode == .cloud_bench and viewer.editor.active;
         const input = viewer.window.pump(if (editing) .right else .left);
         if (input.quit) return;
@@ -277,16 +297,17 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         frame_start = now;
         if (frame_ns > 0) viewer.panel.recordFrame(frame_ns / std.time.ns_per_ms);
         const dt_s = @min(frame_ns / std.time.ns_per_s, frame_seconds_max);
+        const dt_motion = viewer.smoothDt(dt_s);
 
         const intent = viewer.controls.map(input, editing);
         var motion = intent.motion;
-        viewer.easeMotion(&motion, dt_s);
+        viewer.easeMotion(&motion, dt_motion);
         if (viewer.config.mode == .cloud_bench) {
             motion.speed_scale = cloud_bench_speed_scale;
             motion.speed_altitude_min_m = cloud_bench_speed_altitude_min_m;
         }
-        _ = viewer.config.camera.update(motion, dt_s);
-        viewer.easeFov(intent.zoom, dt_s);
+        _ = viewer.config.camera.update(motion, dt_motion);
+        viewer.easeFov(intent.zoom, dt_motion);
         if (intent.toggle_gui) viewer.config.gui_visible = !viewer.config.gui_visible;
         if (intent.toggle_edit) viewer.editor.active = !viewer.editor.active;
         if (viewer.config.mode == .cloud_bench) viewer.dragSun(intent.sun_drag, intent.sun_drag_held);
@@ -295,10 +316,14 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
 
         // A hidden panel still needs ImGui frames, or its input capture flags go stale.
         c.en_ui_new_frame();
+        const before = viewer.config;
         const actions: Panel.Actions = if (viewer.config.gui_visible)
             viewer.panel.draw(viewer.gpa, &viewer.config, &viewer.loaded_bench, &viewer.networks, &viewer.presets, &viewer.renderer, &viewer.editor.active)
         else
             .{};
+        const now_s = c.ImGui_GetTime();
+        viewer.toast.note(&before, &viewer.config, now_s);
+        viewer.toast.draw(now_s);
         if (editing) viewer.editClouds(input, intent.edit);
         if (intent.save_config) viewer.saveConfig(DataRoot.config_path);
         if (intent.load_config) viewer.loadConfig(DataRoot.config_path);
@@ -307,8 +332,13 @@ pub fn run(viewer: *Viewer) Post.RecordError!void {
         if (actions.rescan_networks) viewer.rescanNetworks();
         viewer.applySelections();
         if (actions.restart) viewer.renderer.restart();
-        viewer.easeSun(dt_s);
-        try viewer.renderer.render(viewer.config.camera.view(viewer.sun_shown), viewer.config.tone());
+        viewer.easeSun(dt_motion);
+        try viewer.renderer.renderSignaled(
+            viewer.config.camera.view(viewer.sun_shown),
+            viewer.config.tone(),
+            .{ .fence = viewer.frame_fence, .value = viewer.frame_submitted + 1 },
+        );
+        viewer.frame_submitted += 1;
         if (viewer.config.auto_exposure) viewer.config.exposure = Post.autoExposure(viewer.config.camera.cosZenith(viewer.sun_shown));
         if (intent.screenshot or actions.screenshot) viewer.saveScreenshot();
         viewer.surface.present(viewer.device, viewer.renderer.image) catch |err| switch (err) {
@@ -335,8 +365,22 @@ fn editClouds(viewer: *Viewer, input: Window.Input, keys: CloudEditor.Keys) void
     viewer.editor.draw(&viewer.config.cloud_bench.volumes, frame, input.cursor);
 }
 
+/// Smooths frame-to-frame `dt_s` outliers so single-frame GPU bumps do not cause
+/// phase-inverted camera jump-and-hold judder while still tracking real framerate shifts.
+fn smoothDt(viewer: *Viewer, dt_s: f64) f64 {
+    if (dt_s <= 0) return 0;
+    if (viewer.dt_smooth == 0 or dt_s > 0.1) {
+        viewer.dt_smooth = dt_s;
+        return dt_s;
+    }
+    const clamped = std.math.clamp(dt_s, 0.5 * viewer.dt_smooth, 1.5 * viewer.dt_smooth);
+    viewer.dt_smooth += (clamped - viewer.dt_smooth) * 0.2;
+    return viewer.dt_smooth;
+}
+
 /// Moves the rendered sun towards the config's along the sphere.
-/// Eases the keys' thrust, and releases the look's travel over a few frames.
+/// Eases the keys' thrust, and passes mouse look through a two-stage critically smooth
+/// filter (same total lag as `look_smoothing_s`, C1-smooth across mouse-polling bursts).
 fn easeMotion(viewer: *Viewer, motion: *Camera.Motion, dt_s: f64) void {
     const thrust = [3]f64{ motion.forward, motion.left, motion.up };
     const thrust_blend = 1 - @exp(-dt_s / move_smoothing_s);
@@ -345,11 +389,16 @@ fn easeMotion(viewer: *Viewer, motion: *Camera.Motion, dt_s: f64) void {
         if (wanted == 0 and @abs(shown.*) < motion_settled) shown.* = 0;
     }
     motion.forward, motion.left, motion.up = viewer.thrust_shown;
-    const look_blend = 1 - @exp(-dt_s / look_smoothing_s);
-    for (&viewer.look_pending, &motion.drag) |*pending, *drag| {
-        pending.* += drag.*;
-        drag.* = if (@abs(pending.*) < motion_settled * 1e-3) pending.* else pending.* * look_blend;
-        pending.* -= drag.*;
+    const look_blend = 1 - @exp(-dt_s / (0.5 * look_smoothing_s));
+    const settled = motion_settled * 1e-3;
+    for (&viewer.look_pending, &viewer.look_filtered, &motion.drag) |*stage1, *stage2, *drag| {
+        stage1.* += drag.*;
+        const step1 = if (@abs(stage1.*) < settled) stage1.* else stage1.* * look_blend;
+        stage1.* -= step1;
+        stage2.* += step1;
+        const step2 = if (@abs(stage2.*) < settled and stage1.* == 0) stage2.* else stage2.* * look_blend;
+        stage2.* -= step2;
+        drag.* = step2;
     }
 }
 

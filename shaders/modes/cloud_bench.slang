@@ -12,6 +12,7 @@ import clouds.air;
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.cloud_record;
+import clouds.sky_probes;
 import clouds.sphere_graph;
 import clouds.sphere_light;
 import clouds.sphere_lists;
@@ -68,20 +69,20 @@ static const float MARCH_STEP_VOXELS = 0.5;
 // frame, by a step of the R4 sequence (Roberts 2018), so that the phases of a sample
 // stay blue across the screen while a pixel's samples stratify; the shift wraps in
 // 32-bit fixed point, which no sample count degrades. Without it, the hash.
-float3 step_phases(uint2 pixel, uint sample, Rng rng)
+float4 step_phases(uint2 pixel, uint sample, Rng rng)
 {
     if ((bench.options.z & CLOUD_BENCH_BLUE_NOISE) == 0)
     {
         Rng hash = rng;
-        return hash.next4().xyz;
+        return hash.next4();
     }
     uint2 size;
     blue_noise.GetDimensions(size.x, size.y);
-    uint3 fixed = uint3(blue_noise.Load(int3(pixel % size, 0)).xyz * 4294967295.0) + sample * PHASE_SAMPLE_SHIFT;
-    return float3(fixed >> 8u) * (1.0 / 16777216.0);
+    uint4 fixed = uint4(blue_noise.Load(int3(pixel % size, 0)) * 4294967295.0) + sample * PHASE_SAMPLE_SHIFT;
+    return float4(fixed >> 8u) * (1.0 / 16777216.0);
 }
-// 2^32 times the R4 sequence's first step.
-static const uint PHASE_SAMPLE_SHIFT = 3518318545u;
+// 2^32 times the R4 sequence's four steps (Roberts 2018).
+static const uint4 PHASE_SAMPLE_SHIFT = uint4(3518318545u, 2882109692u, 2360944615u, 1934021303u);
 // The R1 sequence's step, the golden ratio's fraction: by it the sun walks' phase
 // moves from one of a march's steps to the next, so that they stratify along the view.
 static const float PHASE_STEP = 0.6180339887498949;
@@ -146,7 +147,7 @@ struct CameraRay
         // Each accumulation keys its own samples, as either restarts alone.
         s.rng = Rng(thread, sample_index + frame.frame.w);
         dir = camera_direction(float2(thread) + (pixel_jitter ? s.rng.next4().xy : 0.5 + offset), float2(size));
-        pos = to_bench(frame.camera_position.xyz);
+        pos = camera_bench();
     }
 };
 
@@ -171,6 +172,8 @@ void reference_main(uint3 thread: SV_DispatchThreadID)
     if (!ray.s.valid)
         return;
     Light light = Light();
+    bool sun_on = (bench.options.z & CLOUD_BENCH_SUN) != 0;
+    Air ref_air = Air();
     float3 sun = light.sun_direction;
     float extinction = bench_extinction();
     float3 pos = ray.pos;
@@ -185,7 +188,23 @@ void reference_main(uint3 thread: SV_DispatchThreadID)
         float t = brick_collision(pos, dir, cascade, extinction, ray.s.rng);
         if (t < 0.0)
         {
-            radiance += bounce == 0 ? float3(0.0) : light.sky_radiance(dir);
+            if (bounce > 0 && light.sky)
+            {
+                if ((bench.options.z & CLOUD_BENCH_SPATIAL_SKY) != 0)
+                {
+                    float3 world = bench.origin.xyz + pos * bench.origin.w;
+                    float r = length(world);
+                    if (r < PLANET_RADIUS + 1.0)
+                        world *= (PLANET_RADIUS + 1.0) / max(r, 1.0);
+                    float2 span = air_span(world, dir);
+                    AirMarch air = AirMarch(world, dir, ray.s.rng.next4().x, true);
+                    AirMarch unused;
+                    air.march(span.x, span.y, span.y, unused, air_hits_ground(world, dir));
+                    radiance += air.light();
+                }
+                else
+                    radiance += light.sky_radiance(dir);
+            }
             break;
         }
         if (bounce == 0)
@@ -193,8 +212,12 @@ void reference_main(uint3 thread: SV_DispatchThreadID)
         pos += t * dir;
         cascade = cascade_of(pos, cascade);
         bool reduce_peak = bounce > 0;
-        if (any(light.sun > 0.0))
-            radiance += light.sun * cloud_phase(dot(dir, sun), reduce_peak) * brick_transmittance(pos, sun, cascade, extinction, ray.s.rng);
+        if (sun_on)
+        {
+            float3 local_sun = ref_air.sun_irradiance(bench.origin.xyz + pos * bench.origin.w, sun);
+            if (any(local_sun > 0.0))
+                radiance += local_sun * cloud_phase(dot(dir, sun), reduce_peak) * brick_transmittance(pos, sun, cascade, extinction, ray.s.rng);
+        }
         dir = sample_cloud_phase(ray.s.rng.next4().xyz, dir, reduce_peak);
     }
     radiance = light.through_air(ray.dir, radiance, float3(first < 0.0 ? 1.0 : 0.0), first, ray.s.rng.next4().x);
@@ -435,7 +458,7 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
+    float4 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     ViewMarch march = ViewMarch(ray.pos, ray.dir, bench.options.y > 1);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
     float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);
@@ -457,7 +480,6 @@ struct LightMarch : IViewMarch
     Light light;
     bool sun_shines;
     bool direct;
-    bool sun_rays;
     // Of the cosine between the sun's light and the view's: `forward_single` and
     // `forward_angle`.
     float single_phase;
@@ -481,7 +503,6 @@ struct LightMarch : IViewMarch
         light = Light();
         sun_shines = any(light.sun > 0.0);
         direct = (bench.options.z & CLOUD_BENCH_SPHERE_LIGHT_DIRECT) != 0;
-        sun_rays = (bench.options.z & CLOUD_BENCH_SUN_RAYS) != 0;
         float cos_theta = dot(dir, light.sun_direction);
         single_phase = forward_single(cos_theta);
         series_angle = forward_angle(cos_theta);
@@ -519,7 +540,7 @@ struct LightMarch : IViewMarch
         // The optical depth towards the sun, as far as the series tells depths apart.
         float towards = 0.0;
         if (sun_shines)
-            towards = sun_rays ? walk.sun_depth(position, full, SERIES_DEPTH_MAX, offsets.x) : brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, SERIES_DEPTH_MAX, offsets.x);
+            towards = walk.sun_depth(position, full, SERIES_DEPTH_MAX, offsets.x);
         float4 fluence = walk.light(position);
         if (direct)
         {
@@ -552,9 +573,11 @@ struct LightMarch : IViewMarch
 struct NetworkMarch : IViewMarch
 {
     uint cascade;
-    Light light;
-    bool sun_rays;
-    bool sun_lattice;
+    bool sun_on;
+    Air air;
+    float3 sun_dir;
+    float3 sun_pos;
+    float3 local_sun;
     float single_phase;
     float sun_phase;
     float3 radiance;
@@ -570,6 +593,13 @@ struct NetworkMarch : IViewMarch
     // How far into its step a point lies, and the cumulative optical depth at each point.
     float along;
     float4 through_depth;
+    // Weighted reservoir over the partial tail opacity bucket `[n_full / shares, seen_opacity]`
+    // so semi-transparent clouds (fractus, cloud edges) never drop to 0 or jump by 1/shares.
+    float seen_opacity;
+    uint tail_bucket;
+    float tail_weight;
+    float4 tail_point;
+    float tail_depth;
     // The transmittance the march goes down to: the view's depth limit behind its last point,
     // so that the cloud behind every point is measured as deep as the view sees into cloud.
     float stop;
@@ -577,10 +607,12 @@ struct NetworkMarch : IViewMarch
     __init(float3 dir, float sun_phase, float drawn, float along)
     {
         cascade = 0;
-        light = Light();
-        sun_rays = (bench.options.z & CLOUD_BENCH_SUN_RAYS) != 0;
-        sun_lattice = (bench.options.z & CLOUD_BENCH_SUN_LATTICE) != 0;
-        single_phase = cloud_phase(dot(dir, light.sun_direction), false);
+        sun_on = (bench.options.z & CLOUD_BENCH_SUN) != 0;
+        air = Air();
+        sun_dir = frame.sun_direction.xyz;
+        sun_pos = float3(1e30);
+        local_sun = 0.0;
+        single_phase = cloud_phase(dot(dir, sun_dir), false);
         this.sun_phase = sun_phase;
         radiance = 0.0;
         transmittance = 1.0;
@@ -591,6 +623,11 @@ struct NetworkMarch : IViewMarch
         points = {};
         this.along = along;
         through_depth = 0.0;
+        seen_opacity = 0.0;
+        tail_bucket = 0;
+        tail_weight = 0.0;
+        tail_point = 0.0;
+        tail_depth = 0.0;
         stop = bench.medium.z;
     }
 
@@ -617,33 +654,85 @@ struct NetworkMarch : IViewMarch
         return max(view_depth - through_depth[point], 0.0);
     }
 
+    // Appends the tail reservoir point when the last partial bucket was not crossed by
+    // the blue-noise threshold, returning the number of full `1 / shares` buckets and
+    // the exact weight `tail_w` of the final partial point.
+    [mutating]
+    uint finalize(out float tail_w)
+    {
+        uint n_full = min(uint(floor(seen_opacity * float(shares))), shares);
+        tail_w = max(seen_opacity - float(n_full) / float(shares), 0.0);
+        if (n_full < shares && tail_w > 0.0 && found == n_full && tail_weight > 0.0)
+        {
+            points[found] = tail_point;
+            through_depth[found] = tail_depth;
+            found++;
+        }
+        if (found < n_full)
+            n_full = found;
+        return n_full;
+    }
+
     [mutating]
     void step(BrickWalk walk, float3 position, float extinction, float dt, inout Rng rng)
     {
         float step_depth = extinction * dt;
         // Past the view's depth limit a step lights nothing and lists no point.
         bool seen = transmittance > bench.medium.z;
-        if (seen && any(light.sun > 0.0))
+        if (seen && sun_on)
         {
-            float full = bench_extinction();
-            // The march towards the sun stops where what it drops, the phase over the
-            // isotropic one times exp(-depth), is below exp(-bench.medium.w).
-            float depth_max = bench.medium.w + log(max(4.0 * PI * single_phase, 1.0));
-            float towards = sun_lattice ? walk.lattice_sun_depth(position, depth_max) : sun_rays ? walk.sun_depth(position, full, depth_max, sun_phase) : brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, depth_max, sun_phase);
-            sun_phase = frac(sun_phase + PHASE_STEP);
-            radiance += extinction * transmittance * step_integral(step_depth) * dt * light.sun * single_phase * exp(-towards);
+            float3 delta = position - sun_pos;
+            if (dot(delta, delta) > 400.0)
+            {
+                sun_pos = position;
+                local_sun = air.sun_irradiance(bench.origin.xyz + position * bench.origin.w, sun_dir);
+            }
+            if (any(local_sun > 0.0))
+            {
+                float full = bench_extinction();
+                // The march towards the sun stops where what it drops, the phase over the
+                // isotropic one times exp(-depth), is below exp(-bench.medium.w).
+                float depth_max = bench.medium.w + log(max(4.0 * PI * single_phase, 1.0));
+                float towards = walk.sun_depth(position, full, depth_max, sun_phase);
+                sun_phase = frac(sun_phase + PHASE_STEP);
+                radiance += extinction * transmittance * step_integral(step_depth) * dt * local_sun * single_phase * exp(-towards);
+            }
         }
+        float o_prev = 1.0 - transmittance;
         float point_depth = view_depth + along * step_depth;
         float at_point = transmittance * exp(-along * step_depth);
         view_depth += step_depth;
         transmittance *= exp(-step_depth);
         float opacity = 1.0 - transmittance;
-        while (seen && found < shares && (float(found) + drawn) / float(shares) < opacity)
+        if (seen)
         {
-            points[found] = float4(position, float(walk.cascade));
-            through_depth[found] = point_depth;
-            stop = bench.medium.z * at_point;
-            found++;
+            seen_opacity = opacity;
+            while (found < shares && (float(found) + drawn) / float(shares) < opacity)
+            {
+                points[found] = float4(position, float(walk.cascade));
+                through_depth[found] = point_depth;
+                stop = bench.medium.z * at_point;
+                found++;
+            }
+            uint b = min(uint(floor(opacity * float(shares))), shares - 1);
+            if (b != tail_bucket)
+            {
+                tail_bucket = b;
+                tail_weight = 0.0;
+            }
+            float bucket_lo = float(tail_bucket) / float(shares);
+            float w_in = opacity - max(o_prev, bucket_lo);
+            if (w_in > 0.0)
+            {
+                tail_weight += w_in;
+                if (rng.next4().x * tail_weight < w_in)
+                {
+                    tail_point = float4(position, float(walk.cascade));
+                    tail_depth = point_depth;
+                    if (found <= tail_bucket)
+                        stop = bench.medium.z * at_point;
+                }
+            }
         }
     }
 };
@@ -654,16 +743,37 @@ static const uint VIEW_NETWORK_POINTS_MAX = 4;
 // and cascade; once `view_network_points` has lit it, the light it scatters towards
 // the camera, before its share.
 RWStructuredBuffer<uint4> bench_points;
+// Cascade-binned point indices preserving intra-wave screen-space ray ordering.
+RWStructuredBuffer<uint> bench_point_order;
 // Per pixel, three entries: the march's single-scattered radiance and the view's
 // transmittance; then where along it the cloud lies, and where its points begin in
 // `bench_points` and how many there are; then the optical depth of the cloud behind
 // each of its points.
 RWStructuredBuffer<uint4> bench_pixel_points;
-// The points listed so far; `view_network_points`' groups; their count.
+// The points listed so far; `view_network_points`' groups; their count; sort groups; cascade histograms.
 RWStructuredBuffer<uint> bench_point_count;
+StructuredBuffer<uint> brick_cursor;
+static const uint CURSOR_PENDING_REMAINING = 29;
 static const uint POINT_GROUP_ROW = 1u << 10;
-static const uint POINT_GROUP_THREADS = 64;
+static const uint POINT_GROUP_THREADS = VIEW_GROUP_THREADS;
+static const uint SORT_GROUP_THREADS = 256;
 static const uint POINT_CASCADE_BITS = 3;
+static const uint SORT_X_STRIPS = 32;
+static const uint SORT_BINS = BRICK_CASCADES_MAX * SORT_X_STRIPS;
+static const uint SORT_HIST_OFFSET = 8;
+static const uint SORT_PREFIX_OFFSET = SORT_HIST_OFFSET + SORT_BINS;
+
+uint point_sort_bin(uint w)
+{
+    uint c = min(w & ((1u << POINT_CASCADE_BITS) - 1), BRICK_CASCADES_MAX - 1);
+    uint width = max(bench.render.x, 1u);
+    uint px = (w >> POINT_CASCADE_BITS) % width;
+    uint strip = min((px * SORT_X_STRIPS) / width, SORT_X_STRIPS - 1);
+    return c * SORT_X_STRIPS + strip;
+}
+
+static groupshared uint s_sort_hist[SORT_BINS];
+static groupshared uint s_sort_base[SORT_BINS];
 
 // The march of the view network's light: the sun's single scatter, and the points
 // that the network lights, listed for `view_network_points` with a wave's points
@@ -677,110 +787,230 @@ void view_network_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
-    NetworkMarch march = NetworkMarch(ray.dir, phases.y, ray.s.rng.next4().x, phases.x);
+    float4 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
+    NetworkMarch march = NetworkMarch(ray.dir, phases.y, phases.w, phases.x);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
+    float tail_w = 0.0;
+    uint n_full = march.finalize(tail_w);
     uint wave_found = WaveActiveSum(march.found);
     uint listed = 0;
-    if (WaveIsFirstLane())
+    if (WaveIsFirstLane() && wave_found > 0)
         InterlockedAdd(bench_point_count[0], wave_found, listed);
     uint first = WaveReadLaneFirst(listed) + WavePrefixSum(march.found);
     uint pixel = ray.s.pixel.y * bench.render.x + ray.s.pixel.x;
     for (uint k = 0; k < march.found; k++)
-        bench_points[first + k] = uint4(asuint(march.points[k].xyz), pixel << POINT_CASCADE_BITS | uint(march.points[k].w));
+    {
+        uint c = min(uint(march.points[k].w), BRICK_CASCADES_MAX - 1);
+        bench_points[first + k] = uint4(asuint(march.points[k].xyz), pixel << POINT_CASCADE_BITS | c);
+    }
     bench_pixel_points[3 * pixel] = uint4(asuint(march.radiance), asuint(march.transmittance));
-    bench_pixel_points[3 * pixel + 1] = uint4(asuint(depth), first, march.found, 0);
+    bench_pixel_points[3 * pixel + 1] = uint4(asuint(depth), first, march.found | (n_full << 4), asuint(tail_w));
     float4 onward = 0.0;
     for (uint k = 0; k < march.found; k++)
         onward[k] = march.onward(k);
     bench_pixel_points[3 * pixel + 2] = asuint(onward);
 }
 
-// `view_network_points`' groups, for the points the march listed, whose count it
-// starts again from for the next frame's march.
+// Phase 0 (`bench.samples.z == 0`): prepares indirect dispatch groups for (cascade, X-strip)
+// counting, sorting, and network evaluation, resetting `bench_point_count[0]` and the 256
+// histogram bins. Phase 1 (`bench.samples.z != 0`): turns bin counts into prefix offsets.
 [shader("compute")]
-[numthreads(1, 1, 1)]
-void view_network_point_groups()
+[numthreads(SORT_BINS, 1, 1)]
+void view_network_point_groups(uint index: SV_GroupIndex)
 {
-    uint count = bench_point_count[0];
-    uint groups = (count + POINT_GROUP_THREADS - 1) / POINT_GROUP_THREADS;
-    bench_point_count[1] = min(groups, POINT_GROUP_ROW);
-    bench_point_count[2] = (groups + POINT_GROUP_ROW - 1) / POINT_GROUP_ROW;
-    bench_point_count[3] = 1;
-    bench_point_count[4] = count;
-    bench_point_count[0] = 0;
+    if (bench.samples.z == 0)
+    {
+        if (index == 0)
+        {
+            uint count = bench_point_count[0];
+            uint groups = (count + POINT_GROUP_THREADS - 1) / POINT_GROUP_THREADS;
+            bench_point_count[1] = min(groups, POINT_GROUP_ROW);
+            bench_point_count[2] = (groups + POINT_GROUP_ROW - 1) / POINT_GROUP_ROW;
+            bench_point_count[3] = 1;
+            bench_point_count[4] = count;
+            bench_point_count[0] = 0;
+
+            uint sort_groups = (count + SORT_GROUP_THREADS - 1) / SORT_GROUP_THREADS;
+            bench_point_count[5] = min(sort_groups, POINT_GROUP_ROW);
+            bench_point_count[6] = (sort_groups + POINT_GROUP_ROW - 1) / POINT_GROUP_ROW;
+            bench_point_count[7] = 1;
+        }
+        bench_point_count[SORT_HIST_OFFSET + index] = 0;
+    }
+    else
+    {
+        uint n = bench_point_count[SORT_HIST_OFFSET + index];
+        bench_point_count[SORT_HIST_OFFSET + index] = 0;
+        s_sort_hist[index] = n;
+        GroupMemoryBarrierWithGroupSync();
+        if (index == 0)
+        {
+            uint prefix = 0;
+            for (uint b = 0; b < SORT_BINS; b++)
+            {
+                uint c = s_sort_hist[b];
+                s_sort_base[b] = prefix;
+                prefix += c;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        bench_point_count[SORT_PREFIX_OFFSET + index] = s_sort_base[index];
+    }
+}
+
+// Counts points across 256 (cascade, X-strip) bins using workgroup-shared privatization.
+[shader("compute")]
+[numthreads(SORT_GROUP_THREADS, 1, 1)]
+void view_network_count_cascades(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
+{
+    s_sort_hist[index] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint at = (group.y * POINT_GROUP_ROW + group.x) * SORT_GROUP_THREADS + index;
+    if (at < bench_point_count[4])
+        InterlockedAdd(s_sort_hist[point_sort_bin(bench_points[at].w)], 1u);
+    GroupMemoryBarrierWithGroupSync();
+
+    uint n = s_sort_hist[index];
+    if (n > 0)
+        InterlockedAdd(bench_point_count[SORT_HIST_OFFSET + index], n);
+}
+
+// Scatters point indices into `bench_point_order` grouped by (cascade, 32 vertical screen
+// strips) while preserving intra-wave 2D screen-tile ray ordering via subgroup leader election.
+[shader("compute")]
+[numthreads(SORT_GROUP_THREADS, 1, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformBallot, spvGroupNonUniformVote)]
+void view_network_sort_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
+{
+    uint at = (group.y * POINT_GROUP_ROW + group.x) * SORT_GROUP_THREADS + index;
+    if (at >= bench_point_count[4])
+        return;
+    uint bin = point_sort_bin(bench_points[at].w);
+    bool done = false;
+    for (uint iter = 0; iter < 32; iter++)
+    {
+        if (!done)
+        {
+            uint leader_bin = WaveReadLaneFirst(bin);
+            bool match = (bin == leader_bin);
+            uint wave_cnt = WaveActiveCountBits(match);
+            uint base = 0;
+            if (WaveIsFirstLane())
+                InterlockedAdd(bench_point_count[SORT_PREFIX_OFFSET + leader_bin], wave_cnt, base);
+            base = WaveReadLaneFirst(base);
+            if (match)
+            {
+                bench_point_order[base + WavePrefixCountBits(match)] = at;
+                done = true;
+            }
+        }
+        if (WaveActiveAllTrue(done))
+            break;
+    }
+}
+
+bool brick_point_lookup(float3 pos, uint cascade, uint2 rows, out uint word, out float3 low)
+{
+    float edge = view_cascade_edge(cascade);
+    float inv_edge = view_cascade_inv_edge(cascade);
+    float3 corner = view_cascade_corner(cascade);
+    uint3 ext = bricks.extent.xyz;
+    uint3 brick = min(uint3(max((pos - corner) * inv_edge, 0.0)), ext - 1);
+    word = 0;
+    low = corner + float3(brick) * edge;
+    if (brick.y < rows.x || brick.y >= rows.y)
+        return false;
+    if ((brick_groups[group_index(cascade, brick / GROUP_BRICKS)] & GROUP_OCCUPIED) == 0)
+        return false;
+    word = brick_table[brick_index(cascade, brick)];
+    return (word & BRICK_SOLID) != 0 || (word >> BRICK_SLOT_SHIFT) != 0;
+}
+
+float brick_point_density(float3 pos, uint cascade, uint word, float3 low)
+{
+    if ((word & BRICK_SOLID) != 0)
+        return 1.0;
+    uint slot = word >> BRICK_SLOT_SHIFT;
+    if (slot == 0)
+        return 0.0;
+    float3 within = saturate((pos - low) * view_cascade_inv_edge(cascade)) * float(BRICK_VOXELS);
+    float3 texel = float3(slot_texel(slot - 1)) + 0.5 + within;
+    float root = brick_voxels.SampleLevel(linear_clamp, texel * bricks.texel.xyz, 0.0);
+    return root * root;
 }
 
 // With CLOUD_BENCH_VIEW_AVERAGE, the point the view network takes for `pos`, a point of
-// cascade `near` or a later one, in `walk`: one drawn evenly within a ball a mean free path
+// cascade `near` or a later one: one drawn evenly within a ball a mean free path
 // across about it at the cloud's mean density there (the pyramid's first level), which a
 // frame draws anew, so that the frames' light is the network's averaged over the length
 // past which light that has scattered again is smooth. `pos` itself where the drawn point
 // is air.
-float3 averaged_point(float3 pos, uint near, inout BrickWalk walk, inout Rng rng)
+float3 averaged_point(float3 pos, uint near, inout uint cascade, inout uint word, inout float3 low, out float sampled_density, inout Rng rng)
 {
-    float density = pyramid_reads_in(pos, brick_edge(walk.cascade), walk.cascade).x;
+    sampled_density = -1.0;
+    float density = pyramid_base_density(pos, cascade, view_cascade_corner(cascade), view_cascade_inv_edge(cascade));
     if (density <= 0.0)
         return pos;
     float4 u = rng.next4();
-    float3 drawn = pos + 0.5 / (bench_extinction() * density) * pow(u.z, 1.0 / 3.0) * sample_sphere_uniform(u.xy);
-    BrickWalk there = BrickWalk(drawn, frame.sun_direction.xyz, 0.0, near);
-    if (!there.active() || there.air() || there.density(drawn) <= 0.0)
+    float radius = 0.5 / (bench_extinction() * density);
+    if ((bench.options.z & CLOUD_BENCH_VIEW_AVERAGE_CAP) != 0)
+        radius = min(radius, view_cascade_edge(cascade));
+    float3 drawn = pos + radius * pow(u.z, 1.0 / 3.0) * sample_sphere_uniform(u.xy);
+    uint dc = view_cascade_of(drawn, near);
+    if (dc >= bricks.size.y)
         return pos;
-    walk = there;
+    uint d_word;
+    float3 d_low;
+    if (!brick_point_lookup(drawn, dc, view_brick_rows(dc), d_word, d_low))
+        return pos;
+    float d_dens = brick_point_density(drawn, dc, d_word, d_low);
+    if (d_dens <= 0.0)
+        return pos;
+    cascade = dc;
+    word = d_word;
+    low = d_low;
+    sampled_density = d_dens;
     return drawn;
 }
 
-// The view network's light at the points the march listed, and with
-// CLOUD_BENCH_NARROW_MIPS its narrow taps read from the bricks' mips: a kernel to each,
-// as the mips' reads in the first would slow it even where it skips them.
+// The view network's light at the points the march listed, ordered by cascade.
 [shader("compute")]
 [numthreads(POINT_GROUP_THREADS, 1, 1)]
 void view_network_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
 {
-    light_point<false>(group, index);
-}
+    load_view_network_shared(index, POINT_GROUP_THREADS, brick_cursor[CURSOR_PENDING_REMAINING]);
 
-[shader("compute")]
-[numthreads(POINT_GROUP_THREADS, 1, 1)]
-void view_network_points_mips(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
-{
-    light_point<true>(group, index);
-}
-
-// The view network's light at a point the march listed, MIPS `view_light`'s.
-void light_point<let MIPS : bool>(uint3 group, uint index)
-{
-    uint at = (group.y * POINT_GROUP_ROW + group.x) * POINT_GROUP_THREADS + index;
-    if (at >= bench_point_count[4])
+    uint tid = (group.y * POINT_GROUP_ROW + group.x) * POINT_GROUP_THREADS + index;
+    if (tid >= bench_point_count[4])
         return;
+    uint at = bench_point_order[tid];
     uint4 listed = bench_points[at];
     float3 pos = asfloat(listed.xyz);
     uint pixel = listed.w >> POINT_CASCADE_BITS;
     float3 view = camera_direction(float2(pixel % bench.render.x, pixel / bench.render.x) + 0.5 + bench.jitter.xy, float2(bench.render.xy));
-    Light light = Light();
     float3 radiance = 0.0;
     uint near = listed.w & ((1u << POINT_CASCADE_BITS) - 1);
-    BrickWalk walk = BrickWalk(pos, light.sun_direction, 0.0, near);
-    if (walk.active() && !walk.air())
+    uint c = view_cascade_of(pos, near);
+    uint word = 0;
+    float3 low = 0.0;
+    if (c < bricks.size.y && brick_point_lookup(pos, c, view_brick_rows(c), word, low))
     {
+        float density = -1.0;
         if ((bench.options.z & CLOUD_BENCH_VIEW_AVERAGE) != 0)
         {
             Rng rng = Rng(uint2(pixel, at), bench.render.z + frame.frame.w);
-            pos = averaged_point(pos, near, walk, rng);
+            pos = averaged_point(pos, near, c, word, low, density, rng);
         }
-        float towards = walk.sun_depth(pos, bench_extinction(), FLOAT_MAX, 0.5);
-        float past = max(sun_ray_depth(walk.cascade, pos) - towards, 0.0);
+        if (density < 0.0)
+            density = brick_point_density(pos, c, word, low);
+        uint slot = word >> BRICK_SLOT_SHIFT;
+        float sun_l1 = dot(abs(frame.sun_direction.xyz), 1.0);
+        float towards = slot != 0 ? traced_depth_of_fast(slot - 1, c, low, view_cascade_edge(c), pos, sun_l1, traced_inv_texels())
+            : -log(max(cascade_shadow(c, pos, view_sun_shadow_band()), 1e-6)) / (1.0 - cloud_phase_mean_cosine(true));
+        float past = max(sun_ray_depth(c, pos) - towards, 0.0);
         float onward = asfloat(bench_pixel_points[3 * pixel + 2][at - bench_pixel_points[3 * pixel + 1].y]);
-        float sky[SKY_NODES];
-        radiance = light.sun * view_light<MIPS>(pos, view, walk.cascade, towards, past, onward, walk.density(pos), sky);
-        if (light.sky)
-        {
-            for (uint node = 0; node < SKY_NODES; node++)
-                radiance += sky[node] * bench_sun.Load(int3(1 + SH3_COUNT + node, 0, 0)).rgb;
-            // The nodes fit the sky by least squares, which can dip below zero by a bright horizon.
-            radiance = max(radiance, 0.0);
-        }
+        radiance = view_light_radiance(index, pos, view, c, towards, past, onward, density);
     }
     bench_points[at] = uint4(asuint(radiance), 0);
 }
@@ -794,14 +1024,20 @@ void view_network_gather(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
+    float4 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     uint pixel = ray.s.pixel.y * bench.render.x + ray.s.pixel.x;
     uint4 marched = bench_pixel_points[3 * pixel];
     uint4 points = bench_pixel_points[3 * pixel + 1];
+    // Full opacity shares weigh 1 / shares each; the last partial share's point weighs
+    // exactly the opacity left over, so thin cloud never drops to no point or jumps a share.
+    uint count = points.z & 15u;
+    uint n_full = points.z >> 4u;
+    float share = 1.0 / float(clamp(bench.detail.w, 1, VIEW_NETWORK_POINTS_MAX));
+    float tail_w = asfloat(points.w);
     float3 lit = 0.0;
-    for (uint k = 0; k < points.z; k++)
-        lit += asfloat(bench_points[points.y + k].xyz);
-    float3 radiance = asfloat(marched.xyz) + lit / float(clamp(bench.detail.w, 1, VIEW_NETWORK_POINTS_MAX));
+    for (uint k = 0; k < count; k++)
+        lit += (k < n_full ? share : tail_w) * asfloat(bench_points[points.y + k].xyz);
+    float3 radiance = asfloat(marched.xyz) + lit;
     float transmittance = asfloat(marched.w);
     float depth = asfloat(points.x);
     radiance = Light().through_air(ray.dir, radiance, float3(transmittance), depth, phases.z);
@@ -820,7 +1056,7 @@ void sphere_light_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = approximation_ray(thread.xy);
     if (!ray.s.valid)
         return;
-    float3 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
+    float4 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     LightMarch march = LightMarch(ray.dir, phases.y);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
     float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);

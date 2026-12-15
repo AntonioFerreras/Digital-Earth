@@ -40,6 +40,7 @@ pub const TonescalePreset = enum(u32) {
     marvelous_tonescape,
     arriba_tonecall,
     dagrinchi_tone,
+    digital_camera,
 };
 
 pub const RecordError = gpu.Error || error{UnknownCameraResponse};
@@ -188,4 +189,97 @@ test "auto exposure passes through its table, stays within each span, and holds 
     }
     try testing.expectEqual(auto_exposure_table[0][1], autoExposure(-1));
     try testing.expectEqual(auto_exposure_table[auto_exposure_table.len - 1][1], autoExposure(2));
+}
+
+test "camera responses encode sRGB once, and digital_camera brightens highlights" {
+    const Luts = @import("../assets/Luts.zig");
+    const createTestDevice = @import("../gpu/test_gpu.zig").createTestDevice;
+
+    const device = try createTestDevice();
+    defer device.deinit();
+    var lut_dir = try std.Io.Dir.cwd().openDir(testing.io, "LUT", .{});
+    defer lut_dir.close(testing.io);
+    var host_luts: Luts = try .load(testing.allocator, testing.io, lut_dir);
+    defer host_luts.deinit(testing.allocator);
+    var luts: GpuLuts = try .init(testing.allocator, device, &host_luts);
+    defer luts.deinit(testing.allocator);
+    const post: Post = try .init(device);
+    defer post.deinit();
+
+    // Thread (1, 0) on a 2x2 image reads flipped pixel (1, 1), where uv = (0.5, 0.5)
+    // and vignette == 1.0; exposure 7.406 cancels ORIGINAL_ESTIMATOR_STOPS (-7.406).
+    const accum: gpu.Texture = try .init(device, .{
+        .kind = .@"2d",
+        .format = .rgba32_float,
+        .width = 2,
+        .height = 2,
+        .depth_or_layers = 1,
+        .usage = .{ .shader_resource = true, .copy_destination = true },
+        .label = "post test accum",
+    });
+    defer accum.deinit();
+    const image: gpu.Texture = try .init(device, .{
+        .kind = .@"2d",
+        .format = .rgba8_unorm,
+        .width = 2,
+        .height = 2,
+        .depth_or_layers = 1,
+        .usage = .{ .unordered_access = true, .copy_source = true },
+        .label = "post test image",
+    });
+    defer image.deinit();
+
+    const mid_samples = [4][4]f32{ .{ 0, 0, 0, 1 }, .{ 0, 0, 0, 1 }, .{ 0, 0, 0, 1 }, .{ 0.1, 0.1, 0.1, 1 } };
+    try accum.upload(device, .{ .x = 0, .y = 0, .z = 0, .width = 2, .height = 2, .depth = 1 }, std.mem.sliceAsBytes(&mid_samples), 2 * 4 * @sizeOf(f32));
+
+    const run = struct {
+        fn call(p: Post, dev: gpu.Device, gl: *const GpuLuts, acc: gpu.Texture, img: gpu.Texture, t: Tone) ![4][4]u8 {
+            const cmd: gpu.CommandList = try .begin(dev);
+            const rec = p.record(cmd, gl, acc, img, t, 1);
+            try cmd.submit(null);
+            try rec;
+            var out: [4][4]u8 = undefined;
+            try img.read(dev, 0, std.mem.sliceAsBytes(&out));
+            return out;
+        }
+    }.call;
+
+    // Linear 0.1 through Canon-EOS-5D-Mark-II is ~0.514 sRGB (~131/255); double-applying
+    // srgb_oetf would have pushed it to ~0.744 (~190/255).
+    const canon_pixels = try run(post, device, &luts, accum, image, .{
+        .exposure = 7.406,
+        .saturation = 1.0,
+        .contrast = 0,
+        .tonescale = .high_contrast,
+        .tone_map = false,
+        .camera_response = "Canon-EOS-5D-Mark-II",
+        .gamma = 1,
+    });
+    try testing.expectApproxEqAbs(0.514, @as(f64, @floatFromInt(canon_pixels[1][1])) / 255.0, 0.02);
+
+    // Highlight at linear 2.0 (~+3.5 stops over middle grey): digital_camera reaches
+    // near peak white while high_contrast still rolls off around ~0.85 sRGB.
+    const hi_samples = [4][4]f32{ .{ 0, 0, 0, 1 }, .{ 0, 0, 0, 1 }, .{ 0, 0, 0, 1 }, .{ 2.0, 2.0, 2.0, 1 } };
+    try accum.upload(device, .{ .x = 0, .y = 0, .z = 0, .width = 2, .height = 2, .depth = 1 }, std.mem.sliceAsBytes(&hi_samples), 2 * 4 * @sizeOf(f32));
+
+    const hc_pixels = try run(post, device, &luts, accum, image, .{
+        .exposure = 7.406,
+        .saturation = 1.0,
+        .contrast = 0,
+        .tonescale = .high_contrast,
+        .tone_map = true,
+        .camera_response = "Neutral",
+        .gamma = 1,
+    });
+    const dc_pixels = try run(post, device, &luts, accum, image, .{
+        .exposure = 7.406,
+        .saturation = 1.0,
+        .contrast = 0,
+        .tonescale = .digital_camera,
+        .tone_map = true,
+        .camera_response = "Neutral",
+        .gamma = 1,
+    });
+    try testing.expect(dc_pixels[1][1] > hc_pixels[1][1] + 25);
+    try testing.expect(dc_pixels[1][1] >= 250);
 }

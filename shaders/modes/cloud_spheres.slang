@@ -509,7 +509,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     if (thread.x >= side * side)
         return;
     float edge = pool.sky.x;
-    float2 camera = to_bench(frame.camera_position.xyz).xz;
+    float2 camera = camera_bench().xz;
     int2 tile = sky_tile(camera) - int(side / 2) + int2(thread.x % side, thread.x / side);
     uint block = sky_block(tile);
     float planet = PLANET_RADIUS / bench.origin.w;
@@ -622,6 +622,7 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
     float curve = dot(at, at) / (2.0 * planet);
     CloudRecord record;
     record.place = float4(at.x, pool.sky.y + ROW_DEPTH * ((cumulus ? 0.0 : scale) - pool.sky.z) - curve + base_lift, at.y, scale);
+    float4 profile = float4(0.0);
     if (cumulus)
     {
         // Cloud-core adiabatic liquid-water fraction: fresh updrafts (~0.65-0.95),
@@ -632,21 +633,46 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
         // Airmass-coherent droplet number with modest cloud-to-cloud spread and dilution in decay.
         float sky_n = exp(lerp(log(1.2e8), log(4.2e8), hash_unit(pcg4d(uint4(0, 0, 97, pool.counts.y)).x)));
         float droplets = clamp(sky_n * exp(lerp(-0.55, 0.55, hash_unit(water.z))) * lerp(1.0, 0.55, lifecycle_stage), pool.droplets.x, pool.droplets.y);
-        cloud_profiles_target[block] = float4(record.place.y, f0, droplets, lerp(pool.water.z, pool.water.w, hash_unit(water.y)));
+        profile = float4(record.place.y, f0, droplets, lerp(pool.water.z, pool.water.w, hash_unit(water.y)));
     }
-    // A cloud as many times larger looks as large from as many times farther.
+    // Quantize distance-based sphere LOD to 32-sphere steps with hysteresis against the
+    // held cloud record so smooth camera translation does not invalidate hundreds of
+    // clouds every frame.
     float away = distance(at, camera) / size;
     float thinned = away <= pool.far.x ? 0.0 : away >= pool.far.y ? 1.0 : (away - pool.far.x) / (pool.far.y - pool.far.x);
-    float spheres = lerp(float(CLOUD_SPHERES_MAX), pool.far.z, thinned);
-    float whole = ceil(spheres);
-    record.turn = float4(cos(turn), sin(turn), 0.0, spheres - (whole - 1.0));
-    record.seed = uint4(hash.w, holds ? uint(whole) : 0, pool.counts.w, cumulus ? encode_lifecycle(lifecycle_stage) : 0u);
+    float raw_spheres = lerp(float(CLOUD_SPHERES_MAX), pool.far.z, thinned);
+    float step_sz = 32.0;
+    float q_spheres = clamp(round(raw_spheres / step_sz) * step_sz, pool.far.z, float(CLOUD_SPHERES_MAX));
     float span = log(pool.sizes.y / pool.sizes.x);
     record.shape = cumulus ? shape : float4(pool.cover.w, span > 0.0 ? log(size / pool.sizes.x) / span : 0.0, 0.0, 0.0);
+    uint lifecycle_code = cumulus ? encode_lifecycle(lifecycle_stage) : 0u;
     CloudRecord held = cloud_records_target[block];
+    bool same_cloud = all(held.place == record.place) && held.seed.x == hash.w && held.seed.z == pool.counts.w
+        && held.seed.w == lifecycle_code && all(held.shape == record.shape);
+    uint target_whole = holds ? uint(q_spheres) : 0u;
+    if (holds && same_cloud && held.seed.y > 0u && abs(raw_spheres - float(held.seed.y)) < 0.75 * step_sz)
+        target_whole = held.seed.y;
+    record.turn = float4(cos(turn), sin(turn), 0.0, 1.0);
+    record.seed = uint4(hash.w, target_whole, pool.counts.w, lifecycle_code);
     bool same = all(held.place == record.place) && all(held.turn == record.turn) && all(held.seed == record.seed) && all(held.shape == record.shape);
-    cloud_grows_target[block] = !same || block % pool.grow.y == pool.grow.x ? 1 : 0;
-    cloud_records_target[block] = record;
+    bool round_grow = pool.grow.y > 0 && (block % pool.grow.y == pool.grow.x);
+    bool want_grow = !same || round_grow;
+    uint budget = pool.grow.z;
+    bool allowed = want_grow;
+    if (!same && budget > 0)
+    {
+        uint taken;
+        InterlockedAdd(cloud_grows_target[pool.grow.w], 1, taken);
+        if (taken >= budget)
+            allowed = false;
+    }
+    cloud_grows_target[block] = allowed ? 1 : 0;
+    if (allowed || same)
+    {
+        cloud_records_target[block] = record;
+        if (cumulus)
+            cloud_profiles_target[block] = profile;
+    }
 }
 
 // A step of non-cumulus growth.
@@ -2100,6 +2126,8 @@ float2 sphere_band_16(CloudRecord cloud, float4 sphere, float part_unit, float r
 [require(spvGroupNonUniform, spvGroupNonUniformVote, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot, spvGroupNonUniformShuffle)]
 void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
 {
+    if (group.x == 0 && lane == 0 && pool.grow.w > 0)
+        cloud_grows_target[pool.grow.w] = 0;
     if (group.x >= pool.counts.x || cloud_grows_target[group.x] == 0)
         return;
     CloudRecord record = cloud_records[group.x];

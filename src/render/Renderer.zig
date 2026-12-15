@@ -154,6 +154,8 @@ pub const Frame = struct {
     cloud_bench: uniforms.CloudBenchUniforms,
     cloud_volumes: [scene.CloudBench.volume_count]scene.CloudBench.Placement = @splat(.{}),
     cloud_upscaling: scene.CloudBench.Upscaling = .{},
+    cloud_bricks_budget: u32 = 8192,
+    cloud_wind_active: bool = false,
     /// How far the camera moved since the previous frame, metres, taken from its f64
     /// positions.
     camera_step: [3]f32 = @splat(0),
@@ -354,6 +356,12 @@ pub fn size(renderer: *const Renderer) [2]u32 {
 /// Records one sample per pixel from the active mode and the display pass into one
 /// command list and submits it; nothing waits for the GPU.
 pub fn render(renderer: *Renderer, view: View, tone: Post.Tone) Post.RecordError!void {
+    return renderer.renderSignaled(view, tone, null);
+}
+
+/// Same as `render`, optionally signaling `fence_signal` once the submitted GPU work
+/// completes (used by the interactive viewer to bound frames in flight).
+pub fn renderSignaled(renderer: *Renderer, view: View, tone: Post.Tone, fence_signal: ?gpu.Fence.Signal) Post.RecordError!void {
     var frame_uniforms = renderer.frame_uniforms;
     view.writeUniforms(&frame_uniforms, renderer.size());
     if (!std.meta.eql(frame_uniforms, renderer.frame_uniforms)) frame_uniforms.frame[0] = 0;
@@ -368,12 +376,19 @@ pub fn render(renderer: *Renderer, view: View, tone: Post.Tone) Post.RecordError
         if (changed and renderer.tiles) frame_uniforms.frame[0] = 0;
     };
 
+    var cloud_bench_u = renderer.cloud_bench.benchUniforms(renderer.single_scattering, renderer.size());
+    const bench_units: f64 = scene.CloudBench.origin[3];
+    cloud_bench_u.exposure[1] = @floatCast((view.position[0] - @as(f64, scene.CloudBench.origin[0])) / bench_units);
+    cloud_bench_u.exposure[2] = @floatCast((view.position[1] - @as(f64, scene.CloudBench.origin[1])) / bench_units);
+    cloud_bench_u.exposure[3] = @floatCast((view.position[2] - @as(f64, scene.CloudBench.origin[2])) / bench_units);
     const frame: Frame = .{
         .uniforms = frame_uniforms,
         .scene = renderer.sceneUniforms(),
-        .cloud_bench = renderer.cloud_bench.benchUniforms(renderer.single_scattering, renderer.size()),
+        .cloud_bench = cloud_bench_u,
         .cloud_volumes = renderer.cloud_bench.volumes,
         .cloud_upscaling = renderer.cloud_bench.upscaling,
+        .cloud_bricks_budget = renderer.cloud_bench.bricks_budget,
+        .cloud_wind_active = renderer.cloud_bench.sky_wind_m_s != 0,
         .camera_step = if (renderer.previous_position) |previous| @as(@Vector(3, f32), @floatCast(view.position - previous)) else @splat(0),
         .exposure = @floatCast(tone.exposure),
         .accum = renderer.accum,
@@ -396,8 +411,14 @@ pub fn render(renderer: *Renderer, view: View, tone: Post.Tone) Post.RecordError
             );
         },
     };
-    try command_list.submit(if (streamer) |s| s.signal() else null);
-    if (streamer) |s| s.submitted();
+    try command_list.submit(if (streamer) |s| s.signal() else fence_signal);
+    if (streamer) |s| {
+        s.submitted();
+        if (fence_signal) |sig| {
+            const sig_cmd: gpu.CommandList = try .begin(renderer.shared.device);
+            try sig_cmd.submit(sig);
+        }
+    }
     try recorded;
 
     frame_uniforms.frame[0] += 1;

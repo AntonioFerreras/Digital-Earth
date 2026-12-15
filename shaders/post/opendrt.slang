@@ -47,7 +47,7 @@ struct Tonescale
 
 // Upstream order, mirrored by `Post.TonescalePreset`. A module the preset
 // disables has amount 0 here, the identity of Contrast High and Contrast Low.
-static const Tonescale TONESCALE_PRESETS[7] = {
+static const Tonescale TONESCALE_PRESETS[8] = {
     { 11.1, 1.4, 0.5, 0.001, 0.005, 0.0, 1.0, 4.0, 1.0, 0.5, 1.0 },   // High-Contrast
     { 11.1, 1.4, 0.5, 0.001, 0.005, 0.0, 1.0, 4.0, 0.0, 0.5, 1.0 },   // Low-Contrast
     { 10.0, 1.0, 0.245, 0.02, 0.0, 0.55, 0.0, 2.0, 1.13, 1.0, 1.0 },  // ACES-1.x
@@ -55,6 +55,7 @@ static const Tonescale TONESCALE_PRESETS[7] = {
     { 6.0, 1.5, 0.5, 0.003, 0.01, 0.25, 0.0, 4.0, 1.0, 1.0, 1.0 },    // Marvelous Tonescape
     { 11.1, 1.05, 0.5, 0.1, 0.015, 0.0, 0.0, 2.0, 2.0, 0.2, 1.0 },    // Arriba Tonecall
     { 10.42, 1.2, 0.5, 0.02, 0.0, 0.0, 1.0, 1.0, 0.0, 0.6, 1.0 },     // DaGrinchi Tone
+    { 13.5, 1.4, -0.4, 0.005, 0.0, 0.35, 0.0, 3.0, 0.8, 0.6, 1.0 },   // Digital Camera
 };
 
 static const float3x3 REC709_TO_XYZ = float3x3(

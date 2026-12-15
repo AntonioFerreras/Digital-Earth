@@ -28,6 +28,12 @@ public float3 to_bench(float3 world)
     return (world - bench.origin.xyz) / bench.origin.w;
 }
 
+// Camera position in bench units, subtracted from `bench.origin` on host in f64.
+public float3 camera_bench()
+{
+    return bench.exposure.yzw;
+}
+
 // Along an axis a ray moves less than this fraction of its length, it is taken not to
 // cross cells: such a ray's steps along it are far longer than any cell, and their
 // crossing distances would exceed what floats resolve, so that a walk never finishes.
@@ -83,6 +89,39 @@ public static const uint SKY_NODES = SKY_GRID_NODES + SKY_SUN_NODES;
 // The nodes a direction is weighed between: four of the grid, a pole's repeated, and two
 // of the sun's, the outer weighing nothing past the last.
 public static const uint SKY_NODE_REACH = 6;
+
+// Pre-baked clear-sky node table indexed by (local sun zenith cosine, altitude) with one
+// array layer per sky node (`bake_sky_table` in modes/cloud_bench_sky.slang). Signed-sqrt
+// spacing in mu_s concentrates texels across twilight and sunset; quadratic spacing in
+// altitude concentrates texels in the cloud layer.
+public static const uint SKY_TABLE_MU = 64;
+public static const uint SKY_TABLE_ALT = 6;
+public static const float SKY_TABLE_MU_MIN = -0.15;
+public static const float SKY_TABLE_ALT_MAX = 16000.0;
+
+public Texture2DArray<float4> bench_sky_nodes_table;
+
+public float2 sky_table_params(uint mu_idx, uint alt_idx)
+{
+    float s_min = -sqrt(-SKY_TABLE_MU_MIN);
+    float s = lerp(s_min, 1.0, float(mu_idx) / float(SKY_TABLE_MU - 1));
+    float mu_s = s * abs(s);
+    float v = float(alt_idx) / float(SKY_TABLE_ALT - 1);
+    float alt_m = SKY_TABLE_ALT_MAX * v * v;
+    return float2(mu_s, alt_m);
+}
+
+public float2 sky_table_uv(float mu_s, float alt_m)
+{
+    float s_min = -sqrt(-SKY_TABLE_MU_MIN);
+    float s = (mu_s < 0.0 ? -1.0 : 1.0) * sqrt(abs(mu_s));
+    float u = saturate((s - s_min) / (1.0 - s_min));
+    float v = sqrt(saturate(alt_m / SKY_TABLE_ALT_MAX));
+    return float2(
+        (0.5 + u * float(SKY_TABLE_MU - 1)) / float(SKY_TABLE_MU),
+        (0.5 + v * float(SKY_TABLE_ALT - 1)) / float(SKY_TABLE_ALT)
+    );
+}
 
 uint sky_grid_node(uint height, uint turn)
 {

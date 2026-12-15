@@ -34,6 +34,10 @@ placed: [scene.CloudBench.volume_count]Record,
 clouds_room: u32,
 /// The frames made so far, whose count picks a sky's round.
 frames: u32,
+/// Remaining periodic regrow rounds after a cloud/billow shape edit (0 = skip periodic regrow).
+dirty_rounds: u32,
+/// Whether the sky's sphere pool has completed its initial unbudgeted cold build.
+initialized: bool,
 
 /// The clouds the pool has blocks for at most.
 pub const clouds_max = 96 * 96;
@@ -112,13 +116,15 @@ pub fn init(device: gpu.Device, clouds_room: u32) gpu.Kernel.LayoutError!Spheres
     const profiles = try initBuffer(device, clouds_room, [4]f32, "cloud profiles");
     errdefer profiles.deinit();
     const grows: gpu.Buffer = try .init(device, .{
-        .size = clouds_room * @sizeOf(u32),
+        .size = (clouds_room + 1) * @sizeOf(u32),
         .element_size = @sizeOf(u32),
         .usage = .{ .shader_resource = true, .unordered_access = true, .copy_destination = true },
         .memory = .device,
         .label = "cloud grows",
     }, null);
     errdefer grows.deinit();
+    const zero_counter: [1]u32 = .{0};
+    try grows.upload(device, @as(u64, clouds_room) * @sizeOf(u32), std.mem.asBytes(&zero_counter));
     const place_clouds: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "place_clouds", &.{});
     errdefer place_clouds.deinit();
     const grow: CloudBench.Kernel = try .init(device, "modes/cloud_spheres", "grow", &.{});
@@ -139,6 +145,8 @@ pub fn init(device: gpu.Device, clouds_room: u32) gpu.Kernel.LayoutError!Spheres
         .placed = undefined,
         .clouds_room = clouds_room,
         .frames = 0,
+        .dirty_rounds = 0,
+        .initialized = false,
     };
 }
 
@@ -249,14 +257,31 @@ pub fn rows(elements: u64) [3]u32 {
     return .{ @intCast(@min(elements, thread_row)), @intCast(@max(std.math.divCeil(u64, elements, thread_row) catch unreachable, 1)), 1 };
 }
 
+/// Schedules one full sweep across `rounds` frames (e.g. after cloud/billow slider edits).
+pub fn markShapeDirty(spheres: *Spheres, rounds: u32) void {
+    spheres.dirty_rounds = @max(spheres.dirty_rounds, rounds);
+}
+
+/// Resets initialization so the next `make` grows every cloud without a per-frame cap.
+pub fn forget(spheres: *Spheres) void {
+    spheres.initialized = false;
+    spheres.dirty_rounds = 0;
+}
+
 /// Grows the spheres of the clouds that grow this frame, a sky's in `rounds`, with
-/// their billows' bands.
-pub fn make(spheres: *Spheres, run: CloudBench.Run, rounds: u32) gpu.Error!void {
+/// their billows' bands. When `budget > 0` and the sky is already initialized, caps
+/// `!same` regrows per frame and skips periodic rounds once `dirty_rounds` drains to 0.
+pub fn make(spheres: *Spheres, run: CloudBench.Run, rounds: u32, budget: u32) gpu.Error!void {
     assert(std.math.isPowerOfTwo(rounds));
     const clouds = spheres.shared.counts[0];
     if (clouds == 0) return;
-    spheres.shared.grow = .{ spheres.frames & (rounds - 1), rounds, 0, 0 };
+    const cold = !spheres.initialized or rounds == 1 or budget == 0;
+    const active_rounds: u32 = if (cold) 1 else if (spheres.dirty_rounds > 0) rounds else 0;
+    if (!cold and spheres.dirty_rounds > 0) spheres.dirty_rounds -= 1;
+    const grow_budget: u32 = if (cold) 0 else budget;
+    spheres.shared.grow = .{ if (active_rounds > 0) spheres.frames & (active_rounds - 1) else 0, active_rounds, grow_budget, spheres.clouds_room };
     spheres.frames +%= 1;
+    spheres.initialized = true;
     if (spheres.shared.counts[2] > 0) {
         try run.dispatch(spheres.place_clouds, spheres.place_clouds.groups(.{ clouds, 1, 1 }));
         try run.lap("spheres: place");

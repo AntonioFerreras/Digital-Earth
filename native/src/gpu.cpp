@@ -529,6 +529,55 @@ en_status en_device_wait_idle(en_device *device) {
         [&] { en::check(en::deref(device, "device").queue->waitOnHost(), "waitOnHost"); });
 }
 
+en_status en_device_coop_vec_matrix_size(en_device *device, uint32_t rows, uint32_t cols,
+                                           uint64_t *out_size) {
+    return en::guard([&] {
+        auto &dev = en::deref(device, "device");
+        auto &out = en::deref(out_size, "out_size");
+        size_t size = 0;
+        en::check(dev.device->getCooperativeVectorMatrixSize(
+                      rows, cols, rhi::CooperativeVectorComponentType::Float16,
+                      rhi::CooperativeVectorMatrixLayout::InferencingOptimal, 0, &size),
+                  "getCooperativeVectorMatrixSize");
+        out = uint64_t(size);
+    });
+}
+
+en_status en_device_convert_coop_vec_matrix(en_device *device, uint32_t rows, uint32_t cols,
+                                              const void *src_row_major, uint64_t src_size,
+                                              void *dst_optimal, uint64_t dst_size) {
+    return en::guard([&] {
+        auto &dev = en::deref(device, "device");
+        if (!src_row_major || !dst_optimal)
+            en::raise(EN_ERR_INVALID_ARGUMENT, "matrix pointer is NULL");
+        const uint64_t expected_src = uint64_t(rows) * uint64_t(cols) * 2;
+        if (src_size != expected_src)
+            en::raise(EN_ERR_INVALID_ARGUMENT, "src_size does not match packed RowMajor FP16 size");
+        rhi::CooperativeVectorMatrixDesc src_desc = {};
+        src_desc.rowCount = rows;
+        src_desc.colCount = cols;
+        src_desc.componentType = rhi::CooperativeVectorComponentType::Float16;
+        src_desc.layout = rhi::CooperativeVectorMatrixLayout::RowMajor;
+        src_desc.size = size_t(src_size);
+        src_desc.offset = 0;
+        src_desc.rowColumnStride = size_t(cols) * 2;
+
+        rhi::CooperativeVectorMatrixDesc dst_desc = {};
+        dst_desc.rowCount = rows;
+        dst_desc.colCount = cols;
+        dst_desc.componentType = rhi::CooperativeVectorComponentType::Float16;
+        dst_desc.layout = rhi::CooperativeVectorMatrixLayout::InferencingOptimal;
+        dst_desc.size = size_t(dst_size);
+        dst_desc.offset = 0;
+        dst_desc.rowColumnStride = 0;
+
+        en::check(dev.device->convertCooperativeVectorMatrix(
+                      dst_optimal, size_t(dst_size), &dst_desc, src_row_major, size_t(src_size),
+                      &src_desc, 1),
+                  "convertCooperativeVectorMatrix");
+    });
+}
+
 en_status en_buffer_create(en_device *device, const en_buffer_desc *desc, const void *initial_data,
                            en_buffer **out) {
     return en::guard([&] {

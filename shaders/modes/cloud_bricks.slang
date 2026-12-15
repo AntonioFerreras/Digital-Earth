@@ -34,6 +34,7 @@ import shared.uniforms;
 
 RWStructuredBuffer<uint> brick_table_target;
 RWStructuredBuffer<uint> brick_groups_target;
+RWStructuredBuffer<uint> brick_occ_target;
 RWStructuredBuffer<uint> brick_rows_target;
 // The slots handed out so far, held or given up since; the words of the lists' pool
 // taken so far; the most spheres that reached one brick where they were more than
@@ -46,9 +47,6 @@ RWStructuredBuffer<uint> brick_cursor;
 RWStructuredBuffer<uint> brick_slots;
 // The slots given up, the last given up last.
 RWStructuredBuffer<uint> brick_free;
-// The table and groups of the cascade a dispatch moves, as they were.
-RWStructuredBuffer<uint> brick_kept;
-RWStructuredBuffer<uint> brick_kept_groups;
 // The slots the frame fills: those its claims gave, and those `review_bricks` gives
 // back to be filled again.
 RWStructuredBuffer<uint> brick_fresh;
@@ -65,10 +63,15 @@ RWStructuredBuffer<uint> list_spheres_target;
 // The group counts of the kernels a group to a slot handed out, and of `fill_bricks`.
 RWStructuredBuffer<uint> brick_arguments;
 RWStructuredBuffer<uint> brick_fill_arguments;
-// The groups the frame's spheres mark, which `claim_bricks` claims the marked bricks
-// of, `brick_cursor[7]` of them, and its groups.
+// The groups the frame's spheres mark (or carried over as GROUP_PENDING), in priority
+// order, and their per-group unclaimed brick counts.
 RWStructuredBuffer<uint> brick_marked_groups;
+RWStructuredBuffer<uint> brick_pending_counts;
 RWStructuredBuffer<uint> brick_claim_arguments;
+// Compact list of live slots belonging to dirty cascades (for sun trace & sunlit_bricks).
+RWStructuredBuffer<uint> brick_sun_slots;
+// Multi-entry indirect dispatch arguments buffer (see IND_* offsets below).
+RWStructuredBuffer<uint> brick_indirect;
 [format("r8")]
 RWTexture3D<float> brick_voxels_target;
 // clouds/brick_map.slang's `brick_means` and `brick_pyramid`.
@@ -77,11 +80,89 @@ RWStructuredBuffer<float> brick_means_target;
 RWTexture3D<float2> brick_pyramid_target;
 RWStructuredBuffer<float> brick_bounds_target;
 
+// Extended `brick_cursor` indices past the first 8 host-read Usage fields.
+static const uint CURSOR_DIRTY_CASCADES = 8;
+static const uint CURSOR_SUN_SLOTS = 9;
+static const uint CURSOR_PENDING_TOTAL = 10;
+static const uint CURSOR_CLAIMED_BRICKS = 11;
+static const uint CURSOR_BUCKET_BASE = 12; // 16 buckets [12..27]
+static const uint CURSOR_LAST_CASCADE_COUNT = 28;
+static const uint CURSOR_PENDING_REMAINING = 29;
+static const uint CURSOR_FRAME_SEQ = 30;
+static const uint CURSOR_REVIEW_CASCADES = 31;
+static const uint CURSOR_SHIFT_CASCADES = 32;
+static const uint CURSOR_FILL_COST = 33;
+static const uint CURSOR_PYRAMID_COVER_MASK = 34;
+static const uint PENDING_BUCKETS_MAX = 16;
+
+// Word offsets (each 3 uints = 12 bytes) inside `brick_indirect`.
+static const uint IND_SCATTER_PENDING = 0;
+static const uint IND_COUNT_PENDING = 3;
+static const uint IND_CLEAR_LISTS = 6;
+static const uint IND_SPHERE_LISTS = 9;
+static const uint IND_PLACE_LISTS = 12;
+static const uint IND_COLLECT_SUN_SLOTS = 15;
+static const uint IND_SUN_SLOTS = 18;
+static const uint IND_SUN_TRACE = 21;
+static const uint IND_PYRAMID_BASE = 24; // up to BRICK_CASCADES_MAX (8) cascades (24..47)
+static const uint IND_PYRAMID_COVER = 48; // up to BRICK_CASCADES_MAX (8) cascades (48..71)
+static const uint IND_PYRAMID_HALVE_BASE = 72; // up to 8 levels (72..95)
+static const uint IND_COLLECT_PENDING = 96;
+static const uint IND_DRAIN_FILL = 99;
+static const uint IND_SUN_TRACE_FAR = 102;
+
+// Build flags packed into `asuint(bricks.edge.w)`.
+static const uint BUILD_FLAG_FORCE_LISTS = 1u << 0;
+static const uint BUILD_FLAG_ANY_MADE = 1u << 1;
+
 // The groups of a kernel a group to a sphere or to a slot lie in rows of this many, as
 // a dispatch holds 65,535 along an axis at most.
 static const uint GROUP_ROW = 1u << 10;
 // The alligator cells a period of the wisps' high frequency holds at its coarsest.
 static const float WISP_HIGH_CELLS = 8.0;
+
+void write_item_groups(RWStructuredBuffer<uint> buf, uint offset, uint count)
+{
+    buf[offset + 0] = min(count, GROUP_ROW);
+    buf[offset + 1] = (count + GROUP_ROW - 1) / GROUP_ROW;
+    buf[offset + 2] = 1;
+}
+
+void write_thread_groups(RWStructuredBuffer<uint> buf, uint offset, uint count)
+{
+    if (count == 0)
+    {
+        buf[offset + 0] = 0;
+        buf[offset + 1] = 0;
+        buf[offset + 2] = 1;
+        return;
+    }
+    uint row = min(count, THREAD_ROW);
+    buf[offset + 0] = (row + 63u) / 64u;
+    buf[offset + 1] = (count + THREAD_ROW - 1u) / THREAD_ROW;
+    buf[offset + 2] = 1;
+}
+
+void write_grid_groups(RWStructuredBuffer<uint> buf, uint offset, uint3 groups)
+{
+    buf[offset + 0] = groups.x;
+    buf[offset + 1] = groups.y;
+    buf[offset + 2] = groups.z;
+}
+
+uint pending_bucket(uint cascade, uint3 group)
+{
+    uint last = bricks.size.y - 1;
+    if (cascade == last)
+        return 0;
+    // Coarse-first ordering (c5 -> c4 -> ... -> c0), in-frustum before off-screen within
+    // each cascade, so coarser fallback cascades always finish before finer ones.
+    float group_edge = brick_edge(cascade) * float(GROUP_BRICKS);
+    float3 low = bricks.corners[cascade].xyz + float3(group) * group_edge;
+    bool seen = brick_seen(low, group_edge);
+    uint rev = (last - 1u) - cascade;
+    return 1u + 2u * rev + (seen ? 0u : 1u);
+}
 
 // How much of the wisps' noise of period `period` voxels of `voxel` hold: a high
 // cell's from half its size, none from the whole.
@@ -92,17 +173,30 @@ float wisps_resolved(float voxel, float period)
 // A sphere's bricks are shared out among this many threads: one alone runs long over
 // the thousands a sphere near the camera reaches.
 
-// The frame's slab of `cascade` in x, of the y it has: a cascade past the first, kept,
-// twice as many as the first, as many as its rows of groups at most.
-uint2 cascade_slab(uint cascade)
+// Sentinel in `bricks.refresh.z` meaning periodic slab refresh is deferred this frame
+// (only bricks exposed by a cascade shift are rebuilt). Otherwise `refresh.z` packs
+// `(target_cascade << 16) | (x_tile << 8) | target_slab` and `refresh.w` packs
+// `(x_tiles << 8) | z_slabs`, so a periodic sweep touches one budget-sized tile at a time.
+static const uint SLAB_DEFERRED = 0xffffffffu;
+
+bool slab_active(uint cascade)
 {
-    uint count = min(bricks.refresh.w << (bricks.refresh.x != 0 ? min(cascade, 1u) : 0u), bricks.extent.z / GROUP_BRICKS);
-    return uint2(bricks.refresh.z & (count - 1), count);
+    return bricks.refresh.z != SLAB_DEFERRED && (bricks.refresh.z >> 16) == cascade;
 }
 
-// Sentinel in `bricks.refresh.z` meaning periodic slab refresh is deferred this frame
-// (only bricks exposed by a cascade shift are rebuilt).
-static const uint SLAB_DEFERRED = 0xffffffffu;
+uint2 cascade_slab(uint cascade)
+{
+    uint count = min(max(bricks.refresh.w & 0xffu, 1u), bricks.extent.z / GROUP_BRICKS);
+    return uint2((bricks.refresh.z & 0xffu) & (count - 1), count);
+}
+
+uint2 slab_x_bounds()
+{
+    uint x_tiles = max(bricks.refresh.w >> 8, 1u);
+    uint x_tile = (bricks.refresh.z >> 8) & 0xffu;
+    uint tile_w = bricks.extent.x / x_tiles;
+    return uint2(x_tile * tile_w, (x_tile + 1u) * tile_w);
+}
 
 // Whether the frame makes the brick at `brick` of `cascade` anew: every brick of a
 // cascade it makes whole, those its box moved onto, and those of the frame's slab
@@ -113,7 +207,10 @@ bool brick_made(uint cascade, int3 brick)
     int3 before = brick + shift.xyz;
     if (shift.w != 0 || any(before < 0 || before >= int3(bricks.extent.xyz)))
         return true;
-    if (bricks.refresh.z == SLAB_DEFERRED)
+    if (!slab_active(cascade))
+        return false;
+    uint2 xb = slab_x_bounds();
+    if (uint(brick.x) < xb.x || uint(brick.x) >= xb.y)
         return false;
     // Corners lie on whole bricks of their cascade.
     uint along = uint(int(round(bricks.corners[cascade].z / brick_edge(cascade))) + brick.z) & (bricks.extent.z - 1);
@@ -128,11 +225,12 @@ int2 made_rows(uint cascade)
     int4 shift = bricks.shifts[cascade];
     if (shift.w != 0 || any(shift.xyz != 0))
         return int2(0, GROUP_BRICKS);
-    if (bricks.refresh.z == SLAB_DEFERRED)
+    if (!slab_active(cascade))
         return int2(0, int(bricks.extent.z) + int(GROUP_BRICKS));
     int along = int(round(bricks.corners[cascade].z / brick_edge(cascade)));
     int2 slab = int2(cascade_slab(cascade));
-    int group = (slab.x - along / int(GROUP_BRICKS)) & (slab.y - 1);
+    int along_g = (along & int(bricks.extent.z - 1)) / int(GROUP_BRICKS);
+    int group = (slab.x - along_g) & (slab.y - 1);
     return int2(group, slab.y) * int(GROUP_BRICKS);
 }
 
@@ -155,7 +253,61 @@ void give_up(uint slot)
     brick_free[place] = slot;
 }
 
-// A thread to a slot of the pool.
+// Resets per-frame cursors and updates per-cascade occupied row bounds & dirty/shift
+// masks before `release_bricks` / `clear_*` run.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void begin_bricks()
+{
+    if (bricks.refresh.x == 0)
+    {
+        brick_cursor[0] = 0;
+        brick_cursor[4] = 0;
+    }
+    brick_cursor[1] = 1;
+    brick_cursor[2] = 0;
+    brick_cursor[3] = 0;
+    brick_cursor[5] = 0;
+    brick_cursor[6] = 0;
+    brick_cursor[7] = 0;
+    uint dirty = asuint(bricks.edge.y);
+    uint shifted = 0;
+    int3 ext = int3(bricks.extent.xyz);
+    for (uint c = 0; c < bricks.size.y; c++)
+    {
+        int4 sh = bricks.shifts[c];
+        if (sh.w != 0)
+        {
+            brick_rows_target[2 * c] = bricks.extent.y;
+            brick_rows_target[2 * c + 1] = 0;
+            dirty |= 1u << c;
+        }
+        else if (any(sh.xyz != 0))
+        {
+            int2 rows = clamp(int2(brick_rows_target[2 * c], brick_rows_target[2 * c + 1]) - sh.y, 0, ext.y);
+            brick_rows_target[2 * c] = rows.x < rows.y ? uint(rows.x) : bricks.extent.y;
+            brick_rows_target[2 * c + 1] = rows.x < rows.y ? uint(rows.y) : 0;
+            shifted |= 1u << c;
+        }
+    }
+    brick_cursor[CURSOR_DIRTY_CASCADES] = dirty;
+    brick_cursor[CURSOR_REVIEW_CASCADES] = 0;
+    brick_cursor[CURSOR_SHIFT_CASCADES] = shifted;
+    brick_cursor[CURSOR_FILL_COST] = 0;
+    brick_cursor[CURSOR_PYRAMID_COVER_MASK] = 0;
+    brick_cursor[CURSOR_SUN_SLOTS] = 0;
+    brick_cursor[CURSOR_PENDING_TOTAL] = 0;
+    brick_cursor[CURSOR_CLAIMED_BRICKS] = 0;
+    for (uint b = 0; b < PENDING_BUCKETS_MAX; b++)
+        brick_cursor[CURSOR_BUCKET_BASE + b] = 0;
+    brick_cursor[CURSOR_LAST_CASCADE_COUNT] = 0;
+    list_spheres_target[0] = 0;
+}
+
+// A thread to a slot of the pool. With toroidal addressing, `bricks.origins` has already
+// advanced to the new frame's origin so `brick_place(index)` returns the brick's new
+// box-local coordinate: evicted bricks wrap directly onto the newly exposed strip where
+// `brick_made` is true, and surviving bricks keep their exact toroidal `brick_slots[slot]`.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void release_bricks(uint3 thread: SV_DispatchThreadID)
@@ -167,108 +319,119 @@ void release_bricks(uint3 thread: SV_DispatchThreadID)
     if ((brick_table_target[index] >> BRICK_SLOT_SHIFT) != slot + 1)
         return;
     uint cascade = brick_cascade(index);
-    int3 brick = int3(brick_place(index)) - bricks.shifts[cascade].xyz;
-    if (any(brick < 0 || brick >= int3(bricks.extent.xyz)) || brick_made(cascade, brick))
+    int3 brick = int3(brick_place(index));
+    if (brick_made(cascade, brick))
+    {
         give_up(slot);
-    else
-        brick_slots[slot] = brick_index(cascade, uint3(brick));
+        int4 sh = bricks.shifts[cascade];
+        if (sh.w != 0 || all(sh.xyz == 0))
+            InterlockedOr(brick_cursor[CURSOR_DIRTY_CASCADES], 1u << cascade);
+    }
 }
 
-// A thread to a brick of the cascade the dispatch moves.
+// Clears all bricks and groups of a single whole-rebuilt cascade (`bricks.lists.w`).
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void keep_bricks(uint3 thread: SV_DispatchThreadID)
+void clear_cascade(uint3 thread: SV_DispatchThreadID)
 {
     uint at = thread_index(thread);
     uint cascade = bricks.lists.w;
     uint cascade_bricks = cascade_bricks_count();
+    if (at < cascade_bricks)
+        brick_table_target[cascade * cascade_bricks + at] = 0;
     uint3 g = bricks.extent.xyz / GROUP_BRICKS;
     uint cascade_groups = g.x * g.y * g.z;
-    if (at < cascade_bricks)
-        brick_kept[at] = brick_table_target[cascade * cascade_bricks + at];
     if (at < cascade_groups)
-        brick_kept_groups[at] = brick_groups_target[cascade * cascade_groups + at];
+        brick_groups_target[cascade * cascade_groups + at] = 0;
+    if (at < cascade_groups * 16u)
+        brick_occ_target[cascade * cascade_groups * 16u + at] = 0;
 }
 
-// A thread to a brick of the cascade the dispatch moves: what its box held there
-// before, or nothing where the frame makes the brick, with its groups and rows.
+// Clears only the newly exposed toroidal strip of a shifted cascade (`bricks.lists.w`),
+// avoiding a full-cascade copy or scan.
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void shift_bricks(uint3 thread: SV_DispatchThreadID)
+void clear_strip(uint3 thread: SV_DispatchThreadID)
 {
     uint at = thread_index(thread);
     uint cascade = bricks.lists.w;
     int3 ext = int3(bricks.extent.xyz);
-    int3 shift = bricks.shifts[cascade].xyz;
-    if (at == 0)
+    int3 sh = bricks.shifts[cascade].xyz;
+    int3 lo = int3(0);
+    int3 hi = ext;
+    if (sh.x > 0)
+        lo.x = max(ext.x - sh.x, 0);
+    else if (sh.x < 0)
+        hi.x = min(-sh.x, ext.x);
+    else if (sh.y > 0)
+        lo.y = max(ext.y - sh.y, 0);
+    else if (sh.y < 0)
+        hi.y = min(-sh.y, ext.y);
+    else if (sh.z > 0)
+        lo.z = max(ext.z - sh.z, 0);
+    else if (sh.z < 0)
+        hi.z = min(-sh.z, ext.z);
+    uint3 span = uint3(max(hi - lo, 0));
+    uint total = span.x * span.y * span.z;
+    if (at >= total)
+        return;
+    uint3 local = uint3(lo) + uint3(at % span.x, (at / span.x) % span.y, at / (span.x * span.y));
+    brick_table_target[brick_index(cascade, local)] = 0;
+    if (all((local % GROUP_BRICKS) == 0))
     {
-        int2 rows = clamp(int2(brick_rows_target[2 * cascade], brick_rows_target[2 * cascade + 1]) - shift.y, 0, ext.y);
-        brick_rows_target[2 * cascade] = rows.x < rows.y ? uint(rows.x) : uint(ext.y);
-        brick_rows_target[2 * cascade + 1] = rows.x < rows.y ? uint(rows.y) : 0;
-    }
-    uint cascade_bricks = cascade_bricks_count();
-    if (at < cascade_bricks)
-    {
-        int3 brick = int3(brick_place(at));
-        brick_table_target[brick_index(cascade, uint3(brick))] = brick_made(cascade, brick) ? 0 : brick_kept[brick_index(0, uint3(brick + shift))];
-    }
-    // The boxes move by whole groups, and a group's bricks are all made or none.
-    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
-    uint cascade_groups = g.x * g.y * g.z;
-    if (at < cascade_groups)
-    {
-        int3 group = int3(at % g.x, (at / g.x) % g.y, at / (g.x * g.y));
-        brick_groups_target[group_index(cascade, uint3(group))] = brick_made(cascade, group * int(GROUP_BRICKS)) ? 0 : brick_kept_groups[group_index(0, uint3(group + shift / int(GROUP_BRICKS)))];
+        uint gi = group_index(cascade, local / GROUP_BRICKS);
+        brick_groups_target[gi] = 0;
+        for (uint w = 0; w < 16u; w++)
+            brick_occ_target[(gi << 4) + w] = 0;
     }
 }
 
-// Whether `clear_bricks` empties the brick at `brick` of `cascade`: one the frame makes
-// of a cascade whose box stayed, or of one it makes whole.
-bool cleared(uint cascade, int3 brick)
-{
-    int4 shift = bricks.shifts[cascade];
-    return (shift.w != 0 || all(shift.xyz == 0)) && brick_made(cascade, brick);
-}
-
+// Clears only the active periodic slab tile of `cascade = bricks.lists.w`.
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void clear_bricks(uint3 thread: SV_DispatchThreadID)
+void clear_slab(uint3 thread: SV_DispatchThreadID)
+{
+    uint at = thread_index(thread);
+    uint cascade = bricks.lists.w;
+    uint2 xb = slab_x_bounds();
+    uint2 slab = cascade_slab(cascade);
+    uint nx = xb.y - xb.x;
+    uint ny = bricks.extent.y;
+    uint nz = bricks.extent.z / slab.y;
+    uint total = nx * ny * nz;
+    if (at >= total)
+        return;
+    uint ix = at % nx;
+    uint iy = (at / nx) % ny;
+    uint iz = at / (nx * ny);
+    uint z = uint(made_row(made_rows(cascade), int(iz)));
+    uint3 local = uint3(xb.x + ix, iy, z);
+    brick_table_target[brick_index(cascade, local)] = 0;
+    if (all((local % GROUP_BRICKS) == 0))
+    {
+        uint gi = group_index(cascade, local / GROUP_BRICKS);
+        brick_groups_target[gi] = 0;
+        for (uint w = 0; w < 16u; w++)
+            brick_occ_target[(gi << 4) + w] = 0;
+    }
+}
+
+// Clears `list_heads_target` only on frames that actually fill bricks or require sphere lists.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void clear_lists(uint3 thread: SV_DispatchThreadID)
 {
     uint index = thread_index(thread);
-    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
-    if (index == 0)
-    {
-        if (bricks.refresh.x == 0)
-        {
-            brick_cursor[0] = 0;
-            brick_cursor[4] = 0;
-        }
-        brick_cursor[1] = 1;
-        brick_cursor[2] = 0;
-        brick_cursor[3] = 0;
-        brick_cursor[5] = 0;
-        brick_cursor[6] = 0;
-        brick_cursor[7] = 0;
-        list_spheres_target[0] = 0;
-    }
     if (index < list_cells())
         list_heads_target[index] = 0;
-    if (index < bricks.size.y && bricks.shifts[index].w != 0)
-    {
-        brick_rows_target[2 * index] = bricks.extent.y;
-        brick_rows_target[2 * index + 1] = 0;
-    }
-    uint cascade_groups = g.x * g.y * g.z;
-    if (index < bricks.size.y * cascade_groups)
-    {
-        uint at = index % cascade_groups;
-        int3 group = int3(at % g.x, (at / g.x) % g.y, at / (g.x * g.y));
-        if (cleared(index / cascade_groups, group * int(GROUP_BRICKS)))
-            brick_groups_target[index] = 0;
-    }
-    uint cascade_bricks = cascade_bricks_count();
-    if (index < bricks.size.y * cascade_bricks && cleared(index / cascade_bricks, int3(brick_place(index))))
-        brick_table_target[index] = 0;
+}
+
+// Prepares indirect dispatch args for `place_lists` from the exact listed cell count.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_place_lists()
+{
+    write_thread_groups(brick_indirect, IND_PLACE_LISTS, min(brick_cursor[3], bricks.lists.y));
 }
 
 // The bricks of `cascade` that its lists and bricks leave out, from `low` up to
@@ -424,9 +587,15 @@ struct SphereBox
         centre = sphere.xyz - corner;
         low = max(int3(floor((centre - outer) / edge)), 0);
         int3 high = min(int3(floor((centre + outer) / edge)) + 1, ext);
-        extent = high.xy - low.xy;
         int4 shift = bricks.shifts[cascade];
-        bool idle = bricks.refresh.z == SLAB_DEFERRED && shift.w == 0 && all(shift.xyz == 0);
+        bool idle = !slab_active(cascade) && shift.w == 0 && all(shift.xyz == 0);
+        if (slab_active(cascade) && shift.w == 0 && all(shift.xyz == 0))
+        {
+            uint2 xb = slab_x_bounds();
+            low.x = max(low.x, int(xb.x));
+            high.x = min(high.x, int(xb.y));
+        }
+        extent = high.xy - low.xy;
         int2 made = made_rows(cascade);
         rows = idle ? int2(0, 0) : int2(made_below(made, low.z), made_below(made, high.z));
         if (idle || any(high <= low) || all(low >= covered_low && high <= covered_high))
@@ -478,22 +647,102 @@ struct SphereBox
 // not wait on one lane's large sphere.
 static const uint BOX_SHARED = 32;
 
+// Tight world-space AABB covering all bricks made this frame in `cascade`.
+void made_strip_bounds(uint cascade, out float3 strip_lo, out float3 strip_hi)
+{
+    float edge = brick_edge(cascade);
+    float3 corner = bricks.corners[cascade].xyz;
+    int3 ext = int3(bricks.extent.xyz);
+    strip_lo = corner;
+    strip_hi = corner + edge * float3(ext);
+    int4 sh = bricks.shifts[cascade];
+    if (sh.w != 0)
+        return;
+    if (sh.x != 0 && sh.y == 0 && sh.z == 0)
+    {
+        if (sh.x > 0)
+            strip_lo.x = corner.x + float(max(ext.x - sh.x, 0)) * edge;
+        else
+            strip_hi.x = corner.x + float(min(-sh.x, ext.x)) * edge;
+    }
+    else if (sh.y != 0 && sh.x == 0 && sh.z == 0)
+    {
+        if (sh.y > 0)
+            strip_lo.y = corner.y + float(max(ext.y - sh.y, 0)) * edge;
+        else
+            strip_hi.y = corner.y + float(min(-sh.y, ext.y)) * edge;
+    }
+    else if (sh.z != 0 && sh.x == 0 && sh.y == 0)
+    {
+        if (sh.z > 0)
+            strip_lo.z = corner.z + float(max(ext.z - sh.z, 0)) * edge;
+        else
+            strip_hi.z = corner.z + float(min(-sh.z, ext.z)) * edge;
+    }
+    else if (all(sh.xyz == 0) && slab_active(cascade))
+    {
+        uint2 xb = slab_x_bounds();
+        strip_lo.x = corner.x + float(xb.x) * edge;
+        strip_hi.x = corner.x + float(xb.y) * edge;
+    }
+}
+
 // Marks the bricks of the sphere at `index` of the pool in every cascade that it
 // reaches, that the frame makes and that are not `left_out`, a thread to a sphere:
 // most reach none, and few reach many, whose boxes the wave shares out. Each cascade's
 // rows are the wave's together, which one lane widens the cascade's by.
 void sphere_bricks(uint index)
 {
+    uint made_mask = 0;
+    for (uint c = 0; c < bricks.size.y; c++)
+    {
+        int4 sh = bricks.shifts[c];
+        if (sh.w != 0 || any(sh.xyz != 0) || slab_active(c))
+            made_mask |= (1u << c);
+    }
+    if (made_mask == 0)
+        return;
+
     uint c_first, c_end;
     bool grown = sphere_brick_cascades(index, bricks.size.y, c_first, c_end);
-    float4 sphere = grown ? cloud_spheres[index] : float4(0.0);
-    float4 band_data = grown ? sphere_bands[index] : float4(0.0);
-    float pushed = grown ? sphere_wisps_move(index, sphere_parts[index]) : 0.0;
+    uint range_mask = grown ? (((1u << c_end) - 1u) & ~((1u << c_first) - 1u)) : 0u;
+    uint active_mask = made_mask & range_mask;
+
+    // Cull the cloud's bounding sphere against each active cascade's newly-exposed strip
+    // before touching per-sphere bands, parts, or wisp displacement.
+    if (active_mask != 0)
+    {
+        float4 cbox = cloud_boxes[index / CLOUD_SPHERES_MAX];
+        float extra_reach = max(cbox.w, 20.0) + bench.wisps.x + bench.advection.x + bench.advection_edges.y;
+        uint hit_mask = 0;
+        for (uint m = active_mask; m != 0; m &= m - 1)
+        {
+            uint c = firstbitlow(m);
+            float3 strip_lo, strip_hi;
+            made_strip_bounds(c, strip_lo, strip_hi);
+            float pad = cbox.w + extra_reach + 4.0 * brick_edge(c);
+            float3 closest = clamp(cbox.xyz, strip_lo, strip_hi);
+            float3 d = cbox.xyz - closest;
+            if (dot(d, d) <= pad * pad)
+                hit_mask |= (1u << c);
+        }
+        active_mask = hit_mask;
+    }
+    if (WaveActiveAllTrue(active_mask == 0))
+        return;
+
+    bool any_active = active_mask != 0;
+    float4 sphere = any_active ? cloud_spheres[index] : float4(0.0);
+    float4 band_data = any_active ? sphere_bands[index] : float4(0.0);
+    float pushed = any_active ? sphere_wisps_move(index, sphere_parts[index]) : 0.0;
     float wisp_share_val = bench.cumulus_density.z;
     float wisp_thresh = (wisp_share_val > 0.0 && wisp_share_val < 1.0) ? sphere_wisp_threshold(wisp_share_val) : 0.0;
-    for (uint cascade = 0; cascade < bricks.size.y; cascade++)
+    for (uint m = made_mask; m != 0; m &= m - 1)
     {
-        bool active = grown && cascade >= c_first && cascade < c_end;
+        uint cascade = firstbitlow(m);
+        bool active = ((active_mask >> cascade) & 1u) != 0;
+        if (WaveActiveAllTrue(!active))
+            continue;
         float resolved = wisps_resolved(brick_edge(cascade) / float(BRICK_VOXELS), bench.wisps.y);
         float2 band = active ? wisped_band_of(band_data, pushed, billow_scales.wisps.xy, wisp_share_val, wisp_thresh, resolved) : float2(0.0);
         int3 covered_low;
@@ -522,20 +771,14 @@ void sphere_bricks(uint index)
 }
 
 // Marks the brick at `index` of the table, in the group at `group` of the groups, as
-// a sphere holds it whole where `solid` and may cross it otherwise. The frame clears
-// the groups it makes, so the first sphere to mark one lists it.
+// a sphere holds it whole where `solid` and may cross it otherwise. Marks the group as
+// GROUP_PENDING so `collect_pending_groups` schedules it under the per-frame budget.
 void mark_brick(uint index, uint group, bool solid)
 {
     InterlockedOr(brick_table_target[index], solid ? BRICK_SOLID : BRICK_SURFACE);
-    if (brick_groups_target[group] != 0)
+    if ((brick_groups_target[group] & GROUP_PENDING) != 0)
         return;
-    uint was;
-    InterlockedExchange(brick_groups_target[group], 1, was);
-    if (was != 0)
-        return;
-    uint listed;
-    InterlockedAdd(brick_cursor[7], 1, listed);
-    brick_marked_groups[listed] = group;
+    InterlockedOr(brick_groups_target[group], GROUP_PENDING);
 }
 
 // Takes a slot for each lane that `wants` one, the wave's in a run so that bricks
@@ -561,23 +804,173 @@ bool take_slots(bool wants, out uint slot)
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-[require(spvGroupNonUniform, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot, spvGroupNonUniformShuffle)]
+[require(spvGroupNonUniform, spvGroupNonUniformVote, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot, spvGroupNonUniformShuffle)]
 void mark_bricks(uint3 thread: SV_DispatchThreadID)
 {
     sphere_bricks(thread_index(thread));
 }
 
-// `claim_bricks`' groups: one to each group the frame's spheres marked.
+// Scans all 8x8x8 brick groups (14,336 total across 7 cascades): clears GROUP_THIS_FRAME
+// from the prior frame and counts GROUP_PENDING groups into priority buckets.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void collect_pending_groups(uint3 thread: SV_DispatchThreadID)
+{
+    uint at = thread_index(thread);
+    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
+    uint cascade_groups = g.x * g.y * g.z;
+    if (at >= bricks.size.y * cascade_groups)
+        return;
+    uint word = brick_groups_target[at];
+    if ((word & GROUP_THIS_FRAME) != 0)
+    {
+        word &= ~GROUP_THIS_FRAME;
+        brick_groups_target[at] = word;
+    }
+    if ((word & GROUP_PENDING) == 0)
+        return;
+    uint cascade = at / cascade_groups;
+    uint3 group = group_place(at);
+    uint bucket = pending_bucket(cascade, group);
+    InterlockedAdd(brick_cursor[CURSOR_BUCKET_BASE + bucket], 1);
+    InterlockedAdd(brick_cursor[CURSOR_PENDING_TOTAL], 1);
+}
+
+// Prefix sums priority buckets and sets indirect args for `scatter_pending_groups` and
+// `count_pending_bricks`.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prefix_pending_groups()
+{
+    uint total = brick_cursor[CURSOR_PENDING_TOTAL];
+    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
+    uint total_groups = bricks.size.y * g.x * g.y * g.z;
+    brick_cursor[CURSOR_LAST_CASCADE_COUNT] = brick_cursor[CURSOR_BUCKET_BASE];
+    uint sum = 0;
+    for (uint b = 0; b < PENDING_BUCKETS_MAX; b++)
+    {
+        uint c = brick_cursor[CURSOR_BUCKET_BASE + b];
+        brick_cursor[CURSOR_BUCKET_BASE + b] = sum;
+        sum += c;
+    }
+    write_thread_groups(brick_indirect, IND_SCATTER_PENDING, total > 0 ? total_groups : 0);
+    write_item_groups(brick_indirect, IND_COUNT_PENDING, total);
+}
+
+// Scatters all GROUP_PENDING group indices into `brick_marked_groups` in strict priority order.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void scatter_pending_groups(uint3 thread: SV_DispatchThreadID)
+{
+    uint at = thread_index(thread);
+    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
+    uint cascade_groups = g.x * g.y * g.z;
+    if (at >= bricks.size.y * cascade_groups)
+        return;
+    if ((brick_groups_target[at] & GROUP_PENDING) == 0)
+        return;
+    uint cascade = at / cascade_groups;
+    uint3 group = group_place(at);
+    uint bucket = pending_bucket(cascade, group);
+    uint pos;
+    InterlockedAdd(brick_cursor[CURSOR_BUCKET_BASE + bucket], 1, pos);
+    brick_marked_groups[pos] = at;
+}
+
+// Relative fill-time weight of a brick (1 = cheap off-screen/far brick, 3 = full-detail
+// in-frustum close brick) so per-frame fill time stays flat across near and far cascades.
+uint brick_fill_weight(uint cascade, bool seen)
+{
+    if (!seen || cascade >= 5)
+        return 1u;
+    return cascade <= 2 ? 3u : 2u;
+}
+
+static groupshared uint pending_group_bricks;
+
+// One workgroup per pending group: counts cost-weighted bricks inside it that will claim voxel slots.
+[shader("compute")]
+[numthreads(CLAIM_THREADS, 1, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot)]
+void count_pending_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
+{
+    uint listed = group.y * GROUP_ROW + group.x;
+    if (listed >= brick_cursor[CURSOR_PENDING_TOTAL])
+        return;
+    if (thread == 0)
+        pending_group_bricks = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint at = brick_marked_groups[listed];
+    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
+    uint cascade_groups = g.x * g.y * g.z;
+    uint cascade = at / cascade_groups;
+    uint3 gcoord = group_place(at);
+    uint3 first = GROUP_BRICKS * gcoord;
+    uint local_count = 0;
+    for (uint k = thread; k < GROUP_BRICKS * GROUP_BRICKS * GROUP_BRICKS; k += CLAIM_THREADS)
+    {
+        uint index = brick_index(cascade, first + uint3(k % GROUP_BRICKS, k / GROUP_BRICKS % GROUP_BRICKS, k / (GROUP_BRICKS * GROUP_BRICKS)));
+        uint word = brick_table_target[index];
+        bool marked = (word & (BRICK_SURFACE | BRICK_SOLID)) != 0;
+        bool solid = (word & BRICK_SOLID) != 0 && (bench.options.z & (CLOUD_BENCH_SPHERE_LIGHT | CLOUD_BENCH_VIEW_NETWORK)) == 0;
+        if (marked && !solid && (word & BRICK_CLAIMED) == 0)
+            local_count++;
+    }
+    uint wave_sum = WaveActiveSum(local_count);
+    if (WaveIsFirstLane() && wave_sum > 0)
+        InterlockedAdd(pending_group_bricks, wave_sum);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0)
+    {
+        float g_edge = brick_edge(cascade) * float(GROUP_BRICKS);
+        bool seen = brick_seen(bricks.corners[cascade].xyz + float3(gcoord) * g_edge, g_edge);
+        // Pack exact raw brick count in upper 16 bits (<= 512) and cost weight in lower 16 bits.
+        brick_pending_counts[listed] = (pending_group_bricks << 16) | (pending_group_bricks * brick_fill_weight(cascade, seen));
+    }
+}
+
+// Accepts priority-ordered pending groups up to both the remaining voxel pool capacity
+// and the cost-weighted per-frame brick budget (always accepting outermost cascade groups
+// while pool slots allow, and at least one group when any fit).
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void count_claims()
 {
-    write_groups(brick_claim_arguments, brick_cursor[7]);
+    uint total = brick_cursor[CURSOR_PENDING_TOTAL];
+    uint budget = bricks.extent.w;
+    uint cost_budget = (budget * 3u) / 2u;
+    uint handed = min(brick_cursor[0], bricks.size.z);
+    uint avail_slots = (bricks.size.z - handed) + brick_cursor[4];
+    uint accepted = 0;
+    uint cost_sum = 0;
+    uint raw_sum = 0;
+    if (total > 0)
+    {
+        uint last_count = brick_cursor[CURSOR_LAST_CASCADE_COUNT];
+        for (uint i = 0; i < total; i++)
+        {
+            uint packed = brick_pending_counts[i];
+            uint raw = packed >> 16;
+            uint cost = packed & 0xffffu;
+            if (raw_sum + raw > avail_slots)
+                break;
+            if (budget > 0 && i >= last_count && accepted > 0 && cost_sum + cost > cost_budget)
+                break;
+            raw_sum += raw;
+            cost_sum += cost;
+            accepted = i + 1;
+        }
+    }
+    brick_cursor[7] = accepted;
+    brick_cursor[CURSOR_FILL_COST] = cost_sum;
+    brick_cursor[CURSOR_PENDING_REMAINING] = total - accepted;
+    brick_cursor[CURSOR_FRAME_SEQ] = asuint(bricks.edge.w) >> 4;
+    write_groups(brick_claim_arguments, accepted);
 }
 
-// A group to a group of bricks the frame's spheres marked, a thread to every
-// CLAIM_THREADS-th of its bricks: each brick a sphere marked takes a slot, but one all
-// cloud, which needs one only for the sphere light.
+// A group to each accepted pending group, a thread to every CLAIM_THREADS-th of its
+// bricks: claims voxel slots and transitions the group from GROUP_PENDING to
+// GROUP_OCCUPIED | GROUP_THIS_FRAME.
 [shader("compute")]
 [numthreads(CLAIM_THREADS, 1, 1)]
 [require(spvGroupNonUniform, spvGroupNonUniformBallot)]
@@ -590,20 +983,33 @@ void claim_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     uint3 g = bricks.extent.xyz / GROUP_BRICKS;
     uint cascade_groups = g.x * g.y * g.z;
     uint cascade = at / cascade_groups;
-    uint local_g = at % cascade_groups;
-    uint3 first = GROUP_BRICKS * uint3(local_g % g.x, (local_g / g.x) % g.y, local_g / (g.x * g.y));
+    uint3 first = GROUP_BRICKS * group_place(at);
+    if (thread == 0)
+    {
+        brick_groups_target[at] = GROUP_OCCUPIED | GROUP_THIS_FRAME;
+        InterlockedOr(brick_cursor[CURSOR_REVIEW_CASCADES], 1u << cascade);
+    }
     for (uint k = thread; k < GROUP_BRICKS * GROUP_BRICKS * GROUP_BRICKS; k += CLAIM_THREADS)
     {
-        uint index = brick_index(cascade, first + uint3(k % GROUP_BRICKS, k / GROUP_BRICKS % GROUP_BRICKS, k / (GROUP_BRICKS * GROUP_BRICKS)));
+        uint3 b_local = first + uint3(k % GROUP_BRICKS, k / GROUP_BRICKS % GROUP_BRICKS, k / (GROUP_BRICKS * GROUP_BRICKS));
+        uint index = brick_index(cascade, b_local);
         uint word = brick_table_target[index];
         bool marked = (word & (BRICK_SURFACE | BRICK_SOLID)) != 0;
-        bool solid = (word & BRICK_SOLID) != 0 && (bench.options.z & CLOUD_BENCH_SPHERE_LIGHT) == 0;
+        bool solid = (word & BRICK_SOLID) != 0 && (bench.options.z & (CLOUD_BENCH_SPHERE_LIGHT | CLOUD_BENCH_VIEW_NETWORK)) == 0;
         bool wants = marked && !solid && (word & BRICK_CLAIMED) == 0;
         // With the pool full the brick shows as air.
         uint slot;
         bool taken = take_slots(wants, slot);
-        if (wants)
-            brick_table_target[index] = word | BRICK_CLAIMED | (taken ? (slot + 1) << BRICK_SLOT_SHIFT : 0);
+        if (wants && taken)
+            brick_table_target[index] = word | BRICK_CLAIMED | ((slot + 1) << BRICK_SLOT_SHIFT);
+        if (WaveGetLaneCount() == 32)
+        {
+            uint occ_mask = WaveActiveBallot((wants && taken) || solid).x;
+            if (WaveIsFirstLane() && occ_mask != 0)
+                InterlockedOr(brick_occ_target[(at << 4) + ((k >> 5) & 15u)], occ_mask);
+        }
+        else if ((wants && taken) || solid)
+            InterlockedOr(brick_occ_target[brick_occ_word(cascade, b_local)], 1u << brick_occ_bit(b_local));
         uint filled = WaveActiveCountBits(taken);
         uint fresh = 0;
         if (WaveIsFirstLane() && filled > 0)
@@ -617,57 +1023,80 @@ void claim_bricks(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
 }
 static const uint CLAIM_THREADS = 64;
 
+// Records the claimed brick count before `review_bricks` appends detail upgrades.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_review()
+{
+    brick_cursor[CURSOR_CLAIMED_BRICKS] = brick_cursor[6];
+}
+
 // How many scales of billows the fill reads at the brick of `cascade` at `low`, of
 // edge `edge`: all where a ray from the camera may read the brick, which it may only
 // in view and outside the cascade before, which holds what is there. What else reads a
 // brick, the light, the finer scales barely change.
 uint brick_scales(uint cascade, float3 low, float edge)
 {
+    if (!brick_seen(low, edge))
+        return bench.detail.x;
     float3 inner = cascade > 0 ? bricks.corners[cascade - 1].xyz : 0.0;
-    bool covered = cascade > 0 && all(low >= inner && low + edge <= inner + 0.5 * edge * float3(bricks.extent.xyz));
-    return !covered && brick_seen(low, edge) ? BILLOWS_MAX : bench.detail.x;
+    bool covered = cascade > 0 && all(low >= inner && low + edge <= inner + brick_edge(cascade - 1) * float3(bricks.extent.xyz));
+    return covered ? min(BILLOWS_MAX, max(bench.detail.x, 3u)) : BILLOWS_MAX;
 }
 
-// Soft per-frame `brick_fresh` caps for `review_bricks`: keeps newly-visible detail
-// upgrades smooth across a few frames on fast camera pans instead of bursting 20k+
-// bricks in a single frame. Skipped bricks already hold valid coarsest-billow voxels
-// and are picked up automatically on subsequent frames. Fine cascades get priority.
-static const uint REVIEW_FINE_CAP = 3072;
-static const uint REVIEW_COARSE_CAP = 1536;
-
 // A thread to a slot of the pool: a brick the frame keeps that was filled with fewer
-// scales of billows than it is now to be read with is filled again in its slot.
-// Bricks that came out all cloud stay so.
+// scales of billows than it is now to be read with is filled again in its slot,
+// atomically bounded to the remaining cost-weighted per-frame brick budget.
 [shader("compute")]
 [numthreads(64, 1, 1)]
-[require(spvGroupNonUniform, spvGroupNonUniformBallot)]
+[require(spvGroupNonUniform, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot)]
 void review_bricks(uint3 thread: SV_DispatchThreadID)
 {
+    uint budget = bricks.extent.w;
+    uint cost_budget = budget > 0 ? (budget * 3u) / 2u : ~0u;
+    if (budget > 0 && brick_cursor[CURSOR_FILL_COST] >= cost_budget)
+        return;
     uint slot = thread_index(thread);
     bool wants = false;
+    uint cascade = 0;
+    uint weight = 0;
     if (slot < min(brick_cursor[0], bricks.size.z))
     {
         uint index = brick_slots[slot];
-        uint cascade = brick_cascade(index);
+        cascade = brick_cascade(index);
         uint3 brick = brick_place(index);
         uint word = brick_table_target[index];
-        if (!brick_made(cascade, int3(brick)) && (word >> BRICK_SLOT_SHIFT) == slot + 1 && (word & BRICK_SOLID) == 0)
+        uint gword = brick_groups_target[group_index(cascade, brick / GROUP_BRICKS)];
+        if ((gword & GROUP_THIS_FRAME) == 0 && (word >> BRICK_SLOT_SHIFT) == slot + 1 && (word & BRICK_SOLID) == 0)
         {
             float edge = brick_edge(cascade);
             float3 low = bricks.corners[cascade].xyz + float3(brick) * edge;
-            uint cap = cascade <= 2 ? REVIEW_FINE_CAP : REVIEW_COARSE_CAP;
-            if (brick_scales(cascade, low, edge) > brick_detail[slot] && brick_cursor[6] < cap)
+            uint cap = (budget == 0) ? ~0u : (cascade <= 2 ? cost_budget : max((cost_budget * 2u) / 3u, 1536u));
+            if (brick_scales(cascade, low, edge) > brick_detail[slot] && brick_cursor[CURSOR_FILL_COST] < cap)
+            {
                 wants = true;
+                weight = brick_fill_weight(cascade, true);
+            }
         }
     }
-    uint count = WaveActiveCountBits(wants);
-    uint prefix = WavePrefixCountBits(wants);
+    uint wave_cost = WaveActiveSum(weight);
+    uint cost_prefix = WavePrefixSum(weight);
+    uint cost_base = 0;
+    if (WaveIsFirstLane() && wave_cost > 0)
+        InterlockedAdd(brick_cursor[CURSOR_FILL_COST], wave_cost, cost_base);
+    cost_base = WaveReadLaneFirst(cost_base);
+    bool accept = wants && (budget == 0 || cost_base + cost_prefix < cost_budget);
+    uint count = WaveActiveCountBits(accept);
+    uint prefix = WavePrefixCountBits(accept);
     uint base = 0;
     if (WaveIsFirstLane() && count > 0)
         InterlockedAdd(brick_cursor[6], count, base);
     base = WaveReadLaneFirst(base);
-    if (wants)
+    if (accept && base + prefix < bricks.size.z)
+    {
         brick_fresh[base + prefix] = slot;
+        InterlockedOr(brick_cursor[CURSOR_REVIEW_CASCADES], 1u << cascade);
+    }
 }
 
 // The slots handed out, held or given up since.
@@ -688,10 +1117,177 @@ void write_groups(RWStructuredBuffer<uint> arguments, uint count)
 [numthreads(1, 1, 1)]
 void count_bricks()
 {
+    brick_cursor[6] = min(brick_cursor[6], bricks.size.z);
     uint free = brick_cursor[4];
     brick_cursor[4] = free - min(brick_cursor[5], free);
-    write_groups(brick_arguments, slots_handed_out());
-    write_groups(brick_fill_arguments, brick_cursor[6]);
+    uint handed = slots_handed_out();
+    uint fresh = brick_cursor[6];
+    write_groups(brick_arguments, handed);
+    write_groups(brick_fill_arguments, fresh);
+
+    bool need_lists = fresh > 0 || (asuint(bricks.edge.w) & BUILD_FLAG_FORCE_LISTS) != 0;
+    write_thread_groups(brick_indirect, IND_CLEAR_LISTS, need_lists ? list_cells() : 0);
+    write_thread_groups(brick_indirect, IND_SPHERE_LISTS, need_lists ? asuint(bricks.edge.z) : 0);
+    // Reset `IND_PLACE_LISTS` in case `count_lists` is skipped.
+    write_thread_groups(brick_indirect, IND_PLACE_LISTS, 0);
+
+    uint dirty = brick_cursor[CURSOR_DIRTY_CASCADES];
+    uint collect_count = dirty != 0 ? (handed + fresh) : fresh;
+    write_thread_groups(brick_indirect, IND_COLLECT_SUN_SLOTS, collect_count);
+}
+
+// Prepares an overflow-drain claim+fill pass on cold builds after `fill_faces` frees
+// empty-air slots back to `brick_free`. Writes zero groups to all drain indirect slots
+// when no pending groups remain.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void begin_drain_pass()
+{
+    uint remaining = brick_cursor[CURSOR_PENDING_REMAINING];
+    brick_cursor[CURSOR_PENDING_TOTAL] = 0;
+    if (remaining == 0)
+    {
+        write_thread_groups(brick_indirect, IND_COLLECT_PENDING, 0);
+        write_thread_groups(brick_indirect, IND_SCATTER_PENDING, 0);
+        write_item_groups(brick_indirect, IND_COUNT_PENDING, 0);
+        write_groups(brick_claim_arguments, 0);
+        write_item_groups(brick_indirect, IND_DRAIN_FILL, 0);
+        return;
+    }
+    brick_cursor[5] = 0;
+    brick_cursor[6] = 0;
+    brick_cursor[7] = 0;
+    brick_cursor[CURSOR_FILL_COST] = 0;
+    brick_cursor[CURSOR_LAST_CASCADE_COUNT] = 0;
+    for (uint b = 0; b < PENDING_BUCKETS_MAX; b++)
+        brick_cursor[CURSOR_BUCKET_BASE + b] = 0;
+    uint3 g = bricks.extent.xyz / GROUP_BRICKS;
+    uint total_groups = bricks.size.y * g.x * g.y * g.z;
+    write_thread_groups(brick_indirect, IND_COLLECT_PENDING, total_groups);
+}
+
+// Finalizes slot counts and fill/sun indirect args for an overflow-drain pass without
+// rebuilding sphere lists.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void count_bricks_drain()
+{
+    if (brick_cursor[CURSOR_PENDING_TOTAL] == 0)
+    {
+        write_item_groups(brick_indirect, IND_DRAIN_FILL, 0);
+        return;
+    }
+    brick_cursor[6] = min(brick_cursor[6], bricks.size.z);
+    uint free = brick_cursor[4];
+    brick_cursor[4] = free - min(brick_cursor[5], free);
+    uint handed = slots_handed_out();
+    uint fresh = brick_cursor[6];
+    write_groups(brick_arguments, handed);
+    write_item_groups(brick_indirect, IND_DRAIN_FILL, fresh);
+    uint dirty = brick_cursor[CURSOR_DIRTY_CASCADES];
+    uint collect_count = dirty != 0 ? (handed + fresh) : fresh;
+    write_thread_groups(brick_indirect, IND_COLLECT_SUN_SLOTS, collect_count);
+}
+
+// Compacts live slots needing sun updates into `brick_sun_slots`: all live slots for
+// full-dirty cascades, plus only the newly claimed / reviewed `brick_fresh` slots for
+// shift-only and review-only cascades so camera motion never forces full cascade traces.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+[require(spvGroupNonUniform, spvGroupNonUniformBallot)]
+void collect_sun_slots(uint3 thread: SV_DispatchThreadID)
+{
+    uint id = thread_index(thread);
+    uint dirty = brick_cursor[CURSOR_DIRTY_CASCADES];
+    uint handed = slots_handed_out();
+    uint fresh = brick_cursor[6];
+    bool live = false;
+    uint slot = 0;
+    if (dirty != 0 && id < handed)
+    {
+        slot = id;
+        uint index = brick_slots[slot];
+        if ((brick_table_target[index] >> BRICK_SLOT_SHIFT) == slot + 1)
+        {
+            uint cascade = brick_cascade(index);
+            live = ((dirty >> cascade) & 1u) != 0;
+        }
+    }
+    else
+    {
+        uint fresh_idx = dirty != 0 ? (id - handed) : id;
+        if (fresh_idx < fresh)
+        {
+            slot = brick_fresh[fresh_idx];
+            uint index = brick_slots[slot];
+            if ((brick_table_target[index] >> BRICK_SLOT_SHIFT) == slot + 1)
+            {
+                uint cascade = brick_cascade(index);
+                live = ((dirty >> cascade) & 1u) == 0;
+            }
+        }
+    }
+    uint count = WaveActiveCountBits(live);
+    uint prefix = WavePrefixCountBits(live);
+    uint base = 0;
+    if (WaveIsFirstLane() && count > 0)
+        InterlockedAdd(brick_cursor[CURSOR_SUN_SLOTS], count, base);
+    base = WaveReadLaneFirst(base);
+    if (live)
+        brick_sun_slots[base + prefix] = slot;
+}
+
+// Writes indirect dispatch arguments for dirty-cascade sun trace and per-cascade pyramid passes.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_sun_args()
+{
+    uint full_dirty = brick_cursor[CURSOR_DIRTY_CASCADES];
+    uint shift_dirty = brick_cursor[CURSOR_SHIFT_CASCADES];
+    uint review_dirty = brick_cursor[CURSOR_REVIEW_CASCADES];
+    uint any_dirty = full_dirty | shift_dirty | review_dirty;
+    uint sun_slots = brick_cursor[CURSOR_SUN_SLOTS];
+    write_item_groups(brick_indirect, IND_SUN_SLOTS, any_dirty != 0 ? sun_slots : 0);
+
+    uint2 lines0 = bricks.lists.z / trace_spacing2(0);
+    uint2 groups0 = (lines0 + 7u) / 8u;
+    write_grid_groups(brick_indirect, IND_SUN_TRACE, any_dirty != 0 ? uint3(groups0.x, groups0.y, 1) : uint3(0, 0, 1));
+    uint2 lines_far = bricks.lists.z / trace_spacing2(1);
+    uint2 groups_far = (lines_far + 7u) / 8u;
+    write_grid_groups(brick_indirect, IND_SUN_TRACE_FAR, any_dirty != 0 ? uint3(groups_far.x, groups_far.y, 1) : uint3(0, 0, 1));
+
+    uint3 ext = bricks.extent.xyz;
+    uint cascades = bricks.size.y;
+    uint all_mask = (1u << cascades) - 1u;
+    uint cover_mask = any_dirty != 0 ? ((~((1u << firstbitlow(any_dirty)) - 1u)) & all_mask) : 0u;
+    brick_cursor[CURSOR_PYRAMID_COVER_MASK] = cover_mask;
+
+    uint3 base_groups = uint3((ext.x + 3u) / 4u, (ext.y + 3u) / 4u, (ext.z + 3u) / 4u);
+    for (uint c = 0; c < BRICK_CASCADES_MAX; c++)
+    {
+        bool base_dirty = c < cascades && ((any_dirty >> c) & 1u) != 0;
+        write_grid_groups(brick_indirect, IND_PYRAMID_BASE + 3u * c, base_dirty ? base_groups : uint3(0, 0, 1));
+
+        uint3 cov_groups = uint3(0, 0, 1);
+        if (c > 0 && c < cascades && ((cover_mask >> c) & 1u) != 0)
+        {
+            float edge = brick_edge(c);
+            float3 inner_lo = bricks.corners[c - 1].xyz;
+            float3 inner_hi = inner_lo + brick_edge(c - 1) * float3(ext);
+            int3 lo_c = max(int3(floor((inner_lo - bricks.corners[c].xyz) / edge)), 0);
+            int3 hi_c = min(int3(ceil((inner_hi - bricks.corners[c].xyz) / edge)), int3(ext));
+            uint3 span = uint3(max(hi_c - lo_c, 0));
+            if (all(span > 0))
+                cov_groups = uint3((span.x + 3u) / 4u, (span.y + 3u) / 4u, (span.z + 3u) / 4u);
+        }
+        write_grid_groups(brick_indirect, IND_PYRAMID_COVER + 3u * c, cov_groups);
+    }
+    for (uint level = 1; level <= 8; level++)
+    {
+        uint3 c = max(ext >> level, 1u);
+        uint3 groups = cover_mask != 0 ? uint3((c.x + 3u) / 4u, (c.y + 3u) / 4u, (c.z * cascades + 3u) / 4u) : uint3(0, 0, 1);
+        write_grid_groups(brick_indirect, IND_PYRAMID_HALVE_BASE + 3u * (level - 1u), groups);
+    }
 }
 
 // Where the lists of the brick's cells start past their counts, a level each, and how
@@ -1530,7 +2126,7 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
             float brick_wisps_out = wisps_move() * wisp_resolved * asfloat(wisps_share_most) * billow_scales.wisps.y;
             float brick_wisps_in = wisps_move() * wisp_resolved * max(asfloat(wisps_share_most), wisping_count != 0 ? bench.cumulus_density.w : 0.0) * billow_scales.wisps.x;
             float max_fade = asfloat(brick_max_fade);
-            float brick_worst_settle = min(-0.5 * max_fade, 0.5 * max_fade - bench.edges.x) + brick_wisps_in;
+            float brick_worst_settle = min(-0.5 * max_fade, 0.5 * voxel - bench.edges.x) + brick_wisps_in;
             float adv_reach = advection_reach();
             uint kept = 0;
             bool overflow = false;
@@ -1715,9 +2311,12 @@ bool face_given(uint cascade, uint3 brick, uint scales_max)
 {
     if (any(brick >= bricks.extent.xyz))
         return false;
+    uint gword = brick_groups_target[group_index(cascade, brick / GROUP_BRICKS)];
+    if ((gword & GROUP_THIS_FRAME) == 0)
+        return false;
     uint word = brick_table_target[brick_index(cascade, brick)];
     float edge = brick_edge(cascade);
-    return (word >> BRICK_SLOT_SHIFT) != 0 && (word & BRICK_SOLID) == 0 && brick_made(cascade, int3(brick)) && brick_scales(cascade, bricks.corners[cascade].xyz + float3(brick) * edge, edge) == scales_max;
+    return (word >> BRICK_SLOT_SHIFT) != 0 && (word & BRICK_SOLID) == 0 && brick_scales(cascade, bricks.corners[cascade].xyz + float3(brick) * edge, edge) == scales_max;
 }
 
 // A group to a slot the frame filled: its far samples the next bricks give, read off
@@ -1764,6 +2363,8 @@ void fill_faces(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
         else if (density_sum == 0)
         {
             word &= (1u << BRICK_SLOT_SHIFT) - 1;
+            uint3 b_place = brick_place(index);
+            InterlockedAnd(brick_occ_target[brick_occ_word(brick_cascade(index), b_place)], ~(1u << brick_occ_bit(b_place)));
             give_up(slot);
         }
         else
@@ -1819,39 +2420,52 @@ void bound_bricks(uint3 group: SV_GroupID, uint3 column: SV_GroupThreadID, uint 
     brick_bounds_target[slot] = root * root;
 }
 
-// A thread to a cell of the pyramid's first level, the cascades along z: its brick's
-// mean density, as its table word has it, and that times its mean beam, the shadows on
-// the air's at its middle where it is solid.
+// A thread to a cell of the pyramid's first level of cascade `bricks.lists.w`: its
+// brick's mean density, as its table word has it, and that times its mean beam, the
+// shadows on the air's at its middle where it is solid.
 [shader("compute")]
 [numthreads(4, 4, 4)]
-void base_pyramid(uint3 cell: SV_DispatchThreadID)
+void base_pyramid(uint3 brick: SV_DispatchThreadID)
 {
     uint3 ext = bricks.extent.xyz;
-    if (any(cell >= uint3(ext.x, ext.y, ext.z * bricks.size.y)))
+    if (any(brick >= ext))
         return;
-    uint cascade = cell.z / ext.z;
-    uint3 brick = uint3(cell.xy, cell.z % ext.z);
-    uint word = brick_table_target[brick_index(cascade, brick)];
+    uint cascade = bricks.lists.w;
+    uint3 cell = uint3(brick.xy, cascade * ext.z + brick.z);
+    uint src_c = cascade;
+    uint3 src_b = brick;
+    while (src_c + 1 < bricks.size.y && (brick_groups_target[group_index(src_c, src_b / GROUP_BRICKS)] & GROUP_PENDING) != 0)
+    {
+        float3 mid = bricks.corners[src_c].xyz + (float3(src_b) + 0.5) * brick_edge(src_c);
+        src_c++;
+        src_b = min(uint3(max((mid - bricks.corners[src_c].xyz) / brick_edge(src_c), 0.0)), ext - 1);
+    }
+    uint word = (brick_groups_target[group_index(src_c, src_b / GROUP_BRICKS)] & GROUP_OCCUPIED) != 0 ? brick_table_target[brick_index(src_c, src_b)] : 0;
     uint slot = word >> BRICK_SLOT_SHIFT;
     float density = (word & BRICK_SOLID) != 0 ? 1.0 : slot != 0 ? brick_means_target[slot - 1] : 0.0;
-    float edge = brick_edge(cascade);
-    float3 middle = bricks.corners[cascade].xyz + (float3(brick) + 0.5) * edge;
-    float sunlit = slot != 0 ? brick_sunlit[slot - 1] : density == 0.0 ? 0.0 : cascade_shadow(cascade, middle, float2(sun_shadow_band[0], sun_shadow_band[1]));
+    float edge = brick_edge(src_c);
+    float3 middle = bricks.corners[src_c].xyz + (float3(src_b) + 0.5) * edge;
+    float sunlit = slot != 0 ? brick_sunlit[slot - 1] : density == 0.0 ? 0.0 : cascade_shadow(src_c, middle, float2(sun_shadow_band[0], sun_shadow_band[1]));
     brick_pyramid_target[cell] = float2(density, density * sunlit);
 }
 
-// A thread to a cell of the first level of cascade `bricks.lists.w`, which is not the
-// first: where the cascade before covers the cell's middle, the mean of that one's
+// A thread to a covered cell of the first level of cascade `bricks.lists.w`, which is not
+// the first: where the cascade before covers the cell's middle, the mean of that one's
 // first level over the cell's eight halves, any half it does not cover the cell's own.
 [shader("compute")]
 [numthreads(4, 4, 4)]
-void cover_pyramid(uint3 cell: SV_DispatchThreadID)
+void cover_pyramid(uint3 tid: SV_DispatchThreadID)
 {
     uint3 ext = bricks.extent.xyz;
     uint cascade = bricks.lists.w;
-    if (any(cell >= ext))
-        return;
     float edge = brick_edge(cascade);
+    float3 inner_lo = bricks.corners[cascade - 1].xyz;
+    float3 inner_hi = inner_lo + brick_edge(cascade - 1) * float3(ext);
+    int3 lo_c = max(int3(floor((inner_lo - bricks.corners[cascade].xyz) / edge)), 0);
+    int3 hi_c = min(int3(ceil((inner_hi - bricks.corners[cascade].xyz) / edge)), int3(ext));
+    uint3 cell = uint3(lo_c) + tid;
+    if (any(int3(cell) >= hi_c))
+        return;
     float3 low = bricks.corners[cascade].xyz + float3(cell) * edge;
     if (!cascade_holds(cascade - 1, low + 0.5 * edge))
         return;
@@ -1862,7 +2476,8 @@ void cover_pyramid(uint3 cell: SV_DispatchThreadID)
     {
         float3 at = low + (float3(part & 1, (part >> 1) & 1, part >> 2) + 0.5) * 0.5 * edge;
         int3 finer = int3(floor((at - bricks.corners[cascade - 1].xyz) / brick_edge(cascade - 1)));
-        bool held = all(finer >= 0 && finer < int3(ext));
+        bool held = all(finer >= 0 && finer < int3(ext))
+            && (brick_groups_target[group_index(cascade - 1, uint3(finer) / GROUP_BRICKS)] & GROUP_PENDING) == 0;
         sum += held ? brick_pyramid_target[uint3(finer.xy, (cascade - 1) * ext.z + finer.z)] : own;
     }
     brick_pyramid_target[texel] = sum / 8.0;
@@ -1882,6 +2497,8 @@ void halve_pyramid(uint3 cell: SV_DispatchThreadID)
     if (any(cell >= uint3(curr.x, curr.y, curr.z * bricks.size.y)))
         return;
     uint cascade = cell.z / curr.z;
+    if (((brick_cursor[CURSOR_PYRAMID_COVER_MASK] >> cascade) & 1u) == 0)
+        return;
     uint3 local = uint3(cell.xy, cell.z % curr.z);
     uint from = 2 * ext.x - (2 * ext.x >> (level - 1));
     uint to = 2 * ext.x - (2 * ext.x >> level);

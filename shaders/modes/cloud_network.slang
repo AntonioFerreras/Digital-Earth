@@ -185,12 +185,19 @@ void write_spheres(uint at, float3 pos, uint cascade)
     network_samples[at + 17] = box.w;
 }
 
-// A thread to a sample.
+// The samples a dispatch of `network_points` draws, src/render/clouds/LightNetwork.zig's
+// `points_batch`: a frame of dense cloud draws all of them past the driver's timeout.
+static const uint POINTS_BATCH = 128;
+
+// A thread to a sample, of the batch from `network.grid.w`.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void network_points(uint3 thread: SV_DispatchThreadID)
 {
     uint index = thread_index(thread);
+    if (index >= POINTS_BATCH)
+        return;
+    index += network.grid.w;
     if (index >= network.counts.x)
         return;
     uint base = SAMPLE_VALUES * index;
@@ -200,13 +207,13 @@ void network_points(uint3 thread: SV_DispatchThreadID)
     float extinction = bench.medium.x * bench.origin.w;
     float transport = graph_transport();
     float3 sun = frame.sun_direction.xyz;
-    float3 camera = to_bench(frame.camera_position.xyz);
+    float3 camera = camera_bench();
     // Where a view from the camera first scatters in the rescaled medium, which is how
     // the sphere light's march weighs its light; on a grid or with `network.grid.z` on,
     // where the view first collides, as the reference's does, on a grid the view
     // through the sample's pixel.
     bool grid = network.grid.x != 0;
-    bool collide = grid || network.grid.z != 0;
+    bool collide = grid || (network.grid.z & 1) != 0;
     float3 pos = 0.0;
     float3 view = 0.0;
     float travelled = -1.0;
@@ -289,10 +296,7 @@ void network_points(uint3 thread: SV_DispatchThreadID)
         network_samples[base + SAMPLE_VIEW + axis] = view[axis];
     write_stencil(base + SAMPLE_STENCIL, pos, view, cascade, rng);
     float reads[STENCIL_VALUES];
-    if ((bench.options.z & CLOUD_BENCH_NARROW_MIPS) != 0)
-        stencil_reads<true>(pos, view, 0, reads);
-    else
-        stencil_reads<false>(pos, view, 0, reads);
+    stencil_reads(pos, view, 0, reads);
     for (uint i = 0; i < STENCIL_VALUES; i++)
         network_samples[base + SAMPLE_PYRAMID + i] = reads[i];
     // The kernel's frame: its second axis the view crossed with a direction drawn evenly.
@@ -304,7 +308,10 @@ void network_points(uint3 thread: SV_DispatchThreadID)
         network_samples[base + SAMPLE_MRPNN + axis] = across[axis];
     network_samples[base + SAMPLE_MRPNN + 3] = mrpnn_voxel();
     float taps[MRPNN_VALUES];
-    mrpnn_reads(pos, view, across, cascade, taps);
+    for (uint i = 0; i < MRPNN_VALUES; i++)
+        taps[i] = 0.0;
+    if ((network.grid.z & 2) == 0)
+        mrpnn_reads(pos, view, across, cascade, taps);
     for (uint i = 0; i < MRPNN_VALUES; i++)
         network_samples[base + SAMPLE_MRPNN + 4 + i] = taps[i];
     // Walked as deep as the view's march follows the cloud behind a point.
@@ -712,7 +719,7 @@ void network_truth_bricks(uint3 group: SV_GroupID, uint3 node: SV_GroupThreadID)
             dir = sample_cloud_phase(rng.next4().xyz, dir, true);
         }
     }
-    float towards = brick_optical_depth(origin, sun, first, extinction, sun_plane(origin, sun, low, edge), FLOAT_MAX, 0.5) + sun_plane_depth(slot, first, origin);
+    float towards = traced_depth_of(slot, first, low, origin);
     float share = 1.0 - cloud_phase_mean_cosine(true);
     float4 light = 4.0 * PI * sum / float(network.counts.z);
     brick_light_target[light_texel(slot) + node] = float4(light.x + exp(-towards) - exp(-share * towards), light.yzw);

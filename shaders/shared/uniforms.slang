@@ -91,9 +91,6 @@ public static const uint CLOUD_BENCH_SPHERE_LIGHT = 1u << 3;
 // The approximation reads the sphere light from the spheres at each of its steps, not
 // from the bricks.
 public static const uint CLOUD_BENCH_SPHERE_LIGHT_DIRECT = 1u << 4;
-// The sphere light's march reads the optical depth towards the sun from the bricks'
-// sun depths (modes/cloud_sun.slang), not by a walk from each of its steps.
-public static const uint CLOUD_BENCH_SUN_RAYS = 1u << 5;
 // The sun's table corrects the sphere light of whole spheres alone, not of cut ones.
 public static const uint CLOUD_BENCH_CUT_SKIPS_TABLE = 1u << 7;
 // A whole sphere's light is read no lower near its surface than the diffusion allows
@@ -115,28 +112,22 @@ public static const uint CLOUD_BENCH_AIR_SHADOWS = 1u << 13;
 // The view network (clouds/view_network.slang) lights the approximation per pixel past
 // the sun's single scatter, read from the density pyramid.
 public static const uint CLOUD_BENCH_VIEW_NETWORK = 1u << 18;
-// The view network's narrow taps take the optical depth to their bricks' sun planes
-// from the bricks' lattices (clouds/brick_map.slang's `lattice_sun_depth`).
-public static const uint CLOUD_BENCH_NARROW_SUN_LATTICE = 1u << 19;
-// The view network's march takes the optical depth from each step to its brick's sun
-// plane from the brick's lattice (clouds/brick_map.slang's `lattice_sun_depth`).
-public static const uint CLOUD_BENCH_SUN_LATTICE = 1u << 20;
 // The view network's narrow taps read the pyramid's finest level, their bricks' means,
 // as the wide ones do, in place of the cloud itself.
 public static const uint CLOUD_BENCH_NARROW_PYRAMID = 1u << 21;
 // The view network's light is averaged over the frames at points drawn about the march's
 // (modes/cloud_bench.slang's `averaged_point`).
 public static const uint CLOUD_BENCH_VIEW_AVERAGE = 1u << 22;
-// The view network's narrow taps read the bricks' mips about them
-// (clouds/brick_map.slang's `mip_reads_in`).
-public static const uint CLOUD_BENCH_NARROW_MIPS = 1u << 23;
-// Every optical depth to the sun is read from one trace of each cascade's lines
-// (clouds/brick_map.slang's `traced_depth`), as are the shadows on the air.
-public static const uint CLOUD_BENCH_SUN_TRACE = 1u << 24;
+// Caps `averaged_point`'s sampling ball radius to one cascade brick so thin clouds do not
+// jump across air into neighbouring dense clouds.
+public static const uint CLOUD_BENCH_VIEW_AVERAGE_CAP = 1u << 23;
 // Cumulus sky mesoscale organization modes (modes/cloud_spheres.slang's `place_clouds`):
 // Neyman-Scott convective parent clusters, sparse random-radius cold pools, or both.
 public static const uint CLOUD_BENCH_SKY_CLUSTERS = 1u << 29;
 public static const uint CLOUD_BENCH_SKY_COLD_POOLS = 1u << 30;
+// Spatially varying sky and ground lighting via cascaded probes (clouds/sky_probes.slang),
+// incorporating cloud shadows on the ground and air.
+public static const uint CLOUD_BENCH_SPATIAL_SKY = 1u << 31;
 
 // The sphere light's cells (clouds/sphere_graph.slang).
 public struct SphereGraphUniforms {
@@ -159,9 +150,10 @@ public struct LightNetworkUniforms {
     public uint4 counts;
     // xy: the pixels across and down of a grid the samples are drawn on, one to a
     // pixel in rows, each where its view first collides with the cloud; none for
-    // samples drawn anywhere in the frame. z: 1 where those drawn anywhere are where
-    // their view first collides, not where it first scatters in the rescaled medium.
-    // w: unused.
+    // samples drawn anywhere in the frame. z: bit 0 where those drawn anywhere are
+    // where their view first collides, not where it first scatters in the rescaled
+    // medium; bit 1 where MRPNN's stencil is left at nothing.
+    // w: the first sample of the batch a dispatch of `network_points` draws.
     public uint4 grid;
 };
 
@@ -352,7 +344,8 @@ public struct CloudBenchUniforms {
     // units; w: the cloud coverage of a pixel from which it moves with the cloud rather
     // than with the sky.
     public float4 motion;
-    // x: Post's exposure stops (`PostUniforms.tone.x`); yzw: unused.
+    // x: Post's exposure stops (`PostUniforms.tone.x`); yzw: camera position in bench
+    // units computed on host in f64 (avoids 0.5m f32 quantization at 6,371 km radius).
     public float4 exposure;
 };
 
@@ -396,7 +389,9 @@ public struct SpherePoolUniforms {
     // an updraft mixes in dry air, in its radii.
     public float4 droplets;
     // A sky's clouds that grow anew this frame (modes/cloud_spheres.slang's
-    // `place_clouds`): x, the frame's round; y, the rounds, a power of two; zw: unused.
+    // `place_clouds`): x, the frame's round; y, the rounds, a power of two (0 when no
+    // periodic shape sweep is needed); z, max `!same` clouds allowed to regrow this
+    // frame (0 = unlimited); w: unused.
     public uint4 grow;
 };
 
@@ -441,7 +436,8 @@ public struct BrickMapUniforms {
     // x: the bricks along x and z of a cascade; y: the cascades; z: the bricks the pool
     // has room for; w: the pool's bricks along its x and its y.
     public uint4 size;
-    // xyz: bricks per cascade along each axis (x == z == size.x, y <= size.x); w: unused.
+    // xyz: bricks per cascade along each axis (x == z == size.x, y <= size.x);
+    // w: per-frame brick fill budget (0 = unlimited).
     public uint4 extent;
     // x: the words the spheres' lists have room for; y: the cells that may list any;
     // z: the sun's rays along each axis of a cascade's lattice of them; w: the part a
@@ -471,6 +467,8 @@ public struct BrickMapUniforms {
     // Per cascade, xyz: how many of its bricks its box moved by this frame; w: 1 where
     // the frame makes all its bricks anew.
     public int4 shifts[BRICK_CASCADES_MAX];
+    // Per cascade, xyz: toroidal wrap origin in bricks (multiple of GROUP_BRICKS); w: unused.
+    public uint4 origins[BRICK_CASCADES_MAX];
 };
 
 public static const uint CLOUD_BENCH_VIEW_REFERENCE = 0;

@@ -59,7 +59,7 @@ public void covered_bricks(uint cascade, out int3 low, out int3 high)
     if (cascade > 0)
     {
         low = int3(round((bricks.corners[cascade - 1].xyz - bricks.corners[cascade].xyz) / brick_edge(cascade)));
-        high = low + ext / 2;
+        high = low + int3(round(float3(ext) * (brick_edge(cascade - 1) / brick_edge(cascade))));
     }
 }
 

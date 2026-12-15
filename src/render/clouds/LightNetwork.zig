@@ -46,6 +46,9 @@ drawn: bool,
 paths_each: u32,
 dispatches: u32,
 
+/// POINTS_BATCH in shaders/modes/cloud_network.slang.
+const points_batch = 128;
+
 /// SAMPLE_VALUES and TALLY_VALUES in shaders/modes/cloud_network.slang.
 pub const sample_values = 1137 + 4 + 2 * 192 + 1;
 pub const tally_values = 52 + sky_nodes;
@@ -79,13 +82,8 @@ const view_sun_arrivals = 2;
 /// What the sun's head reads as floats: the depths, then the arrivals.
 const view_sun_floats = view_sun_depths + view_sun_arrivals;
 pub const view_weight_count = 2 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * sky_nodes + (view_width + view_sun_floats + view_stencil + 1) * view_width + view_width + 1;
-/// The view network as python/clouds/light_network/train_view.py wrote it, fitted to the
-/// sun's depths walked to the bricks' sun planes.
-const default_view_weights = @embedFile("view_network.f32");
-/// The view network fitted to narrow taps from the bricks' mips (CLOUD_BENCH_NARROW_MIPS).
-const mips_view_weights = @embedFile("view_network_mip_taps.f32");
 /// The view network fitted to the sun's depths from one trace per cascade
-/// (CLOUD_BENCH_SUN_TRACE), whose blur the default one reads as light at narrow taps.
+/// (`modes/cloud_sun.slang`'s `trace_lines`).
 const traced_view_weights = @embedFile("view_network_traced_sun.f32");
 
 /// Standalone GPU weights buffer for the view network (shaders/clouds/view_network.slang)
@@ -94,19 +92,20 @@ const traced_view_weights = @embedFile("view_network_traced_sun.f32");
 /// and large textures.
 pub const ViewWeights = struct {
     buffer: gpu.Buffer,
-    fit: ?ViewFit,
+    size: usize,
     network_weights_placeholder: gpu.Buffer,
     way_corners_placeholder: gpu.Texture,
 
     pub fn init(device: gpu.Device) gpu.Error!ViewWeights {
-        const view_packed = packViewWeights(default_view_weights);
+        const view_packed = try packViewWeights(device, std.heap.page_allocator, traced_view_weights);
+        defer std.heap.page_allocator.free(view_packed);
         const buffer: gpu.Buffer = try .init(device, .{
             .size = view_packed.len,
             .element_size = 0,
             .usage = .{ .shader_resource = true, .copy_destination = true },
             .memory = .device,
             .label = "view network weights",
-        }, &view_packed);
+        }, view_packed);
         errdefer buffer.deinit();
         const zero: f32 = 0;
         const network_weights_placeholder: gpu.Buffer = try .init(device, .{
@@ -128,7 +127,7 @@ pub const ViewWeights = struct {
         });
         return .{
             .buffer = buffer,
-            .fit = .walked_sun,
+            .size = view_packed.len,
             .network_weights_placeholder = network_weights_placeholder,
             .way_corners_placeholder = way_corners_placeholder,
         };
@@ -150,39 +149,31 @@ pub const ViewWeights = struct {
     }
 
     pub fn setWeights(vw: *ViewWeights, device: gpu.Device, bytes: []const u8) !void {
-        if (bytes.len != default_view_weights.len) return error.InvalidWeights;
+        if (bytes.len != traced_view_weights.len) return error.InvalidWeights;
         try device.waitIdle();
-        const view_packed = packViewWeights(bytes);
-        try vw.buffer.upload(device, 0, &view_packed);
-        vw.fit = null;
-    }
-
-    pub fn useFit(vw: *ViewWeights, device: gpu.Device, fit: ViewFit) gpu.Error!void {
-        if (vw.fit == null or vw.fit == fit) return;
-        try device.waitIdle();
-        const view_packed = packViewWeights(fit.weights());
-        try vw.buffer.upload(device, 0, &view_packed);
-        vw.fit = fit;
-    }
-};
-
-/// What a built-in view network was fitted to.
-pub const ViewFit = enum {
-    walked_sun,
-    mip_taps,
-    traced_sun,
-
-    fn weights(fit: ViewFit) []const u8 {
-        return switch (fit) {
-            .walked_sun => default_view_weights,
-            .mip_taps => mips_view_weights,
-            .traced_sun => traced_view_weights,
-        };
+        const view_packed = try packViewWeights(device, std.heap.page_allocator, bytes);
+        defer std.heap.page_allocator.free(view_packed);
+        if (view_packed.len != vw.size) {
+            const new_buffer: gpu.Buffer = try .init(device, .{
+                .size = view_packed.len,
+                .element_size = 0,
+                .usage = .{ .shader_resource = true, .copy_destination = true },
+                .memory = .device,
+                .label = "view network weights",
+            }, view_packed);
+            vw.buffer.deinit();
+            vw.buffer = new_buffer;
+            vw.size = view_packed.len;
+        } else {
+            try vw.buffer.upload(device, 0, view_packed);
+        }
     }
 };
 /// STENCIL_LEVELS, STENCIL_DIRECTIONS and NETWORK_OWN in shaders/clouds, and the inputs
-/// of a chunk of the view network's first layer (VIEW_CHUNK): the point's own and the
-/// view's in the first, each level of the stencil in one of its own.
+/// of the view network's first layer: the non-stencil inputs in a 32-wide chunk (25 active),
+/// each stencil level in a 16-wide chunk for the trunk (15 active: 14 densities + 1 blurred
+/// beam, zero-weight beams omitted) and a 32-wide chunk for the sun head (15 shared inputs
+/// at 0..14, zero at 15, and 14 density*beam inputs at 16..29).
 const stencil_levels = 10;
 /// VIEW_FIRST_LEVEL in shaders/clouds/view_network.slang: the stencil's levels the view
 /// network reads start there.
@@ -192,84 +183,198 @@ const view_level_inputs = 2 * stencil_directions + 1;
 const view_stencil = view_levels * view_level_inputs;
 const stencil_directions = 14;
 const network_own = 7;
-const view_chunk = 32;
-const view_chunks = view_levels + 1;
+const view_own_chunk = 32;
+const view_trunk_stencil_chunk = 16;
+const view_sun_stencil_chunk = 32;
 const view_matrix_align = 64;
+/// Self-describing header (VIEW_HDR_WORDS in shaders/clouds/view_network.slang), 64-byte aligned.
+const view_hdr_words = 27;
+const view_norm_at = 128;
 const view_norm_bytes = std.mem.alignForward(usize, 2 * view_inputs * @sizeOf(f32), view_matrix_align);
-const view_chunk_bytes = view_width * view_chunk * @sizeOf(f16);
-const view_hidden_bytes = (view_width + 1) * view_width * @sizeOf(f16);
+const hdr_trunk_own = 0;
+const hdr_trunk_bias = 1;
+const hdr_trunk_stencil = 2; // 7 entries: 2..8
+const hdr_hidden_0 = 9;
+const hdr_hidden_0_bias = 10;
+const hdr_hidden_1 = 11;
+const hdr_hidden_1_bias = 12;
+const hdr_sky = 13;
+const hdr_sky_bias = 14;
+const hdr_sun_trunk = 15;
+const hdr_sun_trunk_bias = 16;
+const hdr_sun_stencil = 17; // 7 entries: 17..23
+const hdr_sun_depths = 24;
+const hdr_sun_last = 25;
+const hdr_sun_last_bias = 26;
 /// The sky's and the sun's rows, padded to what the tensor cores take.
 const view_sky_rows = std.mem.alignForward(usize, sky_nodes, 16);
 const view_sun_rows = 16;
-const view_sky_at = view_norm_bytes + view_chunks * view_chunk_bytes + view_width * @sizeOf(f16) + (view_layers - 1) * view_hidden_bytes;
-const view_sun_at = std.mem.alignForward(usize, view_sky_at + (view_width + 1) * view_sky_rows * @sizeOf(f16), view_matrix_align);
-const view_sun_stencil_at = view_sun_at + view_hidden_bytes;
-const view_sun_depths_at = view_sun_stencil_at + view_levels * view_chunk_bytes;
-const view_sun_last_at = view_sun_depths_at + view_sun_floats * view_width * @sizeOf(f32);
-const view_packed_bytes = view_sun_last_at + (view_width + 1) * view_sun_rows * @sizeOf(f16);
 
-/// The view network as shaders/clouds/view_network.slang reads it from train_view.py's
-/// `trained`: the inputs' means and scales as floats, then every layer's weights as half
-/// floats by rows, the first layer's split into chunks of its inputs, and its biases; the
-/// sun's head's weights from the stencil in chunks as the first layer's, and from the two
-/// depths and the arrivals as floats.
-fn packViewWeights(trained: []const u8) [view_packed_bytes]u8 {
+/// Packs the trained view network for `shaders/clouds/view_network.slang`:
+/// 128-byte self-describing offset header, interleaved float2(mean, scale) normalization
+/// table, 100 zero-weight columns pruned from trunk layer 0, and every FP16 weight matrix
+/// converted to the device's hardware-optimal InferencingOptimal layout.
+fn packViewWeights(device: gpu.Device, allocator: std.mem.Allocator, trained: []const u8) gpu.Error![]u8 {
     const at = struct {
         fn float(bytes: []const u8, index: usize) f32 {
             return @bitCast(std.mem.readInt(u32, bytes[4 * index ..][0..4], .little));
         }
     }.float;
-    const put = struct {
-        fn half(bytes: []u8, offset: usize, value: f32) void {
+    const putHalf = struct {
+        fn write(bytes: []u8, offset: usize, value: f32) void {
             std.mem.writeInt(u16, bytes[offset..][0..2], @bitCast(@as(f16, @floatCast(value))), .little);
         }
-    }.half;
-    var bytes: [view_packed_bytes]u8 = @splat(0);
-    for (0..2 * view_inputs) |i|
-        std.mem.writeInt(u32, bytes[4 * i ..][0..4], @bitCast(at(trained, i)), .little);
-    // The first layer: per output its weights from every input, then the biases.
-    const first = 2 * view_inputs;
-    for (0..view_width) |o| {
-        for (0..view_inputs) |i| {
-            const stencil = i >= network_own + 2 and i < network_own + 2 + view_stencil;
-            const chunk = if (stencil) 1 + (i - network_own - 2) / view_level_inputs else 0;
-            const column = if (stencil) (i - network_own - 2) % view_level_inputs else if (i < network_own + 2) i else i - view_stencil;
-            put(&bytes, view_norm_bytes + chunk * view_chunk_bytes + (o * view_chunk + column) * @sizeOf(f16), at(trained, first + o * view_inputs + i));
+    }.write;
+    const putU32 = struct {
+        fn write(bytes: []u8, offset: usize, value: u32) void {
+            std.mem.writeInt(u32, bytes[offset..][0..4], value, .little);
         }
-        put(&bytes, view_norm_bytes + view_chunks * view_chunk_bytes + o * @sizeOf(f16), at(trained, first + view_inputs * view_width + o));
+    }.write;
+
+    std.debug.assert(view_norm_at >= view_hdr_words * @sizeOf(u32));
+    // Query InferencingOptimal matrix sizes from the device so total buffer size is exact.
+    const trunk_own_opt = try device.coopVecMatrixSize(view_width, view_own_chunk);
+    const trunk_stencil_opt = try device.coopVecMatrixSize(view_width, view_trunk_stencil_chunk);
+    const hidden_opt = try device.coopVecMatrixSize(view_width, view_width);
+    const sky_opt = try device.coopVecMatrixSize(view_sky_rows, view_width);
+    const sun_stencil_opt = try device.coopVecMatrixSize(view_width, view_sun_stencil_chunk);
+    const sun_last_opt = try device.coopVecMatrixSize(view_sun_rows, view_width);
+
+    var hdr: [view_hdr_words]u32 = undefined;
+    var cursor: usize = view_norm_at + view_norm_bytes;
+    const allocOffset = struct {
+        fn take(cur: *usize, size: usize) u32 {
+            const off: u32 = @intCast(cur.*);
+            cur.* = std.mem.alignForward(usize, cur.* + size, view_matrix_align);
+            return off;
+        }
+    }.take;
+
+    hdr[hdr_trunk_own] = allocOffset(&cursor, trunk_own_opt);
+    hdr[hdr_trunk_bias] = allocOffset(&cursor, view_width * @sizeOf(u16));
+    for (0..view_levels) |l| hdr[hdr_trunk_stencil + l] = allocOffset(&cursor, trunk_stencil_opt);
+    hdr[hdr_hidden_0] = allocOffset(&cursor, hidden_opt);
+    hdr[hdr_hidden_0_bias] = allocOffset(&cursor, view_width * @sizeOf(u16));
+    hdr[hdr_hidden_1] = allocOffset(&cursor, hidden_opt);
+    hdr[hdr_hidden_1_bias] = allocOffset(&cursor, view_width * @sizeOf(u16));
+    hdr[hdr_sky] = allocOffset(&cursor, sky_opt);
+    hdr[hdr_sky_bias] = allocOffset(&cursor, view_sky_rows * @sizeOf(u16));
+    hdr[hdr_sun_trunk] = allocOffset(&cursor, hidden_opt);
+    hdr[hdr_sun_trunk_bias] = allocOffset(&cursor, view_width * @sizeOf(u16));
+    for (0..view_levels) |l| hdr[hdr_sun_stencil + l] = allocOffset(&cursor, sun_stencil_opt);
+    hdr[hdr_sun_depths] = allocOffset(&cursor, view_sun_floats * view_width * @sizeOf(f32));
+    hdr[hdr_sun_last] = allocOffset(&cursor, sun_last_opt);
+    hdr[hdr_sun_last_bias] = allocOffset(&cursor, view_sun_rows * @sizeOf(u16));
+
+    const bytes = try allocator.alloc(u8, cursor);
+    errdefer allocator.free(bytes);
+    @memset(bytes, 0);
+
+    for (hdr, 0..) |off, i| putU32(bytes, 4 * i, off);
+    // Interleaved float2(mean, scale) so each input's normalization is a single 8-byte load.
+    for (0..view_inputs) |i| {
+        putU32(bytes, view_norm_at + 8 * i, @bitCast(at(trained, i)));
+        putU32(bytes, view_norm_at + 8 * i + 4, @bitCast(at(trained, view_inputs + i)));
     }
-    // A layer of `count` outputs at `to`, `rows` of room: per output its weights from the
-    // trunk's last layer, `stride` apart in `trained`, then the biases.
-    const layer = struct {
-        fn pack(out: []u8, weights: []const u8, from: usize, to: usize, count: usize, stride: usize, rows: usize) void {
+
+    // Scratch RowMajor FP16 buffer sized to the largest matrix (64 x 64).
+    var rm_scratch: [view_width * view_width * @sizeOf(u16)]u8 = undefined;
+
+    // Trunk layer 0: non-stencil chunk (64 x 32, 25 active inputs: own[2..6], cos_view, view.y, 14 phases, 2 axes, 2 onward).
+    const first = 2 * view_inputs;
+    {
+        const rm = rm_scratch[0 .. view_width * view_own_chunk * @sizeOf(u16)];
+        @memset(rm, 0);
+        for (0..view_width) |o| {
+            std.debug.assert(at(trained, first + o * view_inputs + 0) == 0.0);
+            std.debug.assert(at(trained, first + o * view_inputs + 1) == 0.0);
+            for (2..network_own + 2) |i|
+                putHalf(rm, (o * view_own_chunk + (i - 2)) * @sizeOf(u16), at(trained, first + o * view_inputs + i));
+            const tail_start = network_own + 2 + view_stencil;
+            for (tail_start..view_inputs) |i|
+                putHalf(rm, (o * view_own_chunk + (network_own + (i - tail_start))) * @sizeOf(u16), at(trained, first + o * view_inputs + i));
+            putHalf(bytes, hdr[hdr_trunk_bias] + o * @sizeOf(u16), at(trained, first + view_inputs * view_width + o));
+        }
+        try device.convertCoopVecMatrix(view_width, view_own_chunk, rm, bytes[hdr[hdr_trunk_own]..][0..trunk_own_opt]);
+    }
+    // Trunk layer 0 stencil levels: 64 x 16 each (cols 0..13 = 14 densities, col 14 = blurred beam).
+    for (0..view_levels) |l| {
+        const rm = rm_scratch[0 .. view_width * view_trunk_stencil_chunk * @sizeOf(u16)];
+        @memset(rm, 0);
+        const level_base = network_own + 2 + l * view_level_inputs;
+        for (0..view_width) |o| {
+            for (0..stencil_directions) |d| {
+                putHalf(rm, (o * view_trunk_stencil_chunk + d) * @sizeOf(u16), at(trained, first + o * view_inputs + level_base + 2 * d));
+                std.debug.assert(at(trained, first + o * view_inputs + level_base + 2 * d + 1) == 0.0);
+            }
+            putHalf(rm, (o * view_trunk_stencil_chunk + stencil_directions) * @sizeOf(u16), at(trained, first + o * view_inputs + level_base + 2 * stencil_directions));
+        }
+        try device.convertCoopVecMatrix(view_width, view_trunk_stencil_chunk, rm, bytes[hdr[hdr_trunk_stencil + l]..][0..trunk_stencil_opt]);
+    }
+
+    const packDenseLayer = struct {
+        fn convert(
+            dev: gpu.Device,
+            out: []u8,
+            weights: []const u8,
+            scratch: []u8,
+            from: usize,
+            mat_off: u32,
+            bias_off: u32,
+            mat_opt_size: usize,
+            count: usize,
+            stride: usize,
+            rows: usize,
+        ) gpu.Error!void {
+            const rm = scratch[0 .. rows * view_width * @sizeOf(u16)];
+            @memset(rm, 0);
             for (0..count) |o| {
                 for (0..view_width) |i|
-                    put(out, to + (o * view_width + i) * @sizeOf(f16), at(weights, from + o * stride + i));
-                put(out, to + (rows * view_width + o) * @sizeOf(f16), at(weights, from + stride * count + o));
+                    putHalf(rm, (o * view_width + i) * @sizeOf(u16), at(weights, from + o * stride + i));
+                putHalf(out, bias_off + o * @sizeOf(u16), at(weights, from + stride * count + o));
             }
+            try dev.convertCoopVecMatrix(@intCast(rows), view_width, rm, out[mat_off..][0..mat_opt_size]);
         }
-    }.pack;
+    }.convert;
+
     var from: usize = first + (view_inputs + 1) * view_width;
-    var to: usize = view_norm_bytes + view_chunks * view_chunk_bytes + view_width * @sizeOf(f16);
-    for (1..view_layers) |_| {
-        layer(&bytes, trained, from, to, view_width, view_width, view_width);
-        from += (view_width + 1) * view_width;
-        to += view_hidden_bytes;
-    }
-    std.debug.assert(to == view_sky_at);
-    layer(&bytes, trained, from, view_sky_at, sky_nodes, view_width, view_sky_rows);
+    // Hidden layers 1 and 2 (64 x 64 each).
+    try packDenseLayer(device, bytes, trained, &rm_scratch, from, hdr[hdr_hidden_0], hdr[hdr_hidden_0_bias], hidden_opt, view_width, view_width, view_width);
+    from += (view_width + 1) * view_width;
+    try packDenseLayer(device, bytes, trained, &rm_scratch, from, hdr[hdr_hidden_1], hdr[hdr_hidden_1_bias], hidden_opt, view_width, view_width, view_width);
+    from += (view_width + 1) * view_width;
+
+    // Sky head (42 active rows padded to 48 x 64).
+    try packDenseLayer(device, bytes, trained, &rm_scratch, from, hdr[hdr_sky], hdr[hdr_sky_bias], sky_opt, sky_nodes, view_width, view_sky_rows);
     from += (view_width + 1) * sky_nodes;
+
+    // Sun head: trunk contribution (64 x 64), 4 scalar depths/arrivals (float32), and 7 stencil
+    // levels (64 x 32 each, laid out as cols 0..13 = densities, col 14 = blurred beam,
+    // cols 16..29 = density * beam so `trunk_chunk` is simply `sun_chunk[0..15]`).
     const sun_inputs = view_width + view_sun_floats + view_stencil;
-    layer(&bytes, trained, from, view_sun_at, view_width, sun_inputs, view_width);
+    try packDenseLayer(device, bytes, trained, &rm_scratch, from, hdr[hdr_sun_trunk], hdr[hdr_sun_trunk_bias], hidden_opt, view_width, sun_inputs, view_width);
     for (0..view_width) |o| {
         const row = from + o * sun_inputs + view_width;
         for (0..view_sun_floats) |d|
-            std.mem.writeInt(u32, bytes[view_sun_depths_at + 4 * (d * view_width + o) ..][0..4], @bitCast(at(trained, row + d)), .little);
-        for (0..view_stencil) |i|
-            put(&bytes, view_sun_stencil_at + (i / view_level_inputs) * view_chunk_bytes + (o * view_chunk + i % view_level_inputs) * @sizeOf(f16), at(trained, row + view_sun_floats + i));
+            putU32(bytes, hdr[hdr_sun_depths] + 4 * (d * view_width + o), @bitCast(at(trained, row + d)));
+    }
+    for (0..view_levels) |l| {
+        const rm = rm_scratch[0 .. view_width * view_sun_stencil_chunk * @sizeOf(u16)];
+        @memset(rm, 0);
+        for (0..view_width) |o| {
+            const row = from + o * sun_inputs + view_width + view_sun_floats + l * view_level_inputs;
+            for (0..stencil_directions) |d| {
+                putHalf(rm, (o * view_sun_stencil_chunk + d) * @sizeOf(u16), at(trained, row + 2 * d));
+                putHalf(rm, (o * view_sun_stencil_chunk + 16 + d) * @sizeOf(u16), at(trained, row + 2 * d + 1));
+            }
+            putHalf(rm, (o * view_sun_stencil_chunk + stencil_directions) * @sizeOf(u16), at(trained, row + 2 * stencil_directions));
+        }
+        try device.convertCoopVecMatrix(view_width, view_sun_stencil_chunk, rm, bytes[hdr[hdr_sun_stencil + l]..][0..sun_stencil_opt]);
     }
     from += (sun_inputs + 1) * view_width;
-    layer(&bytes, trained, from, view_sun_last_at, 1, view_width, view_sun_rows);
+
+    // Sun last layer (1 active row padded to 16 x 64).
+    try packDenseLayer(device, bytes, trained, &rm_scratch, from, hdr[hdr_sun_last], hdr[hdr_sun_last_bias], sun_last_opt, 1, view_width, view_sun_rows);
     from += view_width + 1;
     std.debug.assert(from == view_weight_count);
     return bytes;
@@ -277,8 +382,6 @@ fn packViewWeights(trained: []const u8) [view_packed_bytes]u8 {
 
 comptime {
     std.debug.assert(default_weights.len == weight_count * @sizeOf(f32));
-    std.debug.assert(default_view_weights.len == view_weight_count * @sizeOf(f32));
-    std.debug.assert(mips_view_weights.len == view_weight_count * @sizeOf(f32));
     std.debug.assert(traced_view_weights.len == view_weight_count * @sizeOf(f32));
 }
 
@@ -341,6 +444,9 @@ pub const Request = struct {
     /// Whether samples drawn anywhere are where their view first collides, as those on
     /// a grid are, and not where it first scatters in the rescaled medium.
     collide: bool = false,
+    /// Whether each sample reads MRPNN's stencil, whose sun walks a low sun's dense
+    /// cloud makes take seconds.
+    mrpnn: bool = true,
 };
 
 pub fn findParams(kernel: gpu.Kernel) gpu.Kernel.LayoutError!Params {
@@ -544,7 +650,7 @@ pub fn deinit(network: LightNetwork) void {
 pub fn ask(network: *LightNetwork, request: Request) void {
     std.debug.assert(request.samples <= network.capacity);
     network.shared.counts = .{ request.samples, 0, request.paths_each, request.seed };
-    network.shared.grid = .{ request.grid[0], request.grid[1], @intFromBool(request.collide), 0 };
+    network.shared.grid = .{ request.grid[0], request.grid[1], @as(u32, @intFromBool(request.collide)) | @as(u32, @intFromBool(!request.mrpnn)) << 1, 0 };
     network.paths_each = request.paths_each;
     network.dispatches = request.dispatches;
     network.drawn = false;
@@ -555,7 +661,12 @@ pub fn run(network: *LightNetwork, bench_run: CloudBench.Run) gpu.Error!void {
     const count = network.shared.counts[0];
     if (count == 0) return;
     if (!network.drawn) {
-        try bench_run.dispatch(network.points, network.points.groups(Spheres.rows(count)));
+        var first: u32 = 0;
+        while (first < count) : (first += points_batch) {
+            network.shared.grid[3] = first;
+            try bench_run.dispatch(network.points, network.points.groups(Spheres.rows(@min(points_batch, count - first))));
+        }
+        network.shared.grid[3] = 0;
         network.drawn = true;
         try bench_run.lap("network: points");
     }

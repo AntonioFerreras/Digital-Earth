@@ -94,6 +94,14 @@ EN_API void en_device_destroy(en_device *device);
 EN_API void en_device_get_info(const en_device *device, en_device_info *out);
 /* Blocking: waits for all submitted work. */
 EN_API en_status en_device_wait_idle(en_device *device);
+/* Size in bytes of an FP16 rows x cols cooperative-vector matrix in InferencingOptimal layout. */
+EN_API en_status en_device_coop_vec_matrix_size(en_device *device, uint32_t rows, uint32_t cols,
+                                                uint64_t *out_size);
+/* Converts a tightly packed RowMajor FP16 rows x cols matrix into InferencingOptimal layout. */
+EN_API en_status en_device_convert_coop_vec_matrix(en_device *device, uint32_t rows,
+                                                   uint32_t cols, const void *src_row_major,
+                                                   uint64_t src_size, void *dst_optimal,
+                                                   uint64_t dst_size);
 
 /* ---------------------------------------------------------------- buffers */
 

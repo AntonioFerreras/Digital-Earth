@@ -90,6 +90,12 @@ public struct Air : IAirExtinction
         return column.visible ? exp(-extinction_of(column.density)) : float3(0.0);
     }
 
+    // Direct solar irradiance at `world_pos` (planet-centred metres) towards `sun_dir`.
+    public float3 sun_irradiance(float3 world_pos, float3 sun_dir)
+    {
+        return sun * transmittance(ColumnDensity(column_density_lut, world_pos, sun_dir));
+    }
+
     // The isotropic radiance of all scattering orders above the first at `position`
     // for the sun towards `sun_direction`, per unit of the sun's irradiance.
     public float3 multiple_scattering(float3 position, float3 sun_direction)
@@ -120,20 +126,26 @@ public struct AirMarch
     float3 in_scattered;
     public float3 transmittance;
 
-    // From `origin`, planet-centred metres, along the unit `dir`; `jitter` in [0, 1)
-    // places each step's sample within it.
-    public __init(float3 origin, float3 dir, float jitter, bool shadows)
+    // From `origin`, planet-centred metres, along the unit `dir` for an explicit `sun_dir`.
+    public __init(float3 origin, float3 dir, float3 sun_dir, float jitter, bool shadows)
     {
         air = Air();
         this.origin = origin;
         this.dir = dir;
-        sun = frame.sun_direction.xyz;
+        sun = sun_dir;
         float cos_theta = dot(dir, sun);
         phases = float2(rayleigh_phase(cos_theta), klein_nishina_phase(cos_theta, MIE_KLEIN_NISHINA_E));
         this.jitter = jitter;
         this.shadows = shadows;
         in_scattered = 0.0;
         transmittance = 1.0;
+    }
+
+    // From `origin`, planet-centred metres, along the unit `dir`; `jitter` in [0, 1)
+    // places each step's sample within it.
+    public __init(float3 origin, float3 dir, float jitter, bool shadows)
+    {
+        this = AirMarch(origin, dir, frame.sun_direction.xyz, jitter, shadows);
     }
 
     public float3 light()
@@ -166,7 +178,7 @@ public struct AirMarch
     // The step that `split` falls in is split there; `front` is left as the march was
     // at `split` (before any planet surface hit at `t_end`).
     [mutating]
-    public void march(float t_start, float t_end, float split, out AirMarch front, bool hit_ground = false)
+    public void march(float t_start, float t_end, float split, out AirMarch front, bool hit_ground = false, float ground_footprint_angle = 0.0)
     {
         front = this;
         if (t_end > t_start)
@@ -202,12 +214,77 @@ public struct AirMarch
                            + PI * air.multiple_scattering(p, sun);
             if (shadows)
             {
-                float2 shadow = sun_shadow(to_bench(p));
+                float3 bp = to_bench(p);
+                float penumbra = (1200.0 / max(cos_s, 0.05)) * (2.0 * SUN_ANGULAR_RADIUS);
+                float footprint = ground_footprint_angle > 0.0
+                    ? max(t_end * ground_footprint_angle, penumbra)
+                    : penumbra;
+                float2 shadow = sun_shadow_filtered(bp, footprint / bench.origin.w);
                 beam *= shadow.x;
                 sky_irr *= shadow.y;
             }
             in_scattered += transmittance * (ground_albedo / PI) * (beam + sky_irr);
         }
+    }
+
+    // Marches [t_start, t_end) accumulating BOTH unshadowed and cloud-shadowed radiance
+    // along the exact same steps at the probe's position. Guaranteed 0 <= shadowed <= unshadowed
+    // in every RGB channel, avoiding planet-curvature/horizon mismatch against `bench_sky`.
+    public void march_shadow_pair(float t_start, float t_end, bool hit_ground, float ground_footprint_angle, out float3 unshadowed_light, out float3 shadowed_light)
+    {
+        float3 in_unshadowed = 0.0;
+        float3 in_shadowed = 0.0;
+        float3 T = 1.0;
+        if (t_end > t_start)
+        {
+            uint step_count = segment_step_count(t_end - t_start);
+            StepPlacement placement = place_steps(air, origin, dir, t_start, t_end);
+            float t = t_start;
+            for (uint i = 0; i < step_count; i++)
+            {
+                float step_end = i + 1 < step_count ? placement.t(float(i + 1) / float(step_count)) : t_end;
+                float dt = step_end - t;
+                if (dt > 0.0)
+                {
+                    float3 position = origin + lerp(t, step_end, jitter) * dir;
+                    float3 density = air.density(position);
+                    float2x3 scattering = air.scattering_of(density);
+                    float3 beam = air.transmittance(ColumnDensity(column_density_lut, position, sun));
+                    float3 gathered = air.multiple_scattering(position, sun);
+                    float3 single_term = mul(phases, scattering) * beam;
+                    float3 multi_term = (scattering[0] + scattering[1]) * gathered;
+                    float2 shadow = sun_shadow(to_bench(position));
+                    float3 step_depth = air.extinction_of(density) * dt;
+                    float3 visible = float3(step_integral(step_depth.x), step_integral(step_depth.y), step_integral(step_depth.z)) * dt;
+                    in_unshadowed += T * visible * (single_term + multi_term);
+                    in_shadowed += T * visible * (single_term * shadow.x + multi_term * shadow.y);
+                    T *= exp(-step_depth);
+                }
+                t = step_end;
+            }
+        }
+        float ground_albedo = scene.surface.x;
+        if (hit_ground && ground_albedo > 0.0)
+        {
+            float3 p = origin + t_end * dir;
+            float3 n = normalize(p);
+            float cos_s = max(dot(n, sun), 0.0);
+            ColumnDensity sun_col = ColumnDensity(column_density_lut, p, sun);
+            float3 beam = air.transmittance(sun_col) * cos_s;
+            float3 sky_irr = (sun_col.visible ? 0.5 * (1.0 - exp(-air.scatter_depth(sun_col.density))) * cos_s : float3(0.0))
+                           + PI * air.multiple_scattering(p, sun);
+            float3 bp = to_bench(p);
+            float penumbra = (1200.0 / max(cos_s, 0.05)) * (2.0 * SUN_ANGULAR_RADIUS);
+            float footprint = ground_footprint_angle > 0.0
+                ? max(t_end * ground_footprint_angle, penumbra)
+                : penumbra;
+            float2 shadow = sun_shadow_filtered(bp, footprint / bench.origin.w);
+            float3 scale = T * (ground_albedo / PI);
+            in_unshadowed += scale * (beam + sky_irr);
+            in_shadowed += scale * (beam * shadow.x + sky_irr * shadow.y);
+        }
+        unshadowed_light = air.sun * in_unshadowed;
+        shadowed_light = air.sun * in_shadowed;
     }
 };
 

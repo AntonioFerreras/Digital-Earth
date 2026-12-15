@@ -47,7 +47,7 @@ pub const CloudBenchFlags = packed struct(u32) {
     blue_noise: bool = false,
     sphere_light: bool = false,
     sphere_light_direct: bool = false,
-    sun_rays: bool = false,
+    _pad5: u1 = 0,
     /// Read by the host alone: clouds/BrickMap.zig's cascades lie over the view.
     view_cascades: bool = false,
     sphere_light_cut_skips_table: bool = false,
@@ -62,12 +62,11 @@ pub const CloudBenchFlags = packed struct(u32) {
     bricks_kept: bool = false,
     bricks_slabs_log2: u3 = 0,
     view_network: bool = false,
-    narrow_sun_lattice: bool = false,
-    sun_lattice: bool = false,
+    _pad19: u2 = 0,
     narrow_pyramid: bool = false,
     view_average: bool = false,
-    narrow_mips: bool = false,
-    sun_trace: bool = false,
+    view_average_cap: bool = false,
+    _pad24: u1 = 0,
     /// Read by the host alone: the approximation's rays and noise change every frame.
     jitter: bool = false,
     /// Read by the host alone: a sky's clouds grow their spheres in
@@ -77,7 +76,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     sky_clusters: bool = false,
     /// Sparse random-radius cold pools and gust-front collision arcs in cumulus placement.
     sky_cold_pools: bool = false,
-    _: u1 = 0,
+    /// Spatially varying sky and ground lighting via cascaded probes (clouds/sky_probes.slang).
+    spatial_sky: bool = false,
 };
 
 pub const CloudBenchUniforms = extern struct {
@@ -177,6 +177,8 @@ pub const BrickMapUniforms = extern struct {
     sun_across: [2][4]f32,
     sun_corners: [brick_cascades_max][4]f32,
     shifts: [brick_cascades_max][4]i32,
+    /// Per cascade, xyz: toroidal wrap origin in bricks (multiple of GROUP_BRICKS); w: unused.
+    origins: [brick_cascades_max][4]u32,
 };
 
 /// Field names are those of `assets.EarthMaps.Role`.

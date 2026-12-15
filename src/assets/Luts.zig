@@ -224,16 +224,19 @@ test "load reads the repository LUTs" {
     try std.testing.expectApproxEqAbs(0.544522552139376, luts.srgb_to_spectrum[luts.srgb_to_spectrum.len - 3], 1e-3);
     for (luts.ozone_cross_section) |cross_section| try std.testing.expect(cross_section >= 0 and cross_section < 1e-19);
 
-    try std.testing.expectEqual(15, luts.crf_names.len);
+    try std.testing.expectEqual(22, luts.crf_names.len);
     try std.testing.expectEqualStrings("Neutral", luts.crf_names[0]);
     try std.testing.expectEqualStrings("Advantix-100CD", luts.crf_names[1]);
-    try std.testing.expectEqualStrings("optura981111.SLRR", luts.crf_names[14]);
+    try std.testing.expectEqualStrings("Canon-EOS-5D-Mark-II", luts.crf_names[2]);
+    try std.testing.expectEqualStrings("optura981111.SLRR", luts.crf_names[21]);
     for (luts.crf_names) |name| try std.testing.expect(std.mem.indexOf(u8, name, "(1)") == null);
     try std.testing.expectEqual(luts.crf_names.len * crf_texel_count * 4, luts.crf.len);
     // Neutral is the identity curve: texel i holds i / 1023 in every channel.
     const neutral_texel_512 = luts.crf[512 * 4 ..][0..4];
     try std.testing.expectApproxEqAbs(512.0 / 1023.0, neutral_texel_512[0], 1e-6);
     try std.testing.expectEqual(1.0, neutral_texel_512[3]);
+    const canon_texel_512 = luts.crf[(2 * crf_texel_count + 512) * 4 ..][0..4];
+    try std.testing.expectApproxEqAbs(0.9584, canon_texel_512[0], 1e-3);
 }
 
 // The trapezoid column of the uploaded samples, which the shader's linear

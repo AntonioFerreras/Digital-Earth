@@ -106,7 +106,7 @@ public uint3 brick_corner(uint index)
 public uint4 corner_owner(uint cascade, uint3 at)
 {
     // Inside a group of bricks that holds no cloud no brick about the corner is lit.
-    if (all(at % GROUP_BRICKS != 0) && brick_groups[group_index(cascade, at / GROUP_BRICKS)] == 0)
+    if (all(at % GROUP_BRICKS != 0) && (brick_groups[group_index(cascade, at / GROUP_BRICKS)] & GROUP_OCCUPIED) == 0)
         return uint4(NO_SLOT, 0, 0, 0);
     float edge = brick_edge(cascade);
     for (uint choice = 0; choice < BRICK_CORNERS; choice++)
@@ -212,9 +212,8 @@ public float sunlit(uint word, uint cascade, uint3 brick, float3 pos)
     if (slot == 0)
         return 0.0;
     float edge = brick_edge(cascade);
-    float3 sun = frame.sun_direction.xyz;
-    float to_plane = max(sun_plane(pos, sun, bricks.corners[cascade].xyz + float3(brick) * edge, edge), 0.0);
-    float depth = bench.medium.x * bench.origin.w * brick_mean(word) * to_plane + sun_plane_depth(slot - 1, cascade, pos);
+    float3 low = bricks.corners[cascade].xyz + float3(brick) * edge;
+    float depth = traced_depth_of(slot - 1, cascade, low, pos);
     return exp(-(1.0 - cloud_phase_mean_cosine(true)) * depth);
 }
 
@@ -256,7 +255,7 @@ public float2 way_walked(float3 pos, float3 dir, uint cascade, float reach, uint
             else if (sun_reads == WALK_SUN_TWICE_A_BRICK)
                 towards = max(lerp(quarters.x, quarters.y, 2.0 * along - 0.5), 0.0);
             else
-                towards = full * brick_mean(walk.word) * max(sun_plane(at, sun, low, edge), 0.0) + sun_plane_depth(slot - 1, walk.cascade, at);
+                towards = traced_depth_of(slot - 1, walk.cascade, low, at);
             held.y += exp(-held.x) * (1.0 - exp(-part)) * exp(-share * towards);
             held.x += part;
         }
@@ -271,14 +270,10 @@ static const uint WALK_SUN_EACH_PART = 0;
 static const uint WALK_SUN_TWICE_A_BRICK = 1;
 
 // The optical depth from `at`, in the brick of slot `slot` (one more than its index) at
-// `low` of `cascade`, to the sun: walked to the brick's sun plane, by its rays past it;
-// with CLOUD_BENCH_SUN_TRACE, traced.
+// `low` of `cascade`, to the sun, read from `brick_traced`.
 float walked_sun_depth(float3 at, uint cascade, uint slot, float3 low, float edge)
 {
-    if ((bench.options.z & CLOUD_BENCH_SUN_TRACE) != 0)
-        return BrickWalk(at, cascade).traced_depth(at);
-    float3 sun = frame.sun_direction.xyz;
-    return brick_optical_depth(at, sun, cascade, bench.medium.x * bench.origin.w, max(sun_plane(at, sun, low, edge), 0.0), FLOAT_MAX, 0.5) + sun_plane_depth(slot - 1, cascade, at);
+    return traced_depth_of(slot - 1, cascade, low, at);
 }
 
 // The network's inputs at `pos`, a point of the lit brick at `brick` of `cascade`: its

@@ -47,6 +47,7 @@ TONESCALE_PRESETS = {
     "marvelous_tonescape": {"Lg": 6.0, "con": 1.5, "sh": 0.5, "toe": 0.003, "off": 0.01, "hcon": 0.25, "hcon_pv": 0.0, "hcon_st": 4.0, "lcon": 1.0, "lcon_w": 1.0, "lcon_pc": 1.0},
     "arriba_tonecall":     {"Lg": 11.1, "con": 1.05, "sh": 0.5, "toe": 0.1, "off": 0.015, "hcon": 0.0, "hcon_pv": 0.0, "hcon_st": 2.0, "lcon": 2.0, "lcon_w": 0.2, "lcon_pc": 1.0},
     "dagrinchi_tone":      {"Lg": 10.42, "con": 1.2, "sh": 0.5, "toe": 0.02, "off": 0.0, "hcon": 0.0, "hcon_pv": 1.0, "hcon_st": 1.0, "lcon": 0.0, "lcon_w": 0.6, "lcon_pc": 1.0},
+    "digital_camera":      {"Lg": 13.5, "con": 1.4, "sh": -0.4, "toe": 0.005, "off": 0.0, "hcon": 0.35, "hcon_pv": 0.0, "hcon_st": 3.0, "lcon": 0.8, "lcon_w": 0.6, "lcon_pc": 1.0},
 }
 
 REC709_TO_XYZ = np.array([[0.412390917540, 0.357584357262, 0.180480793118],

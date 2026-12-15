@@ -75,3 +75,18 @@ pub fn dlssRenderSize(device: Device, quality: DlssQuality, display: [2]u32) gpu
 pub fn waitIdle(device: Device) gpu.Error!void {
     try gpu.check(c.en_device_wait_idle(device.handle), "en_device_wait_idle");
 }
+
+/// Returns the byte size of an FP16 `rows x cols` cooperative-vector matrix in InferencingOptimal layout.
+pub fn coopVecMatrixSize(device: Device, rows: u32, cols: u32) gpu.Error!usize {
+    var out_size: u64 = 0;
+    try gpu.check(c.en_device_coop_vec_matrix_size(device.handle, rows, cols, &out_size), "en_device_coop_vec_matrix_size");
+    return @intCast(out_size);
+}
+
+/// Converts a tightly packed RowMajor FP16 `rows x cols` matrix into InferencingOptimal layout.
+pub fn convertCoopVecMatrix(device: Device, rows: u32, cols: u32, src_row_major: []const u8, dst_optimal: []u8) gpu.Error!void {
+    try gpu.check(
+        c.en_device_convert_coop_vec_matrix(device.handle, rows, cols, src_row_major.ptr, src_row_major.len, dst_optimal.ptr, dst_optimal.len),
+        "en_device_convert_coop_vec_matrix",
+    );
+}

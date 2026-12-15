@@ -64,6 +64,7 @@ const usage =
     \\  --samples-collide               draw them where the view first collides with the
     \\                                 cloud, not where it first scatters in the rescaled
     \\                                 medium
+    \\  --samples-no-mrpnn             leave MRPNN's stencil out of them, as nothing
     \\  --time-every-frame             wait for each frame to finish, so that the GPU's
     \\                                 timings cover every frame, not the first few
     \\  --samples-grid <n>             draw them instead on a grid n pixels across, of the
@@ -134,6 +135,7 @@ const RenderArguments = struct {
     network_samples: u32 = 32768,
     samples_grid: u32 = 0,
     samples_collide: bool = false,
+    samples_no_mrpnn: bool = false,
     time_every_frame: bool = false,
     single_scattering: bool = false,
     no_clouds: bool = false,
@@ -263,6 +265,8 @@ fn parseArguments(args: []const [:0]const u8) ParseError!Arguments {
             arguments.render.network_samples = try parseCount(arg, try nextValue(args, &index), render.CloudBench.samples_max);
         } else if (std.mem.eql(u8, arg, "--samples-collide")) {
             arguments.render.samples_collide = true;
+        } else if (std.mem.eql(u8, arg, "--samples-no-mrpnn")) {
+            arguments.render.samples_no_mrpnn = true;
         } else if (std.mem.eql(u8, arg, "--time-every-frame")) {
             arguments.render.time_every_frame = true;
         } else if (std.mem.eql(u8, arg, "--samples-grid")) {
@@ -570,9 +574,9 @@ fn loadJobs(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []co
 /// The samples `options` asks for, drawn by `seed`: on a grid `samples_grid` pixels
 /// across of the render's shape, or anywhere in the frame.
 fn samplesRequest(options: RenderArguments, seed: u32) render.CloudBench.LightNetwork.Request {
-    if (options.samples_grid == 0) return .{ .samples = options.network_samples, .seed = seed, .collide = options.samples_collide };
+    if (options.samples_grid == 0) return .{ .samples = options.network_samples, .seed = seed, .collide = options.samples_collide, .mrpnn = !options.samples_no_mrpnn };
     const down = @max(options.samples_grid * options.size[1] / options.size[0], 1);
-    return .{ .samples = @min(options.samples_grid * down, render.CloudBench.samples_max), .seed = seed, .grid = .{ options.samples_grid, down } };
+    return .{ .samples = @min(options.samples_grid * down, render.CloudBench.samples_max), .seed = seed, .grid = .{ options.samples_grid, down }, .mrpnn = !options.samples_no_mrpnn };
 }
 
 fn applyRenderOverrides(config: *viewer.Config, options: RenderArguments, bench_view: ?render.scene.CloudBench.View) void {
