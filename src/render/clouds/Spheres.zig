@@ -257,11 +257,6 @@ pub fn rows(elements: u64) [3]u32 {
     return .{ @intCast(@min(elements, thread_row)), @intCast(@max(std.math.divCeil(u64, elements, thread_row) catch unreachable, 1)), 1 };
 }
 
-/// Schedules one full sweep across `rounds` frames (e.g. after cloud/billow slider edits).
-pub fn markShapeDirty(spheres: *Spheres, rounds: u32) void {
-    spheres.dirty_rounds = @max(spheres.dirty_rounds, rounds);
-}
-
 /// Resets initialization so the next `make` grows every cloud without a per-frame cap.
 pub fn forget(spheres: *Spheres) void {
     spheres.initialized = false;

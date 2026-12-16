@@ -95,6 +95,7 @@ pub const CloudBenchUniforms = extern struct {
     detail: [4]u32,
     sky_shape: [4]f32,
     wisps: [4]f32,
+    wisps_fine: [4]f32,
     bases: [4]f32,
     edges: [4]f32,
     cumulus_shape: [4]f32,

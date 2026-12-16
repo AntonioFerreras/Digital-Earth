@@ -70,8 +70,8 @@ const default_weights = @embedFile("light_network.f32");
 const view_onward_arrivals = 2;
 /// VIEW_INPUTS, VIEW_WIDTH, VIEW_LAYERS and VIEW_SUN_DEPTHS in
 /// shaders/clouds/view_network.slang, and the floats of the network they make, as
-/// train_view.py's `ViewNetwork.export` lays them out: the inputs' means and scales, the
-/// trunk's layers, the sky's nodes, the sun's head (from the trunk, the two depths and the
+/// train_view.py's `ViewNetwork.export` lays them out: the inputs' means, scales and
+/// squashes, the trunk's layers, the sky's nodes, the sun's head (from the trunk, the two depths and the
 /// stencil) and the sun, each weights by rows then biases.
 const view_inputs = network_own + 2 + view_stencil + stencil_directions + 2 + view_onward_arrivals;
 const view_width = 64;
@@ -81,7 +81,7 @@ const view_sun_depths = 2;
 const view_sun_arrivals = 2;
 /// What the sun's head reads as floats: the depths, then the arrivals.
 const view_sun_floats = view_sun_depths + view_sun_arrivals;
-pub const view_weight_count = 2 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * sky_nodes + (view_width + view_sun_floats + view_stencil + 1) * view_width + view_width + 1;
+pub const view_weight_count = 3 * view_inputs + (view_inputs + 1) * view_width + (view_layers - 1) * (view_width + 1) * view_width + (view_width + 1) * sky_nodes + (view_width + view_sun_floats + view_stencil + 1) * view_width + view_width + 1;
 /// The view network fitted to the sun's depths from one trace per cascade
 /// (`modes/cloud_sun.slang`'s `trace_lines`).
 const traced_view_weights = @embedFile("view_network_traced_sun.f32");
@@ -169,16 +169,16 @@ pub const ViewWeights = struct {
         }
     }
 };
-/// STENCIL_LEVELS, STENCIL_DIRECTIONS and NETWORK_OWN in shaders/clouds, and the inputs
-/// of the view network's first layer: the non-stencil inputs in a 32-wide chunk (25 active),
-/// each stencil level in a 16-wide chunk for the trunk (15 active: 14 densities + 1 blurred
+/// STENCIL_DIRECTIONS and NETWORK_OWN in shaders/clouds, and the inputs of the view
+/// network's first layer: the non-stencil inputs in a 32-wide chunk (25 active), each
+/// stencil level in a 16-wide chunk for the trunk (15 active: 14 densities + 1 blurred
 /// beam, zero-weight beams omitted) and a 32-wide chunk for the sun head (15 shared inputs
 /// at 0..14, zero at 15, and 14 density*beam inputs at 16..29).
-const stencil_levels = 10;
-/// VIEW_FIRST_LEVEL in shaders/clouds/view_network.slang: the stencil's levels the view
-/// network reads start there.
+/// VIEW_FIRST_LEVEL and VIEW_LAST_LEVEL in shaders/clouds/view_network.slang: the
+/// stencil's levels the view network reads, from the first to before the last.
 const view_first_level = 3;
-const view_levels = stencil_levels - view_first_level;
+const view_last_level = 9;
+const view_levels = view_last_level - view_first_level;
 const view_level_inputs = 2 * stencil_directions + 1;
 const view_stencil = view_levels * view_level_inputs;
 const stencil_directions = 14;
@@ -188,31 +188,35 @@ const view_trunk_stencil_chunk = 16;
 const view_sun_stencil_chunk = 32;
 const view_matrix_align = 64;
 /// Self-describing header (VIEW_HDR_WORDS in shaders/clouds/view_network.slang), 64-byte aligned.
-const view_hdr_words = 27;
+const view_hdr_words = hdr_sun_depths + 3;
 const view_norm_at = 128;
-const view_norm_bytes = std.mem.alignForward(usize, 2 * view_inputs * @sizeOf(f32), view_matrix_align);
+/// Per input a float4: its mean, its scale, what a stencil tap is squashed by, and padding.
+const view_norm_stride = 4 * @sizeOf(f32);
+const view_norm_bytes = std.mem.alignForward(usize, view_inputs * view_norm_stride, view_matrix_align);
 const hdr_trunk_own = 0;
 const hdr_trunk_bias = 1;
-const hdr_trunk_stencil = 2; // 7 entries: 2..8
-const hdr_hidden_0 = 9;
-const hdr_hidden_0_bias = 10;
-const hdr_hidden_1 = 11;
-const hdr_hidden_1_bias = 12;
-const hdr_sky = 13;
-const hdr_sky_bias = 14;
-const hdr_sun_trunk = 15;
-const hdr_sun_trunk_bias = 16;
-const hdr_sun_stencil = 17; // 7 entries: 17..23
-const hdr_sun_depths = 24;
-const hdr_sun_last = 25;
-const hdr_sun_last_bias = 26;
+/// An entry per level.
+const hdr_trunk_stencil = 2;
+const hdr_hidden_0 = hdr_trunk_stencil + view_levels;
+const hdr_hidden_0_bias = hdr_hidden_0 + 1;
+const hdr_hidden_1 = hdr_hidden_0 + 2;
+const hdr_hidden_1_bias = hdr_hidden_0 + 3;
+const hdr_sky = hdr_hidden_0 + 4;
+const hdr_sky_bias = hdr_hidden_0 + 5;
+const hdr_sun_trunk = hdr_hidden_0 + 6;
+const hdr_sun_trunk_bias = hdr_hidden_0 + 7;
+/// An entry per level.
+const hdr_sun_stencil = hdr_hidden_0 + 8;
+const hdr_sun_depths = hdr_sun_stencil + view_levels;
+const hdr_sun_last = hdr_sun_depths + 1;
+const hdr_sun_last_bias = hdr_sun_depths + 2;
 /// The sky's and the sun's rows, padded to what the tensor cores take.
 const view_sky_rows = std.mem.alignForward(usize, sky_nodes, 16);
 const view_sun_rows = 16;
 
 /// Packs the trained view network for `shaders/clouds/view_network.slang`:
-/// 128-byte self-describing offset header, interleaved float2(mean, scale) normalization
-/// table, 100 zero-weight columns pruned from trunk layer 0, and every FP16 weight matrix
+/// 128-byte self-describing offset header, the interleaved normalization table, the
+/// zero-weight columns pruned from trunk layer 0, and every FP16 weight matrix
 /// converted to the device's hardware-optimal InferencingOptimal layout.
 fn packViewWeights(device: gpu.Device, allocator: std.mem.Allocator, trained: []const u8) gpu.Error![]u8 {
     const at = struct {
@@ -271,17 +275,16 @@ fn packViewWeights(device: gpu.Device, allocator: std.mem.Allocator, trained: []
     @memset(bytes, 0);
 
     for (hdr, 0..) |off, i| putU32(bytes, 4 * i, off);
-    // Interleaved float2(mean, scale) so each input's normalization is a single 8-byte load.
+    // Interleaved so each input's normalization is a single load.
     for (0..view_inputs) |i| {
-        putU32(bytes, view_norm_at + 8 * i, @bitCast(at(trained, i)));
-        putU32(bytes, view_norm_at + 8 * i + 4, @bitCast(at(trained, view_inputs + i)));
+        for (0..3) |part| putU32(bytes, view_norm_at + view_norm_stride * i + 4 * part, @bitCast(at(trained, part * view_inputs + i)));
     }
 
     // Scratch RowMajor FP16 buffer sized to the largest matrix (64 x 64).
     var rm_scratch: [view_width * view_width * @sizeOf(u16)]u8 = undefined;
 
     // Trunk layer 0: non-stencil chunk (64 x 32, 25 active inputs: own[2..6], cos_view, view.y, 14 phases, 2 axes, 2 onward).
-    const first = 2 * view_inputs;
+    const first = 3 * view_inputs;
     {
         const rm = rm_scratch[0 .. view_width * view_own_chunk * @sizeOf(u16)];
         @memset(rm, 0);
@@ -348,7 +351,7 @@ fn packViewWeights(device: gpu.Device, allocator: std.mem.Allocator, trained: []
     try packDenseLayer(device, bytes, trained, &rm_scratch, from, hdr[hdr_sky], hdr[hdr_sky_bias], sky_opt, sky_nodes, view_width, view_sky_rows);
     from += (view_width + 1) * sky_nodes;
 
-    // Sun head: trunk contribution (64 x 64), 4 scalar depths/arrivals (float32), and 7 stencil
+    // Sun head: trunk contribution (64 x 64), 4 scalar depths/arrivals (float32), and the stencil's
     // levels (64 x 32 each, laid out as cols 0..13 = densities, col 14 = blurred beam,
     // cols 16..29 = density * beam so `trunk_chunk` is simply `sun_chunk[0..15]`).
     const sun_inputs = view_width + view_sun_floats + view_stencil;

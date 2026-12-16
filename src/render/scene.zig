@@ -385,6 +385,12 @@ pub const CloudBench = struct {
     /// large on spheres that small reach bricks the spheres' bands do not, which cuts
     /// them along the bricks' faces.
     cumulus_fractus_wisps: f64 = 1.5,
+    /// A shred's wisps' noise is read where a flow carries the place, which bends its
+    /// strands: curl noise, which neither gathers nor spreads, its eddies
+    /// `cumulus_fractus_warp_period_m` across, a flow of unit strength carrying the
+    /// place `cumulus_fractus_warp_m`; none for wisps read in place.
+    cumulus_fractus_warp_m: f64 = 15,
+    cumulus_fractus_warp_period_m: f64 = 200,
     /// How large a cumulus's body's billows are on each of its spheres, of a varied
     /// tower's on a tower of that radius.
     cumulus_billow_size: f64 = 0.75,
@@ -446,6 +452,11 @@ pub const CloudBench = struct {
     cumulus_wisp_height: f64 = 1,
     cumulus_wisp_falloff: f64 = 1,
     cumulus_wisp_period_m: f64 = 1000,
+    /// `cumulus_wisp_fine` of the wisps' noise is its high frequency read again at
+    /// `cumulus_wisp_fine_period_m`, so that the edge frays finer than the period's
+    /// noise goes while its large shapes stay; none leaves the period's noise alone.
+    cumulus_wisp_fine_period_m: f64 = 250,
+    cumulus_wisp_fine: f64 = 0.08,
     cumulus_wisp_underside_power: f64 = 1,
     /// The share of a cumulus's tower spheres, which billow, whose billowed surface the
     /// wisps also push; each draws how much of their whole push it takes, up to
@@ -504,11 +515,6 @@ pub const CloudBench = struct {
     sky_near_m: f64 = 10000,
     sky_far_m: f64 = 30000,
     sky_far_spheres: u32 = 384,
-    /// The scales of billows the bricks out of the camera's view are filled with, of
-    /// the clouds' own: no ray from the camera crosses them, and the light they hold
-    /// back or give barely sees the finer scales, which are most of the fill's work.
-    /// The coarsest alone keeps the shadows they cast within a few of 255.
-    off_screen_billows: u32 = 1,
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
@@ -856,9 +862,11 @@ pub const CloudBench = struct {
             .sky_cover = .{ @floatCast(bench.sky_coverage), @floatCast(bench.sky_patchiness), @floatCast(bench.sky_patch_m / bench.skyTileM()), @floatFromInt(@backingInt(bench.sky_shapes)) },
             .sky_sizes = .{ @floatCast(bench.sky_size_min), @floatCast(@max(bench.sky_size_min, bench.sky_size_max)), @floatCast(bench.sky_size_power), @floatFromInt(bench.sky_seed) },
             .far_light = .{ bench.sphere_light_far_sweeps, @backingInt(bench.light_network_reads), bench.light_network_every_node_from, if (bench.light == .light_network and bench.light_network_reads != .paths) @backingInt(bench.light_network_falloff) else 0 },
-            .detail = .{ bench.off_screen_billows, @backingInt(bench.light_network_node_reads), @backingInt(bench.light_network_walk_sun), @min(bench.view_network_points, view_network_points_max) },
+            // Bricks out of the camera's view are filled with every scale of billows, as those in it.
+            .detail = .{ uniforms.billow_scales, @backingInt(bench.light_network_node_reads), @backingInt(bench.light_network_walk_sun), @min(bench.view_network_points, view_network_points_max) },
             .sky_shape = .{ @floatCast(bench.sky_smoothing), @floatCast(bench.sky_billow_lean), @floatCast(bench.cumulus_billow_size), @floatCast(bench.cumulus_dilution_radii) },
             .wisps = .{ @floatCast(if (bench.cumulus_advection) 0 else bench.cumulus_wisp_depth_m / metres_per_unit), @floatCast(bench.cumulus_wisp_period_m / metres_per_unit), @floatCast(bench.cumulus_wisp_height), @floatCast(bench.cumulus_wisp_falloff) },
+            .wisps_fine = .{ @floatCast(bench.cumulus_wisp_fine_period_m / metres_per_unit), @floatCast(bench.cumulus_wisp_fine), @floatCast(bench.cumulus_fractus_warp_m / metres_per_unit), @floatCast(bench.cumulus_fractus_warp_period_m / metres_per_unit) },
             .bases = .{ @floatCast(bench.cumulus_profile_drop_m / metres_per_unit), @floatCast(bench.cumulus_base_spread_m / metres_per_unit), @floatCast(bench.cumulus_base_blend), @floatCast(bench.cumulus_base_softness_m / metres_per_unit) },
             .edges = .{ @floatCast(bench.cumulus_edge_thinning_m / metres_per_unit), @floatCast(bench.cumulus_tower_age_max), @floatCast(bench.cumulus_tower_growing_share), @floatCast(bench.cumulus_wisp_underside_power) },
             .cumulus_shape = .{ @floatCast(bench.cumulus_base_height), @floatCast(bench.cumulus_body_height), @floatCast(bench.cumulus_column_width_least), @floatCast(bench.cumulus_turret_width) },

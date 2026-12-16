@@ -453,7 +453,10 @@ void trace_lines(uint3 id: SV_DispatchThreadID)
 
     if (hits_rows)
     {
-        for (BrickWalk walk = BrickWalk(origin, away, 0.0, start_c, min_c); walk.active() && (!cascaded || (walk.cascade == cascade && walk.start < c_span)); walk.advance())
+        // A group of the cascade still waiting to be filled is walked through the next
+        // cascade's bricks, which stand in for it: the line goes on to the end of its
+        // cascade's box all the same, or what lies past the group would be left unshadowed.
+        for (BrickWalk walk = BrickWalk(origin, away, 0.0, start_c, min_c); walk.active() && (!cascaded || walk.start < c_span); walk.advance())
         {
             float before = depth;
             float occ_before = air_occ;

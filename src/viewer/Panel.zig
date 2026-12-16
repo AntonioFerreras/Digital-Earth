@@ -14,6 +14,7 @@ const Post = @import("../render/Post.zig");
 const Config = @import("Config.zig");
 const InputList = @import("InputList.zig");
 const PresetList = @import("PresetList.zig");
+const bench_labels = @import("bench_labels.zig");
 
 const Panel = @This();
 
@@ -22,7 +23,10 @@ const pass_stats_max = 48;
 
 const PassStat = struct {
     name: []const u8 = "",
-    ema_ms: f64 = 0,
+    /// Whether it ran this frame, and what it took when it last did.
+    ran: bool = false,
+    latest_ms: f64 = 0,
+    mean_ms: f64 = 0,
     spike_hold_s: f64 = 0,
     peak_ms: f64 = 0,
 };
@@ -34,6 +38,9 @@ frame_cursor: usize = 0,
 frame_filled: usize = 0,
 pass_stats: [pass_stats_max]PassStat = @splat(.{}),
 pass_stats_count: usize = 0,
+/// How wide the panel holds the cloud field, in metres, so that the clouds' spacing can
+/// change under it: the tiles a side follow from the two.
+field_extent_m: f64 = 0,
 
 pub const Range = struct { min: f64, max: f64 };
 
@@ -75,6 +82,12 @@ pub const ranges = struct {
     pub const bench_view_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_sun_depth_max: Range = .{ .min = 2, .max = 16 };
     pub const bench_cell_depth: Range = .{ .min = 1.5, .max = 10 };
+    pub const bench_volume_base_altitude_m: Range = .{ .min = 0, .max = 14000 };
+    pub const bench_volume_offset_m: Range = .{ .min = -20000, .max = 20000 };
+    pub const bench_volume_yaw_degrees: Range = .{ .min = -180, .max = 180 };
+    pub const bench_volume_scale: Range = .{ .min = 0.25, .max = 4 };
+    pub const bench_sky_seed: Range = .{ .min = 0, .max = scene.CloudBench.sky_seed_max };
+    pub const bench_sky_wind_m_s: Range = .{ .min = 0, .max = scene.CloudBench.sky_wind_max_m_s };
     pub const bench_sky_coverage: Range = .{ .min = 0, .max = 1 };
     pub const bench_sky_patchiness: Range = .{ .min = 0, .max = 4 };
     pub const bench_sky_patch_m: Range = .{ .min = 3000, .max = 96000 };
@@ -128,6 +141,8 @@ pub const ranges = struct {
     pub const bench_cumulus_fractus_stretch: Range = .{ .min = 0.5, .max = 2.5 };
     pub const bench_cumulus_fractus_lift: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_fractus_wisps: Range = .{ .min = 0.5, .max = 2 };
+    pub const bench_cumulus_fractus_warp_m: Range = .{ .min = 0, .max = 100 };
+    pub const bench_cumulus_fractus_warp_period_m: Range = .{ .min = 50, .max = 1000 };
     pub const bench_sky_cumulus_tile_m: Range = .{ .min = 1000, .max = 8000 };
     pub const bench_cumulus_billow_size: Range = .{ .min = 0.2, .max = 1.5 };
     pub const bench_cumulus_dilution_radii: Range = .{ .min = 0.25, .max = 8 };
@@ -144,6 +159,8 @@ pub const ranges = struct {
     pub const bench_cumulus_wisp_height: Range = .{ .min = 0, .max = 2 };
     pub const bench_cumulus_wisp_falloff: Range = .{ .min = 0.25, .max = 4 };
     pub const bench_cumulus_wisp_period_m: Range = .{ .min = 500, .max = 2000 };
+    pub const bench_cumulus_wisp_fine_period_m: Range = .{ .min = 125, .max = 1000 };
+    pub const bench_cumulus_wisp_fine: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_wisp_underside_power: Range = .{ .min = 0.25, .max = 16 };
     pub const bench_cumulus_erosion: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_erosion_period_m: Range = .{ .min = 200, .max = 3000 };
@@ -158,10 +175,6 @@ pub const ranges = struct {
     pub const bench_cumulus_advection_wind_m: Range = .{ .min = 0, .max = 1000 };
     pub const bench_cumulus_advection_wind_distance_m: Range = .{ .min = 10, .max = 1000 };
     /// From the ground to the tropopause, where the storms top out.
-    pub const bench_volume_base_altitude_m: Range = .{ .min = 0, .max = 14000 };
-    pub const bench_volume_offset_m: Range = .{ .min = -20000, .max = 20000 };
-    pub const bench_volume_yaw_degrees: Range = .{ .min = -180, .max = 180 };
-    pub const bench_volume_scale: Range = .{ .min = 0.25, .max = 4 };
     /// Greyscale up to a strong chroma boost; 1 keeps OpenDRT's look.
     pub const saturation: Range = .{ .min = 0, .max = 3.6 };
     /// Keeps every preset's contrast power at or above the shader's floor of 0.25.
@@ -411,72 +424,74 @@ fn inputCombo(label: [*:0]const u8, list: *InputList) bool {
     return c.ImGui_Button("rescan");
 }
 
-/// Draws one GPU pass timing line, highlighting spikes over the pass's rolling EMA
-/// baseline in red with a 1.2 s peak hold so single-frame stutters stay legible.
-fn drawPassTiming(panel: *Panel, name: []const u8, elapsed: f64, dt_s: f64, text: *[96]u8) void {
-    const stat: ?*PassStat = for (panel.pass_stats[0..panel.pass_stats_count]) |*entry| {
-        if (std.mem.eql(u8, entry.name, name)) break entry;
-    } else if (panel.pass_stats_count < pass_stats_max) blk: {
-        const entry = &panel.pass_stats[panel.pass_stats_count];
-        panel.pass_stats_count += 1;
-        entry.* = .{ .name = name, .ema_ms = elapsed };
-        break :blk entry;
-    } else null;
-
-    if (stat) |s| {
-        const spiked = s.ema_ms > 0 and elapsed >= @max(s.ema_ms * 1.75, s.ema_ms + 1.0) and elapsed >= 1.5;
+/// Draws a line for every GPU pass seen so far, in the frame's order, whether or not it
+/// ran this frame: the passes that run change from frame to frame, and a list of this
+/// frame's alone would shift everything below it. A spike over a pass's rolling mean
+/// shows red with a 1.2 s peak hold so that a single frame's stutter stays legible.
+fn drawPassTimings(panel: *Panel, names: []const []const u8, milliseconds: []const f64, dt_s: f64, text: *[96]u8) void {
+    const stats = &panel.pass_stats;
+    for (stats[0..panel.pass_stats_count]) |*stat| stat.ran = false;
+    // A pass first seen takes its place after the one that ran before it.
+    var after: usize = 0;
+    for (names, milliseconds) |name, elapsed| {
+        const at = for (stats[0..panel.pass_stats_count], 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.name, name)) break index;
+        } else if (panel.pass_stats_count < pass_stats_max) at: {
+            std.mem.copyBackwards(PassStat, stats[after + 1 .. panel.pass_stats_count + 1], stats[after..panel.pass_stats_count]);
+            panel.pass_stats_count += 1;
+            stats[after] = .{ .name = name, .mean_ms = elapsed };
+            break :at after;
+        } else continue;
+        const stat = &stats[at];
+        stat.ran = true;
+        stat.latest_ms = elapsed;
+        const spiked = stat.mean_ms > 0 and elapsed >= @max(stat.mean_ms * 1.75, stat.mean_ms + 1.0) and elapsed >= 1.5;
         if (spiked) {
-            s.spike_hold_s = 1.2;
-            s.peak_ms = @max(s.peak_ms, elapsed);
+            stat.spike_hold_s = 1.2;
+            stat.peak_ms = @max(stat.peak_ms, elapsed);
         } else {
-            s.spike_hold_s = @max(0.0, s.spike_hold_s - dt_s);
-            if (s.spike_hold_s == 0) s.peak_ms = 0;
-            s.ema_ms += 0.05 * (elapsed - s.ema_ms);
+            stat.mean_ms += 0.05 * (elapsed - stat.mean_ms);
         }
-        if (s.spike_hold_s > 0) {
-            const fade: f32 = @floatCast(@min(s.spike_hold_s / 0.4, 1.0));
+        after = at + 1;
+    }
+    for (stats[0..panel.pass_stats_count]) |*stat| {
+        if (!stat.ran or stat.latest_ms < @max(stat.mean_ms * 1.75, stat.mean_ms + 1.0)) {
+            stat.spike_hold_s = @max(0.0, stat.spike_hold_s - dt_s);
+            if (stat.spike_hold_s == 0) stat.peak_ms = 0;
+        }
+        if (stat.spike_hold_s > 0) {
+            const fade: f32 = @floatCast(@min(stat.spike_hold_s / 0.4, 1.0));
             const col: c.ImVec4 = .{
                 .x = 0.55 + 0.45 * fade,
                 .y = 0.55 - 0.27 * fade,
                 .z = 0.55 - 0.30 * fade,
                 .w = 1.0,
             };
-            const line = std.mem.printSentinel(text, "{d:7.3} ms  {s}  (peak {d:.2})", .{ elapsed, name, s.peak_ms }, 0) catch unreachable;
+            const line = std.mem.printSentinel(text, "{d:7.3} ms  {s}  (peak {d:.2})", .{ stat.latest_ms, stat.name, stat.peak_ms }, 0) catch unreachable;
             c.ImGui_TextColoredUnformatted(col, line.ptr);
-            return;
+        } else if (stat.ran) {
+            const line = std.mem.printSentinel(text, "{d:7.3} ms  {s}", .{ stat.latest_ms, stat.name }, 0) catch unreachable;
+            c.ImGui_TextDisabled("%s", line.ptr);
+        } else {
+            const line = std.mem.printSentinel(text, "      - ms  {s}", .{stat.name}, 0) catch unreachable;
+            c.ImGui_TextDisabled("%s", line.ptr);
         }
     }
-    const line = std.mem.printSentinel(text, "{d:7.3} ms  {s}", .{ elapsed, name }, 0) catch unreachable;
-    c.ImGui_TextDisabled("%s", line.ptr);
 }
 
 fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded: *const scene.CloudBench, renderer: *const Renderer, editing: *bool, text: *[96]u8) void {
     if (!c.ImGui_CollapsingHeader("cloud bench", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
     const bench = &config.cloud_bench;
     _ = c.ImGui_Checkbox("edit clouds (Tab)", editing);
-    for (&bench.volumes, 0..) |*placement, slot| {
-        // Each slot's widgets need an identity of their own.
-        c.ImGui_PushIDInt(@intCast(slot));
-        defer c.ImGui_PopID();
-        var label: [32]u8 = undefined;
-        const picker = std.mem.printSentinel(&label, "volume {d}", .{slot}, 0) catch unreachable;
-        var picked: c_int = @intFromBool(config.cloud_volumes[slot].len > 0);
-        if (c.ImGui_Combo(picker.ptr, &picked, "none\x00" ++ scene.CloudBench.cloud_name ++ "\x00")) {
-            config.setCloudVolume(gpa, @intCast(slot), if (picked != 0) scene.CloudBench.cloud_name else "") catch std.log.scoped(.viewer).err("out of memory naming the cloud volume {d}", .{slot});
-        }
-        if (config.cloud_volumes[slot].len == 0) continue;
+    // The first of the config's clouds: the one a sky's clouds take after.
+    var picked: c_int = @intFromBool(config.cloud_volumes[0].len > 0);
+    if (c.ImGui_Combo("cloud", &picked, "none\x00" ++ scene.CloudBench.cloud_name ++ "\x00")) {
+        config.setCloudVolume(gpa, 0, if (picked != 0) scene.CloudBench.cloud_name else "") catch std.log.scoped(.viewer).err("out of memory naming the cloud volume", .{});
+    }
+    if (config.cloud_volumes[0].len > 0) {
         // Taken on Enter, so that typing a seed makes its cloud alone.
-        var seed = config.cloud_seeds[slot];
-        if (c.ImGui_InputScalarEx("seed", c.ImGuiDataType_U32, &seed, null, null, "%u", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_seeds[slot] = seed;
-        _ = c.ImGui_Checkbox("billowy noise", &config.cloud_billows[slot]);
-        // Taken on Enter, as the seed is.
-        var gap = config.cloud_gap;
-        if (c.ImGui_InputScalarEx("gap, 100 m (every cloud's)", c.ImGuiDataType_Float, &gap, null, null, "%.2f", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_gap = @max(gap, 0);
-        slider("base altitude m", &placement.base_altitude_m, ranges.bench_volume_base_altitude_m);
-        slider("x m", &placement.x_m, ranges.bench_volume_offset_m);
-        slider("z m", &placement.z_m, ranges.bench_volume_offset_m);
-        slider("yaw degrees", &placement.yaw_degrees, ranges.bench_volume_yaw_degrees);
-        slider("scale", &placement.scale, ranges.bench_volume_scale);
+        var seed = config.cloud_seeds[0];
+        if (c.ImGui_InputScalarEx("cloud seed", c.ImGuiDataType_U32, &seed, null, null, "%u", c.ImGuiInputTextFlags_EnterReturnsTrue)) config.cloud_seeds[0] = seed;
     }
     switch (renderer.mode) {
         .cloud_bench => |*mode| {
@@ -484,9 +499,7 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
             c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "reference {d} spp, approximation {d} spp", .{ counts[0], counts[1] }, 0) catch unreachable).ptr);
             const report = &mode.laps.latest;
             const dt_s: f64 = @floatCast(@max(c.ImGui_GetIO().*.DeltaTime, 0));
-            for (report.names[0..report.count], report.milliseconds[0..report.count]) |name, elapsed| {
-                drawPassTiming(panel, name, elapsed, dt_s, text);
-            }
+            drawPassTimings(panel, report.names[0..report.count], report.milliseconds[0..report.count], dt_s, text);
         },
         else => {},
     }
@@ -525,28 +538,8 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
     _ = c.ImGui_Checkbox("view steps lengthen", &bench.view_steps_lengthen);
     slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
-    const side_min: u32 = 0;
-    const side_max: u32 = scene.CloudBench.sky_side_max;
-    _ = c.ImGui_SliderScalarEx("sky clouds a side", c.ImGuiDataType_U32, &bench.sky_side, &side_min, &side_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-    const wind_min: f64 = 0;
-    const wind_max: f64 = scene.CloudBench.sky_wind_max_m_s;
-    _ = c.ImGui_SliderScalarEx("sky wind m/s", c.ImGuiDataType_Double, &bench.sky_wind_m_s, &wind_min, &wind_max, "%.1f", c.ImGuiSliderFlags_AlwaysClamp);
-    const seed_min: u32 = 0;
-    const seed_max: u32 = scene.CloudBench.sky_seed_max;
-    _ = c.ImGui_SliderScalarEx("sky seed", c.ImGuiDataType_U32, &bench.sky_seed, &seed_min, &seed_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-    slider("sky coverage", &bench.sky_coverage, ranges.bench_sky_coverage);
-    slider("sky patchiness", &bench.sky_patchiness, ranges.bench_sky_patchiness);
-    logSlider("sky patch m", &bench.sky_patch_m, ranges.bench_sky_patch_m);
-    logSlider("sky size least", &bench.sky_size_min, ranges.bench_sky_size);
-    logSlider("sky size most", &bench.sky_size_max, ranges.bench_sky_size);
-    slider("sky size power", &bench.sky_size_power, ranges.bench_sky_size_power);
-    enumCombo(scene.CloudBench.SkyShapes, "sky shapes", &bench.sky_shapes);
+    fieldSection(panel, bench, loaded, text);
     const cumulus = bench.sky_shapes == .cumulus;
-    if (cumulus) {
-        logSlider("sky cumulus tile m", &bench.sky_cumulus_tile_m, ranges.bench_sky_cumulus_tile_m);
-        _ = c.ImGui_Checkbox("sky clusters", &bench.sky_clusters);
-        _ = c.ImGui_Checkbox("sky cold pools", &bench.sky_cold_pools);
-    }
     section("billows", bench, loaded, &billows_fields);
     if (cumulus) {
         // A cumulus's spheres: where they stand, then how its density fills them.
@@ -561,19 +554,17 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
         section("erosion", bench, loaded, &erosion_fields);
         section("advection", bench, loaded, &advection_fields);
     }
-    _ = c.ImGui_Checkbox("cap sphere growth", &bench.growth_capped);
-    // To the corners of the sky's square.
-    const far_min: f64 = 0;
-    const far_max: f64 = @as(f64, @floatFromInt(bench.sky_side)) * bench.skyTileM() * std.math.sqrt1_2;
-    _ = c.ImGui_SliderScalarEx("sky near to m", c.ImGuiDataType_Double, &bench.sky_near_m, &far_min, &far_max, "%.0f", c.ImGuiSliderFlags_AlwaysClamp);
-    _ = c.ImGui_SliderScalarEx("sky far from m", c.ImGuiDataType_Double, &bench.sky_far_m, &far_min, &far_max, "%.0f", c.ImGuiSliderFlags_AlwaysClamp);
-    const far_spheres_min: u32 = 1;
-    const far_spheres_max: u32 = scene.CloudBench.sky_far_spheres_max;
-    _ = c.ImGui_SliderScalarEx("sky far spheres", c.ImGuiDataType_U32, &bench.sky_far_spheres, &far_spheres_min, &far_spheres_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
-    {
-        const billows_min: u32 = 0;
-        const billows_max: u32 = uniforms.billow_scales;
-        _ = c.ImGui_SliderScalarEx("billows off screen", c.ImGuiDataType_U32, &bench.off_screen_billows, &billows_min, &billows_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    _ = c.ImGui_Checkbox(comptime bench_labels.of("growth_capped"), &bench.growth_capped);
+    if (c.ImGui_TreeNode("distant clouds")) {
+        defer c.ImGui_TreePop();
+        // To the corners of the sky's square.
+        const far_min: f64 = 0;
+        const far_max: f64 = @as(f64, @floatFromInt(bench.sky_side)) * bench.skyTileM() * std.math.sqrt1_2;
+        _ = c.ImGui_SliderScalarEx(comptime bench_labels.of("sky_near_m"), c.ImGuiDataType_Double, &bench.sky_near_m, &far_min, &far_max, "%.0f", c.ImGuiSliderFlags_AlwaysClamp);
+        _ = c.ImGui_SliderScalarEx(comptime bench_labels.of("sky_far_m"), c.ImGuiDataType_Double, &bench.sky_far_m, &far_min, &far_max, "%.0f", c.ImGuiSliderFlags_AlwaysClamp);
+        const far_spheres_min: u32 = 1;
+        const far_spheres_max: u32 = scene.CloudBench.sky_far_spheres_max;
+        _ = c.ImGui_SliderScalarEx(comptime bench_labels.of("sky_far_spheres"), c.ImGuiDataType_U32, &bench.sky_far_spheres, &far_spheres_min, &far_spheres_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
     }
     enumCombo(scene.CloudBench.Light, "cloud light", &bench.light);
     enumCombo(scene.CloudBench.CascadesAbout, "cascades about", &bench.cascades_about);
@@ -659,17 +650,30 @@ const Field = struct {
 fn section(label: [*:0]const u8, bench: *scene.CloudBench, loaded: *const scene.CloudBench, comptime fields: []const Field) void {
     if (!c.ImGui_TreeNode(label)) return;
     defer c.ImGui_TreePop();
-    if (c.ImGui_SmallButton("reset to preset")) {
+    _ = sectionFields(bench, loaded, fields);
+}
+
+/// A section's button and `fields`, inside its tree node; returns whether the button
+/// was pressed.
+fn sectionFields(bench: *scene.CloudBench, loaded: *const scene.CloudBench, comptime fields: []const Field) bool {
+    const reset = c.ImGui_SmallButton("reset to preset");
+    if (reset) {
         inline for (fields) |field| @field(bench, field.name) = @field(loaded, field.name);
     }
     inline for (fields) |field| {
         const shown = (!field.cumulus or bench.sky_shapes == .cumulus) and if (field.when) |name| @field(bench, name) else true;
         if (shown) {
-            const label_z = comptime fieldLabel(field.name);
+            const label_z = comptime bench_labels.of(field.name);
             const value = &@field(bench, field.name);
             switch (@typeInfo(@TypeOf(value.*))) {
                 .bool => _ = c.ImGui_Checkbox(label_z, value),
                 .@"enum" => enumCombo(@TypeOf(value.*), label_z, value),
+                .int => {
+                    const range = @field(ranges, "bench_" ++ (field.range orelse field.name));
+                    const least: u32 = @intFromFloat(range.min);
+                    const most: u32 = @intFromFloat(range.max);
+                    _ = c.ImGui_SliderScalarEx(label_z, c.ImGuiDataType_U32, value, &least, &most, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+                },
                 else => {
                     const range = @field(ranges, "bench_" ++ (field.range orelse field.name));
                     if (field.log) logSlider(label_z, value, range) else slider(label_z, value, range);
@@ -677,18 +681,49 @@ fn section(label: [*:0]const u8, bench: *scene.CloudBench, loaded: *const scene.
             }
         }
     }
+    return reset;
 }
 
-/// `name` with spaces for its underscores.
-fn fieldLabel(comptime name: []const u8) [*:0]const u8 {
-    comptime {
-        var label: [name.len:0]u8 = undefined;
-        for (&label, name) |*to, from| to.* = if (from == '_') ' ' else from;
-        label[name.len] = 0;
-        const final = label;
-        return &final;
-    }
+/// The cloud field's section: its width in place of its tiles a side, which follow
+/// from it and the clouds' spacing, so that a change of spacing changes how many
+/// clouds there are and not how far they reach.
+fn fieldSection(panel: *Panel, bench: *scene.CloudBench, loaded: *const scene.CloudBench, text: *[96]u8) void {
+    const room: u32 = @min(bench.sky_side_room, scene.CloudBench.sky_side_max);
+    // A side the panel did not set, a preset's, sets the width.
+    if (sideOf(panel.field_extent_m, bench.skyTileM(), room) != bench.sky_side)
+        panel.field_extent_m = @as(f64, @floatFromInt(bench.sky_side)) * bench.skyTileM();
+    if (!c.ImGui_TreeNode("cloud field")) return;
+    defer c.ImGui_TreePop();
+    var extent_km = panel.field_extent_m / 1000;
+    const extent_min: f64 = 0;
+    const extent_max: f64 = @as(f64, @floatFromInt(room)) * bench.skyTileM() / 1000;
+    if (c.ImGui_SliderScalarEx("field width (km)", c.ImGuiDataType_Double, &extent_km, &extent_min, &extent_max, "%.0f", c.ImGuiSliderFlags_AlwaysClamp))
+        panel.field_extent_m = extent_km * 1000;
+    if (sectionFields(bench, loaded, &field_fields))
+        panel.field_extent_m = @as(f64, @floatFromInt(loaded.sky_side)) * bench.skyTileM();
+    bench.sky_side = sideOf(panel.field_extent_m, bench.skyTileM(), room);
+    c.ImGui_TextDisabled("%s", (std.mem.printSentinel(text, "{d} clouds per side, {d} at most", .{ bench.sky_side, room }, 0) catch unreachable).ptr);
 }
+
+/// The tiles a side of a field `extent_m` wide, of tiles `tile_m` wide, `room` at most.
+fn sideOf(extent_m: f64, tile_m: f64, room: u32) u32 {
+    return @intFromFloat(std.math.clamp(@round(extent_m / tile_m), 0, @as(f64, @floatFromInt(room))));
+}
+
+const field_fields = [_]Field{
+    .{ .name = "sky_seed" },
+    .{ .name = "sky_wind_m_s" },
+    .{ .name = "sky_coverage" },
+    .{ .name = "sky_patchiness" },
+    .{ .name = "sky_patch_m", .log = true },
+    .{ .name = "sky_size_min", .log = true, .range = "sky_size" },
+    .{ .name = "sky_size_max", .log = true, .range = "sky_size" },
+    .{ .name = "sky_size_power" },
+    .{ .name = "sky_shapes" },
+    .{ .name = "sky_cumulus_tile_m", .log = true, .cumulus = true },
+    .{ .name = "sky_clusters", .cumulus = true },
+    .{ .name = "sky_cold_pools", .cumulus = true },
+};
 
 const billows_fields = [_]Field{
     .{ .name = "sky_billow_cells" },
@@ -763,6 +798,8 @@ const fractus_fields = [_]Field{
     .{ .name = "cumulus_fractus_stretch" },
     .{ .name = "cumulus_fractus_lift" },
     .{ .name = "cumulus_fractus_wisps" },
+    .{ .name = "cumulus_fractus_warp_m" },
+    .{ .name = "cumulus_fractus_warp_period_m", .log = true },
 };
 
 const density_edges_fields = [_]Field{
@@ -779,6 +816,8 @@ const wisps_fields = [_]Field{
     .{ .name = "cumulus_wisp_height" },
     .{ .name = "cumulus_wisp_falloff", .log = true },
     .{ .name = "cumulus_wisp_period_m", .log = true },
+    .{ .name = "cumulus_wisp_fine_period_m", .log = true },
+    .{ .name = "cumulus_wisp_fine" },
     .{ .name = "cumulus_wisp_underside_power", .log = true },
     .{ .name = "cumulus_wisped_spheres" },
     .{ .name = "cumulus_wisped_spheres_max_amount" },

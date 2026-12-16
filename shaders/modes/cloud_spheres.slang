@@ -2193,7 +2193,9 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
         float encoded_reach = is_base ? (-1.0 - reach) : reach;
         float4 tower_data = cumulus ? sphere_towers_target[first + k] : float4(0.0);
         float wisp_stage = is_tower ? tower_data.z : cloud_stage;
-        cap_axis[k] = float4(sphere_wisp_attrs(sphere.xyz, k, record.seed.x, is_tower, wisp_stage), part.z, encoded_reach);
+        // A cumulus's shreds are grown after its own spheres.
+        float2 wisp_attrs = cumulus && k >= cloud_end ? float2(WISP_SCORE_SHRED, 0.0) : sphere_wisp_attrs(sphere.xyz, k, record.seed.x, is_tower, wisp_stage);
+        cap_axis[k] = float4(wisp_attrs, part.z, encoded_reach);
         if (is_tower)
         {
             sphere_towers_target[first + k] = float4(record.place.y + record.place.w * tower_data.x, 1.0 / max(record.place.w * (tower_data.y - tower_data.x), 1e-5), tower_data.zw);

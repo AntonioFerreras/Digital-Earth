@@ -215,6 +215,11 @@ public struct CloudBenchUniforms {
     // cloud's base where they end, of the cloud's depth; w the power by which they
     // fall off to it.
     public float4 wisps;
+    // The wisps' finer noise (modes/cloud_bricks.slang's `wisps_noise`): x its period,
+    // bench units; y the share of the wisps' noise read at it. A fractus shred's wisps
+    // are read where a flow carries the place: z how far a flow of unit strength
+    // carries it and w its eddies' size, bench units.
+    public float4 wisps_fine;
     // Where a cumulus sky's clouds' density starts (modes/cloud_bricks.slang): x how
     // far below a cloud's base on the whole, y how far from that each base sphere's
     // start lies at most either way, both in bench units; z how far apart the base

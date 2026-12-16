@@ -819,16 +819,6 @@ fn clampGroupAligned(val: f64, lo: f64, hi: f64, g_edge: f64) f64 {
     return std.math.clamp(val, lo, hi);
 }
 
-/// Schedules a smooth single-tile-at-a-time slab sweep across all cascades (starting
-/// with cascade 0 on a fresh edit, and advancing smoothly across all cascades during
-/// continuous drags without resetting back to cascade 0).
-pub fn markSweepDirty(map: *BrickMap, budget: u32) void {
-    const cascades = map.shared.size[1];
-    const max_z_slabs = map.shared.extent[2] / group_bricks;
-    if (map.slab_sweep_remaining == 0) map.slab = 0;
-    map.slab_sweep_remaining = totalSweepSteps(cascades, max_z_slabs, budget);
-}
-
 /// Non-blocking poll of the GPU's latest `pending_remaining` count.
 fn pollPending(map: *BrickMap, device: gpu.Device) void {
     const bytes = map.pending_readback.map(device) catch return;

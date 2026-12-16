@@ -18,9 +18,15 @@ import shared.uniforms;
 // transport mean free paths, and each tap's box as wide as the tap lies far: at every
 // level the axes and the cube's diagonals of a frame turned with the sun as its y and
 // the view's part across the sun as its x, so that one stencil serves every sun and view.
+// From STENCIL_ANCHOR_LEVEL on the vertical's part across the sun is the x in the view's
+// place: about the sun the view's frame turns once, and the far taps turned with it would
+// draw their reads' differences as a wheel about the sun's place in the image.
 public static const uint STENCIL_LEVELS = 10;
 public static const float STENCIL_NEAREST = 0.5;
 public static const uint STENCIL_DIRECTIONS = 14;
+// The level from which every tap reads the pyramid, however coarse its cascade.
+public static const uint STENCIL_WIDE_LEVEL = 7;
+public static const uint STENCIL_ANCHOR_LEVEL = 6;
 // Per level and direction, the density and the sun's beam through the rescaled medium.
 public static const uint STENCIL_VALUES = 2 * STENCIL_LEVELS * STENCIL_DIRECTIONS;
 
@@ -61,7 +67,8 @@ public float stencil_reach(uint level)
 public void stencil_reads(float3 pos, float3 view, uint first, out float reads[STENCIL_VALUES])
 {
     float3 sun = frame.sun_direction.xyz;
-    float3x3 axes = stencil_frame(sun, view);
+    float3x3 turned = stencil_frame(sun, view);
+    float3x3 anchored = stencil_frame(sun, float3(0.0, 1.0, 0.0));
     float share = 1.0 - cloud_phase_mean_cosine(true);
     float full = bench.medium.x * bench.origin.w;
     bool narrow = (bench.options.z & CLOUD_BENCH_NARROW_PYRAMID) == 0;
@@ -70,6 +77,7 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
     for (uint level = first; level < STENCIL_LEVELS; level++)
     {
         float far = stencil_reach(level);
+        float3x3 axes = level < STENCIL_ANCHOR_LEVEL ? turned : anchored;
         for (uint d = 0; d < STENCIL_DIRECTIONS; d++)
         {
             float3 tap = pos + far * mul(stencil_direction(d), axes);
@@ -77,12 +85,12 @@ public void stencil_reads(float3 pos, float3 view, uint first, out float reads[S
             uint cascade = cascade_of(tap, near);
             near = min(cascade, bricks.size.y - 1);
             float2 read = 0.0;
-            // Wide stencil levels (>= 7: 64-256 transport mean free paths) were fitted to
+            // Wide stencil levels (64-256 transport mean free paths) were fitted to
             // pyramid averages whose std is ~0.001-0.002 (normalization scale up to 1000x).
             // In coarse cascades (4-6) where `brick_edge(cascade)` exceeds `far`, falling
             // back to an unblurred single-point sample feeds raw voxel density (~0.2) into
             // a 1000x-scaled input (z ~ +95), blowing up the sun head into bright spots.
-            if (cascade < bricks.size.y && (far >= brick_edge(cascade) || level >= 7 || !narrow))
+            if (cascade < bricks.size.y && (far >= brick_edge(cascade) || level >= STENCIL_WIDE_LEVEL || !narrow))
                 read = pyramid_reads_in(tap, far, cascade);
             else if (cascade < bricks.size.y)
             {
@@ -110,7 +118,10 @@ public ByteAddressBuffer view_weights;
 // "The view network's cost per pixel", "The stencil from level 2" and "The stencil from level 3").
 // python/clouds/light_network/train_view.py's VIEW_FIRST_LEVEL.
 public static const uint VIEW_FIRST_LEVEL = 3;
-static const uint VIEW_LEVELS = STENCIL_LEVELS - VIEW_FIRST_LEVEL;
+// One past the farthest level it reads: the stencil's last adds nothing to the fit ("What the sun's error is not").
+// python/clouds/light_network/train_view.py's VIEW_LAST_LEVEL.
+static const uint VIEW_LAST_LEVEL = 9;
+static const uint VIEW_LEVELS = VIEW_LAST_LEVEL - VIEW_FIRST_LEVEL;
 // Per level, the network's inputs: each tap's density and density times the beam, then the
 // beams' mean weighed by the density, the sun's shadow blurred over the level.
 static const uint VIEW_LEVEL_INPUTS = 2 * STENCIL_DIRECTIONS + 1;
@@ -158,20 +169,22 @@ static const uint VIEW_SUN_FLOATS = VIEW_SUN_DEPTHS + VIEW_SUN_ARRIVALS;
 // Self-describing header packed at offset 0 of `view_weights` (see `LightNetwork.zig`).
 static const uint VIEW_HDR_TRUNK_OWN = 0;
 static const uint VIEW_HDR_TRUNK_BIAS = 1;
-static const uint VIEW_HDR_TRUNK_STENCIL = 2; // 7 entries: 2..8
-static const uint VIEW_HDR_HIDDEN_0 = 9;
-static const uint VIEW_HDR_HIDDEN_0_BIAS = 10;
-static const uint VIEW_HDR_HIDDEN_1 = 11;
-static const uint VIEW_HDR_HIDDEN_1_BIAS = 12;
-static const uint VIEW_HDR_SKY = 13;
-static const uint VIEW_HDR_SKY_BIAS = 14;
-static const uint VIEW_HDR_SUN_TRUNK = 15;
-static const uint VIEW_HDR_SUN_TRUNK_BIAS = 16;
-static const uint VIEW_HDR_SUN_STENCIL = 17; // 7 entries: 17..23
-static const uint VIEW_HDR_SUN_DEPTHS = 24;
-static const uint VIEW_HDR_SUN_LAST = 25;
-static const uint VIEW_HDR_SUN_LAST_BIAS = 26;
-static const uint VIEW_HDR_WORDS = 27;
+// An entry per level.
+static const uint VIEW_HDR_TRUNK_STENCIL = 2;
+static const uint VIEW_HDR_HIDDEN_0 = VIEW_HDR_TRUNK_STENCIL + VIEW_LEVELS;
+static const uint VIEW_HDR_HIDDEN_0_BIAS = VIEW_HDR_HIDDEN_0 + 1;
+static const uint VIEW_HDR_HIDDEN_1 = VIEW_HDR_HIDDEN_0 + 2;
+static const uint VIEW_HDR_HIDDEN_1_BIAS = VIEW_HDR_HIDDEN_0 + 3;
+static const uint VIEW_HDR_SKY = VIEW_HDR_HIDDEN_0 + 4;
+static const uint VIEW_HDR_SKY_BIAS = VIEW_HDR_HIDDEN_0 + 5;
+static const uint VIEW_HDR_SUN_TRUNK = VIEW_HDR_HIDDEN_0 + 6;
+static const uint VIEW_HDR_SUN_TRUNK_BIAS = VIEW_HDR_HIDDEN_0 + 7;
+// An entry per level.
+static const uint VIEW_HDR_SUN_STENCIL = VIEW_HDR_HIDDEN_0 + 8;
+static const uint VIEW_HDR_SUN_DEPTHS = VIEW_HDR_SUN_STENCIL + VIEW_LEVELS;
+static const uint VIEW_HDR_SUN_LAST = VIEW_HDR_SUN_DEPTHS + 1;
+static const uint VIEW_HDR_SUN_LAST_BIAS = VIEW_HDR_SUN_DEPTHS + 2;
+static const uint VIEW_HDR_WORDS = VIEW_HDR_SUN_DEPTHS + 3;
 static const uint VIEW_NORM_AT = 128;
 
 // Workgroup-shared caches populated once per workgroup before any thread returns, plus
@@ -179,7 +192,8 @@ static const uint VIEW_NORM_AT = 128;
 // never dynamically index a `CoopVec` (eliminating local-memory stack spills and freeing
 // `level_chunk` VGPRs across all 98 3D texture taps).
 static groupshared uint s_view_hdr[VIEW_HDR_WORDS];
-static groupshared float2 s_view_norm[VIEW_INPUTS];
+// Per input its mean, its scale, and what a stencil tap is squashed by, 0 for none.
+static groupshared float3 s_view_norm[VIEW_INPUTS];
 static groupshared float s_sun_depths_w[VIEW_SUN_FLOATS * VIEW_WIDTH];
 static groupshared float3 s_air_coeff[4];
 static groupshared uint s_view_brick_rows[2 * BRICK_CASCADES_MAX];
@@ -198,7 +212,7 @@ public void load_view_network_shared(uint thread_index, uint group_size, uint pe
     for (uint i = thread_index; i < VIEW_HDR_WORDS; i += group_size)
         s_view_hdr[i] = view_weights.Load<uint>(4 * i);
     for (uint i = thread_index; i < VIEW_INPUTS; i += group_size)
-        s_view_norm[i] = view_weights.Load<float2>(VIEW_NORM_AT + 8 * i);
+        s_view_norm[i] = view_weights.Load<float4>(VIEW_NORM_AT + 16 * i).xyz;
     for (uint i = thread_index; i < VIEW_SUN_FLOATS * VIEW_WIDTH; i += group_size)
         s_sun_depths_w[i] = view_weights.Load<float>(sun_depths_at + 4 * i);
     for (uint i = thread_index; i < 4; i += group_size)
@@ -299,11 +313,21 @@ CoopVec<half, VIEW_WIDTH> silu_half(CoopVec<half, VIEW_WIDTH> sums)
     return out;
 }
 
-// Input `input` of the network at `value`, scaled from workgroup-shared `float2(mean, scale)`.
+// Input `input` of the network at `value`, scaled from the workgroup's shared mean and scale.
 half view_input_shared(uint input, float value)
 {
-    float2 ns = s_view_norm[input];
+    float2 ns = s_view_norm[input].xy;
     return half((value - ns.x) * ns.y);
+}
+
+// A stencil tap's input. Where the fit squashes its level by s it reads v / (v + s): `value`
+// itself far under s and never past 1, so that a sky denser than any fitted to reads
+// little past the densest of them.
+half view_tap_shared(uint input, float value)
+{
+    float3 ns = s_view_norm[input];
+    float read = ns.z > 0.0 ? value / (value + ns.z) : value;
+    return half((read - ns.x) * ns.y);
 }
 
 static const float INV_SQRT3 = 0.5773502691896258;
@@ -380,8 +404,7 @@ public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, ui
         CoopVecComponentType.Float16,
         CoopVecMatrixLayout.InferencingOptimal, false, 0);
 
-    float3 ax0 = axes[0];
-    float3 ax2 = axes[2];
+    float3x3 anchored = stencil_frame(frame.sun_direction.xyz, float3(0.0, 1.0, 0.0));
 
     // Uniform expressions kept in hardware Uniform Registers (`UR`) rather than `groupshared` LDS.
     bool narrow = (bench.options.z & CLOUD_BENCH_NARROW_PYRAMID) == 0;
@@ -416,9 +439,12 @@ public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, ui
     {
         float far = base_reach * float(1u << l);
         float log2_far = base_log2 + float(l);
-        bool can_narrow = narrow && (VIEW_FIRST_LEVEL + l < 7) && (far < outer_edge);
+        bool can_narrow = narrow && (VIEW_FIRST_LEVEL + l < STENCIL_WIDE_LEVEL) && (far < outer_edge);
         uint input_base = NETWORK_OWN + 2 + l * VIEW_LEVEL_INPUTS;
         float2 summed = 0.0;
+        bool turns = VIEW_FIRST_LEVEL + l < STENCIL_ANCHOR_LEVEL;
+        float3 ax0 = turns ? axes[0] : anchored[0];
+        float3 ax2 = turns ? axes[2] : anchored[2];
 
         for (uint d = 0; d < STENCIL_DIRECTIONS; d++)
         {
@@ -436,8 +462,8 @@ public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, ui
                     read = brick_point_density_and_sun_simple(tap, c, corner, inv_edge, view_brick_rows(c), share, inv_sun_l1, inv_traced_tex);
             }
             summed += read;
-            s_level_half[d][thread_index] = view_input_shared(input_base + 2 * d, read.x);
-            s_level_half[16 + d][thread_index] = view_input_shared(input_base + 2 * d + 1, read.y);
+            s_level_half[d][thread_index] = view_tap_shared(input_base + 2 * d, read.x);
+            s_level_half[16 + d][thread_index] = view_tap_shared(input_base + 2 * d + 1, read.y);
         }
 
         half h_blur = view_input_shared(input_base + 2 * STENCIL_DIRECTIONS, saturate(summed.y / max(summed.x, BLURRED_DENSITY_MIN)));

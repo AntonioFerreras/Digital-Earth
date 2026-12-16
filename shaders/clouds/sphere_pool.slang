@@ -23,9 +23,11 @@ public StructuredBuffer<float4> cloud_boxes;
 // distances out from its own surface in bench units: x the least and y the most. A
 // point nearer the centre than the least is inside the cloud whatever the billows
 // do, and none of the sphere reaches a point past the most.
-// In z and w: precomputed clustered wisp score (< 0 for non-tower spheres) and
-// per-sphere wisp jitter in [0, 1], evaluated once during cloud growth.
+// In z and w: precomputed clustered wisp score (< 0 for non-tower spheres,
+// WISP_SCORE_SHRED for a fractus shred's) and per-sphere wisp jitter in [0, 1],
+// evaluated once during cloud growth.
 public StructuredBuffer<float4> sphere_bands;
+public static const float WISP_SCORE_SHRED = -2.0;
 // Per sphere of a cumulus sky (modes/cloud_spheres.slang's `cumulus`), bench units:
 // x the length over which its updraft mixes in dry air; y how far it blends with its
 // neighbours, none for a tower's; z the unit its billows or wisps are read in, as the recipe's are in a

@@ -33,6 +33,12 @@ STENCIL_DIRECTIONS = torch.tensor(S.stencil_directions(), dtype=torch.float32)
 LUMINANCE = torch.tensor([0.2126, 0.7152, 0.0722])
 # The stencil's nearest level the network reads, shaders/clouds/view_network.slang's VIEW_FIRST_LEVEL.
 VIEW_FIRST_LEVEL = 3
+# One past the farthest level it reads, and the level from which a tap's density and beam are squashed,
+# shaders/clouds/view_network.slang's VIEW_LAST_LEVEL and STENCIL_WIDE_LEVEL.
+VIEW_LAST_LEVEL = 9
+STENCIL_WIDE_LEVEL = 7
+# The samples hold the levels from shaders/clouds/view_network.slang's STENCIL_ANCHOR_LEVEL on in the frame of the sun
+# and the vertical, which `stencil_frame` and the phases here do not describe.
 # The stencil's least summed density over a level whose beams' mean is taken, shaders/clouds/view_network.slang's
 # BLURRED_DENSITY_MIN.
 BLURRED_DENSITY_MIN = 1e-6
@@ -109,8 +115,12 @@ def node_phases(view, sun, kind):
 class Points:
     """Samples' reads and the light towards their views, on the device; at most `per_scene` of a scene's."""
 
-    def __init__(self, patterns, device, per_scene=None, first_level=0, stencils=None, onwards=None, phases=None):
+    def __init__(self, patterns, device, per_scene=None, first_level=0, stencils=None, onwards=None, phases=None, last_level=S.STENCIL_LEVELS):
         self.first_level = first_level
+        self.levels = last_level - first_level
+        # Per level read, of its densities and of its beams: the value at which a squashed tap reads a half, or 0
+        # for a level read as it is (`squash_by`).
+        self.squash = torch.zeros(self.levels, 2, device=device)
         paths = sorted(p for pattern in patterns for p in glob.glob(pattern))
         parts = {name: [] for name in ("reads", "onward", "sun", "view_sun", "view_noise", "view_sky", "view_transfer", "scene")}
         nodes = []
@@ -165,10 +175,13 @@ class Points:
         view = reads[:, S.VIEW.start - H : S.VIEW.stop - H]
         cos_view = (view * self.sun[rows]).sum(1, keepdim=True)
         own = reads[:, S.WALKED.start - H : S.WALKED.start - H + S.NETWORK_OWN]
-        stencil = reads[:, S.PYRAMID.start - H + 2 * S.STENCIL_DIRECTIONS * self.first_level : S.PYRAMID.stop - H]
-        stencil = stencil.reshape(len(rows), -1, S.STENCIL_DIRECTIONS, 2)
+        stencil = self.stencil(rows)
         # After each level's taps, their beams' mean weighed by their density: the sun's shadow blurred over the level.
         blurred = (stencil[..., 1].sum(2) / stencil[..., 0].sum(2).clamp_min(BLURRED_DENSITY_MIN)).clamp(0.0, 1.0)
+        # A squashed tap reads v / (v + s): as it is far under s, and never past 1, so that a sky denser than any
+        # fitted to reads little past the densest of them.
+        by = self.squash[None, :, None, :]
+        stencil = torch.where(by > 0.0, stencil / (stencil + by).clamp_min(1e-12), stencil)
         stencil = torch.cat([stencil.flatten(2), blurred[..., None]], 2).flatten(1)
         # In the stencil's frame the sun is y and the view lies across it along x.
         seen = torch.cat([(1.0 - cos_view**2).clamp_min(0.0).sqrt(), cos_view, torch.zeros_like(cos_view)], 1)
@@ -179,6 +192,17 @@ class Points:
         behind = torch.exp(-onward)
         inputs = [own, cos_view, view[:, 1:2], stencil, phase, axes[:, 0, 1:2], axes[:, 2, 1:2], behind, onward * behind]
         return torch.cat(inputs + ([self.phases[rows].float()] if self.phases is not None else []), 1)
+
+    def stencil(self, rows):
+        """The levels the network reads as the samples hold them: (rows, levels, STENCIL_DIRECTIONS, 2)."""
+        stencil = self.reads[rows, S.PYRAMID.start - H + 2 * S.STENCIL_DIRECTIONS * self.first_level : S.PYRAMID.stop - H].float()
+        return stencil.reshape(len(rows), -1, S.STENCIL_DIRECTIONS, 2)[:, : self.levels]
+
+    def squash_by(self, rows, first):
+        """`squash` for the levels from `first` on: each's taps' mean density and mean beam over `rows`."""
+        by = self.stencil(rows).mean((0, 2))
+        by[: max(first - self.first_level, 0)] = 0.0
+        return by
 
     def truth(self, rows):
         return torch.cat([self.view_sun[rows, None], self.view_transfer[rows]], 1)
@@ -213,6 +237,8 @@ class ViewNetwork(torch.nn.Module):
         self.sun = torch.nn.Linear(width, 1)
         self.register_buffer("mean", torch.zeros(inputs))
         self.register_buffer("scale", torch.ones(inputs))
+        # Per input, `Points.squash` for a stencil tap's and 0 for the rest.
+        self.register_buffer("squash", torch.zeros(inputs))
         self.register_buffer("arrivals_mean", torch.zeros(self.SUN_ARRIVALS))
         self.register_buffer("arrivals_scale", torch.ones(self.SUN_ARRIVALS))
         trunk = torch.ones(inputs)
@@ -242,10 +268,10 @@ class ViewNetwork(torch.nn.Module):
         return torch.cat([sun, self.sky(h)], 1)
 
     def export(self):
-        """The floats the bench reads: the inputs' means and scales, every trunk layer's weights by rows and biases (the
+        """The floats the bench reads: the inputs' means, scales and squashes, every trunk layer's weights by rows and biases (the
         first's with the sun's shadow at nothing), the sky's, the sun's head's (its rows from the trunk, the two depths,
         the arrivals and the stencil; the arrivals' weights and the biases take the arrivals unscaled), and the sun's."""
-        parts = [self.mean, self.scale, (self.hidden[0].weight * self.trunk).flatten(), self.hidden[0].bias]
+        parts = [self.mean, self.scale, self.squash, (self.hidden[0].weight * self.trunk).flatten(), self.hidden[0].bias]
         for layer in self.hidden[1:]:
             parts += [layer.weight.flatten(), layer.bias]
         at = self.sun_hidden.in_features - self.stencil - self.SUN_ARRIVALS
@@ -299,6 +325,8 @@ def main():
     parser.add_argument("--stencils", help="a directory of the samples' stencils read anew, a file per scene, which replace theirs")
     parser.add_argument("--onwards", help="a directory of the samples' optical depths on along the view read anew, a file per scene, for samples that hold none")
     parser.add_argument("--first-level", type=int, default=VIEW_FIRST_LEVEL, help="the stencil's nearest level the network reads")
+    parser.add_argument("--last-level", type=int, default=VIEW_LAST_LEVEL, help="one past the stencil's farthest level the network reads")
+    parser.add_argument("--squash-from", type=int, default=STENCIL_WIDE_LEVEL, help="the stencil's level from which the taps are squashed; --last-level for none")
     parser.add_argument("--node-phases", choices=("point", "mean"), help="offline only, which the bench cannot read yet: the droplets' phase from each sky node towards the camera as inputs after the rest (`node_phases`)")
     parser.add_argument("--sky-sun-depths", action="store_true", help="offline only: the trunk, and so the sky, reads the point's own optical depths to the sun and past it too")
     parser.add_argument("--out", help="the weights as the bench reads them")
@@ -306,12 +334,20 @@ def main():
 
     torch.manual_seed(args.seed)
     device = "cuda"
-    train = Points(args.train, device, args.per_scene, args.first_level, args.stencils, args.onwards, args.node_phases)
-    helds = [Points([pattern], device, first_level=args.first_level, stencils=args.stencils, onwards=args.onwards, phases=args.node_phases) for pattern in args.hold]
-    probe = train.inputs(torch.arange(0, train.count, max(train.count // 200_000, 1), device=device))
+    train = Points(args.train, device, args.per_scene, args.first_level, args.stencils, args.onwards, args.node_phases, args.last_level)
+    helds = [Points([pattern], device, first_level=args.first_level, stencils=args.stencils, onwards=args.onwards, phases=args.node_phases, last_level=args.last_level) for pattern in args.hold]
+    probed = torch.arange(0, train.count, max(train.count // 200_000, 1), device=device)
+    train.squash = train.squash_by(probed, args.squash_from)
+    for held in helds:
+        held.squash = train.squash
+    probe = train.inputs(probed)
     network = ViewNetwork(probe.shape[1], args.width, args.layers, 0 if train.phases is None else train.phases.shape[1], args.sky_sun_depths).to(device)
     network.mean.copy_(probe.mean(0))
     network.scale.copy_(1.0 / probe.std(0).clamp_min(1e-3))
+    level = 2 * S.STENCIL_DIRECTIONS + 1
+    for index, by in enumerate(train.squash):
+        at = ViewNetwork.STENCIL_AT + index * level
+        network.squash[at : at + level - 1] = by.repeat(S.STENCIL_DIRECTIONS)
     arrivals = ViewNetwork.arrivals(probe)
     network.arrivals_mean.copy_(arrivals.mean(0))
     network.arrivals_scale.copy_(1.0 / arrivals.std(0).clamp_min(1e-3))

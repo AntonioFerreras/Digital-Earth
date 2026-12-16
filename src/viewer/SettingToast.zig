@@ -3,15 +3,17 @@
 
 const std = @import("std");
 const c = @import("c");
+const scene = @import("../render/scene.zig");
 const Config = @import("Config.zig");
+const bench_labels = @import("bench_labels.zig");
 
 const SettingToast = @This();
 
 const hold_s = 2;
 const fade_s = 2;
 const top_px = 24;
-const text_scale = 12;
-const outline_px = 8;
+const text_scale = 6;
+const outline_px = 4;
 /// Copies of the text in black around a ring, enough that a thick outline stays round.
 const outline_stamps = 16;
 
@@ -74,7 +76,9 @@ const Diff = struct {
         var label: [96]u8 = undefined;
         switch (@typeInfo(T)) {
             .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| {
-                diff.walk(Field, &@field(before, name), &@field(after, name), join(&label, path, name));
+                // The bench's settings go by the names the panel shows them under.
+                const shown = if (T == scene.CloudBench) comptime bench_labels.of(name) else name;
+                diff.walk(Field, &@field(before, name), &@field(after, name), join(&label, path, shown));
             },
             .array => |info| for (before, after, 0..) |*from, *to, index| {
                 const indexed = std.fmt.bufPrint(&label, "{s} {d}", .{ path, index }) catch path;

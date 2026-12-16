@@ -1563,6 +1563,19 @@ float2 wisps_read(float3 point, float period)
     return wisp_noise.SampleLevel(linear_clamp, (frac(place) * (WISP_TEXELS - 1.0) + 0.5) / WISP_TEXELS, 0.0);
 }
 
+// The wisps' noise at `point`, filled into voxels of `voxel`: the period's, and
+// `wisps_fine.y` of it the high frequency read again at the finer period, as far as
+// the voxels hold that, so that an edge frays finer and keeps its large shapes. A
+// share of the one noise for the other keeps it within `billow_scales.wisps`' span.
+float2 wisps_noise(float3 point, float voxel)
+{
+    float2 noise = wisps_read(point, bench.wisps.y);
+    float fine = bench.wisps_fine.y * wisps_resolved(voxel, bench.wisps_fine.x);
+    if (fine > 0.0)
+        noise = lerp(noise, wisps_read(point, bench.wisps_fine.x).y, fine);
+    return noise;
+}
+
 // How far a cumulus's wisps push its edge out at `point`, `beyond` bench units past
 // the edge, filled into voxels of `voxel`: the noise about its mean, which spans one,
 // by `pushed`, so that the edge moves out on the whole as much as in and the cloud
@@ -1577,7 +1590,7 @@ float wisp_push(float3 point, float beyond, float pushed, float voxel)
     float resolved = wisps_resolved(voxel, period);
     if (pushed <= 0.0 || resolved <= 0.0)
         return 0.0;
-    float2 noise = wisps_read(point, period);
+    float2 noise = wisps_noise(point, voxel);
     return pushed * resolved * lerp(noise.x, noise.y, saturate(0.5 - 0.5 * beyond / wisps_move()));
 }
 
@@ -1837,7 +1850,18 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
     float2 swing = float2(0.0);
     if (wisp_amp > 0.0)
     {
-        wnoise = wisps_read(point, bench.wisps.y);
+        // A shred's wisps are read where a flow carries the place, which bends their
+        // strands; between a shred and another sphere, as far as the shred's share goes.
+        // An eddy a voxel cannot hold carries nothing.
+        float3 read_at = point;
+        float carry = bench.wisps_fine.z * saturate(bench.wisps_fine.w / voxel - 1.0);
+        if (carry > 0.0)
+        {
+            float shred = lerp(float(sphere_bands[count > 1 ? nearest.y : nearest.x].z == WISP_SCORE_SHRED), float(sphere_bands[nearest.x].z == WISP_SCORE_SHRED), weight);
+            if (shred > 0.0)
+                read_at += shred * carry * curl_flow((point - float3(bench.sky.z, 0.0, bench.sky.w)) / bench.wisps_fine.w, 0);
+        }
+        wnoise = wisps_noise(read_at, voxel);
         swing = wisp_amp * float2(min(wnoise.x, wnoise.y), max(wnoise.x, wnoise.y));
     }
     // Exact local empty-air early-out: rejects ~85% of wisp-halo air voxels with 0 billow reads.

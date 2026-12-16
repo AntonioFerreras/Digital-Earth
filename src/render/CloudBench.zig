@@ -90,8 +90,8 @@ atmosphere_stale: bool,
 /// Null until the first frame sizes them.
 image_targets: ?ImageTargets,
 render_targets: ?RenderTargets,
-/// The clouds' shape/billow parameters as last built, so edits trigger one smooth
-/// regrow & brick-slab sweep without churning idle frames.
+/// The clouds' shape/billow parameters as last built: an edit regrows every sphere and
+/// refills every brick of every cascade in the frame it lands, and idle frames none.
 shape_key: ?ShapeKey,
 /// What the air table, sky-node table, and global sky light were baked for.
 air_key: ?AirKey,
@@ -393,6 +393,7 @@ const ShapeKey = struct {
     sky_sizes: [4]f32,
     sky_shape: [4]f32,
     wisps: [4]f32,
+    wisps_fine: [4]f32,
     bases: [4]f32,
     edges: [4]f32,
     cumulus_shape: [4]f32,
@@ -430,6 +431,7 @@ const ShapeKey = struct {
             .sky_sizes = b.sky_sizes,
             .sky_shape = b.sky_shape,
             .wisps = b.wisps,
+            .wisps_fine = b.wisps_fine,
             .bases = b.bases,
             .edges = b.edges,
             .cumulus_shape = b.cumulus_shape,
@@ -858,7 +860,13 @@ pub fn record(
     }
     const pre_flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     const pre_sampled = if (mode.network) |network| network.shared.counts[0] > 0 else false;
-    const needs_global_sky = !pre_flags.view_network or !pre_flags.spatial_sky or pre_sampled;
+    const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
+    // The reference and the flat views read the global sky whatever lights the approximation.
+    const approximated = switch (view) {
+        .approximation, .depth, .motion, .reprojection => true,
+        .reference, .split, .@"error", .coverage, .preview, .cascades, .classes, .parts => false,
+    };
+    const needs_global_sky = !approximated or !pre_flags.view_network or !pre_flags.spatial_sky or pre_sampled;
     if (needs_global_sky and (mode.light_key == null or !std.meta.eql(mode.light_key.?, light_key))) {
         const sky_groups = mode.sky_bake.groups(.{ sky_size[0], sky_size[1], 1 });
         try mode.dispatch(mode.sky_bake, command_list, shared, &bench_frame, sky_groups);
@@ -945,21 +953,9 @@ pub fn record(
         mode.shape_key = shape_key;
         mode.spheres.forget();
     } else if (!std.meta.eql(mode.shape_key.?, shape_key)) {
-        const prev = mode.shape_key.?;
         mode.shape_key = shape_key;
-        const topology_changed = !std.mem.eql(f32, &prev.sky_layout, &shape_key.sky_layout) or
-            prev.sky_sizes[3] != shape_key.sky_sizes[3] or
-            prev.sky_cover[3] != shape_key.sky_cover[3];
-        if (topology_changed) {
-            mode.spheres.forget();
-            mode.bricks.forget();
-        } else {
-            mode.spheres.markShapeDirty(rounds);
-            if (slabs != null) mode.bricks.markSweepDirty(frame.cloud_bricks_budget);
-        }
-    }
-    if (mode.spheres.dirty_rounds > 0) {
-        if (slabs != null) mode.bricks.markSweepDirty(frame.cloud_bricks_budget);
+        mode.spheres.forget();
+        mode.bricks.forget();
     }
     const sampled_now = if (mode.network) |network| network.shared.counts[0] > 0 else false;
     const cold_build = slabs == null or !mode.bricks.placed;
@@ -975,7 +971,6 @@ pub fn record(
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
     try mode.spheres.make(run, if (cold_build) 1 else rounds, sphere_budget);
     try mode.bricks.build(run, mode.spheres.poolThreads(), cumulus);
-    const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
     const referenced = view == .reference or view == .split or view == .@"error";
     const reads: scene.CloudBench.LightNetworkReads = @fromBackingInt(@intCast(frame.cloud_bench.far_light[1]));
     const sampled = if (mode.network) |network| network.shared.counts[0] > 0 else false;
