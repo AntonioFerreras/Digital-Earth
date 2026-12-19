@@ -50,6 +50,7 @@ sphere_light: ?Kernel,
 preview: ?Kernel,
 cascades: ?Kernel,
 parts: ?Kernel,
+bubbles: ?Kernel,
 air_bake: Kernel,
 sky_bake: Kernel,
 sun_bake: Kernel,
@@ -415,6 +416,8 @@ const ShapeKey = struct {
     cumulus_pulses: [4]f32,
     cumulus_girths: [4]f32,
     cumulus_density: [4]f32,
+    wind: [4]f32,
+    shear: [4]f32,
     detail_offscreen: u32,
     shape_flags: u32,
 
@@ -453,6 +456,8 @@ const ShapeKey = struct {
             .cumulus_pulses = b.cumulus_pulses,
             .cumulus_girths = b.cumulus_girths,
             .cumulus_density = b.cumulus_density,
+            .wind = b.wind,
+            .shear = b.shear,
             .detail_offscreen = b.detail[0],
             .shape_flags = shape_flags,
         };
@@ -698,6 +703,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .preview = null,
         .cascades = null,
         .parts = null,
+        .bubbles = null,
         .air_bake = air_bake,
         .sky_bake = sky_bake,
         .sun_bake = sun_bake,
@@ -773,6 +779,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky_bake.deinit();
     mode.air_bake.deinit();
     if (mode.parts) |k| k.deinit();
+    if (mode.bubbles) |k| k.deinit();
     if (mode.cascades) |k| k.deinit();
     if (mode.keep_previous) |k| k.deinit();
     if (mode.upscale_inputs) |k| k.deinit();
@@ -864,7 +871,7 @@ pub fn record(
     // The reference and the flat views read the global sky whatever lights the approximation.
     const approximated = switch (view) {
         .approximation, .depth, .motion, .reprojection => true,
-        .reference, .split, .@"error", .coverage, .preview, .cascades, .classes, .parts => false,
+        .reference, .split, .@"error", .coverage, .preview, .cascades, .classes, .parts, .bubbles => false,
     };
     const needs_global_sky = !approximated or !pre_flags.view_network or !pre_flags.spatial_sky or pre_sampled;
     if (needs_global_sky and (mode.light_key == null or !std.meta.eql(mode.light_key.?, light_key))) {
@@ -1036,10 +1043,12 @@ pub fn record(
     };
 
     const pixel_groups = mode.kernel.kernel.groupCount(.{ size[0], size[1], 1 });
-    if (view == .preview or view == .cascades or view == .classes or view == .parts) {
+    if (view == .preview or view == .cascades or view == .classes or view == .parts or view == .bubbles) {
+        bench_frame.cloud_bench.exposure[0] = frame.exposure;
         const kernel = switch (view) {
             .preview => try Kernel.ensure(&mode.preview, shared.device, "modes/cloud_bench", "preview_main"),
             .cascades => try Kernel.ensure(&mode.cascades, shared.device, "modes/cloud_bench", "cascades_main"),
+            .bubbles => try Kernel.ensure(&mode.bubbles, shared.device, "modes/cloud_spheres", "bubbles_main"),
             else => try Kernel.ensure(&mode.parts, shared.device, "modes/cloud_bench", "parts_main"),
         };
         try mode.dispatch(kernel, command_list, shared, &bench_frame, pixel_groups);

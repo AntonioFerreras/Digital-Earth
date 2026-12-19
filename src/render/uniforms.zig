@@ -117,6 +117,8 @@ pub const CloudBenchUniforms = extern struct {
     cumulus_pulses: [4]f32,
     cumulus_girths: [4]f32,
     cumulus_density: [4]f32,
+    wind: [4]f32,
+    shear: [4]f32,
     render: [4]u32,
     jitter: [4]f32,
     previous_forward: [4]f32,

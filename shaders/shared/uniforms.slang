@@ -178,7 +178,8 @@ public struct CloudBenchUniforms {
     // x: the view (CLOUD_BENCH_VIEW_*), y: bounces per path, z: CLOUD_BENCH_* flags;
     // w: the sphere light's sweeps of its cut cells.
     public uint4 options;
-    // x: the reference's samples before this frame, y: the approximation's; zw: unused.
+    // x: the reference's samples before this frame, y: the approximation's; z: the
+    // seed of the cloud the bubbles view draws; w: unused.
     public uint4 samples;
     // The sky of clouds in place of the config's (clouds/sphere_pool.slang). x: its
     // clouds along a side, zero for none; y: the edge of a cloud's tile, bench units;
@@ -243,14 +244,14 @@ public struct CloudBenchUniforms {
     // most; w: how far the first lies from its largest thermal's middle, a Gaussian's
     // spread as a share of that thermal's half extents.
     public float4 cumulus_turrets;
-    // x: a cumulus's widest pulse's radius, of its thermal's half width; y: a lobe's
+    // x: the size of a cumulus's spheres, of what its 448 would be; y: a lobe's
     // radius, of the sphere it grows on, on the whole; z: the share of its spheres its
     // base takes at most; w: the share its lobes are left at least.
     public float4 cumulus_columns;
     // x: a cumulus's turret's side turrets per width of its height past its first;
     // y: their width, of the turret's where they grow, on the whole; z: how far they
-    // stand out past its flank, in their radii; w: a cumulus's depth, of what its
-    // class draws for its width.
+    // stand out past its flank, in their radii; w: how far over the cumulus's bases the
+    // inversion lies, bench units.
     public float4 cumulus_sides;
     // What the billows' noise is made as, which the clouds read from `BillowUniforms`'
     // `noise` and `detail`: x the share of it that is rounded cells, y a scale's
@@ -297,12 +298,12 @@ public struct CloudBenchUniforms {
     // coarsest eddies' cells' size, bench units; z an octave's eddies' strength, of
     // those twice as large; w the steps it is followed in.
     public float4 advection;
-    // x how deep under a sphere's surface the flow reaches, bench units; y how far a
-    // wind along x carries the cloud that lies z or more past a surface, both bench
+    // x how deep under a sphere's surface the flow reaches, bench units; y how far
+    // the wind carries the cloud that lies z or more past a surface, both bench
     // units; w the flow's octaves.
     public float4 advection_edges;
-    // x how many times as long along x, the wind's way, as across it the flow's
-    // eddies are; yzw unused.
+    // x how many times as long along the wind as across it the flow's eddies are;
+    // yzw unused.
     public float4 advection_shape;
     // x: how far a billow scale's shift follows the height of the coarser scales'
     // there; y: how far the billows fade on a sphere's underside. `BillowUniforms`'
@@ -319,19 +320,29 @@ public struct CloudBenchUniforms {
     // A cumulus's body's pulses' columns (modes/cloud_spheres.slang's `cumulus`): x the
     // share of them widest at the head, the rest domes; y how much narrower than its
     // foot a dome's top is at the most; z how far a sphere of one lies off its
-    // axis, in its radii; w how far one leans downwind per length it
-    // rises, at the most.
+    // axis, in its radii; w how far past the inversion a cumulus's top overshoots per
+    // metre per second its updraft rises at, bench units.
     public float4 cumulus_pulses;
     // x: half a pulse's column's width at its foot, of how high it stands over the
     // base's plane; y: the share of columns that draw from that on toward a half;
     // z: how far a column's sphere's middle lies above the one below's, in its radii;
-    // w: unused.
+    // w: how deep a cumulus grows, of the depth its class draws for its width.
     public float4 cumulus_girths;
     // x: how a cumulus's density fades about its billowed surface, scene.zig's
     // `CumulusDensityFade`; y: 1 where a base sphere's fringe is its own coarsest
     // billows' trough to crest, not a cloud of the recipe's size's; z: the share of
     // tower spheres the wisps push; w: the most of their push such a sphere takes.
     public float4 cumulus_density;
+    // The wind that carries a cumulus sky's clouds: xy the way it blows, a unit vector
+    // along x and z; z how far the clouds gather into streets along it, 0 to 1; w how
+    // far apart the streets lie, in the sky's tiles.
+    public float4 wind;
+    // How the wind changes with height above a cumulus sky's clouds' bases
+    // (modes/cloud_spheres.slang's `cumulus`): xy the change along x and z per bench
+    // unit of rise, metres per second; z how fast a thermal rises per square root of
+    // its radius, metres per second per root bench unit; w how many times as fast a
+    // cloud's core mixes in dry air for it.
+    public float4 shear;
     // xy: the approximation's size in pixels, the image's (`FrameUniforms.frame.yz`)
     // times the render scale; z: what keys its noise, the frame while it jitters, else
     // its samples before this frame; w: nonzero where DLSS upscales it into

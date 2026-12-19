@@ -88,6 +88,10 @@ pub const ranges = struct {
     pub const bench_volume_scale: Range = .{ .min = 0.25, .max = 4 };
     pub const bench_sky_seed: Range = .{ .min = 0, .max = scene.CloudBench.sky_seed_max };
     pub const bench_sky_wind_m_s: Range = .{ .min = 0, .max = scene.CloudBench.sky_wind_max_m_s };
+    pub const bench_sky_wind_direction_degrees: Range = .{ .min = 0, .max = 360 };
+    pub const bench_sky_shear_m_s_km: Range = .{ .min = 0, .max = scene.CloudBench.sky_shear_max_m_s_km };
+    pub const bench_sky_shear_direction_degrees: Range = .{ .min = 0, .max = 360 };
+    pub const bench_sky_streets: Range = .{ .min = 0, .max = 1 };
     pub const bench_sky_coverage: Range = .{ .min = 0, .max = 1 };
     pub const bench_sky_patchiness: Range = .{ .min = 0, .max = 4 };
     pub const bench_sky_patch_m: Range = .{ .min = 3000, .max = 96000 };
@@ -109,7 +113,7 @@ pub const ranges = struct {
     pub const bench_cumulus_base_height: Range = .{ .min = 0.25, .max = 1 };
     pub const bench_cumulus_column_width_least: Range = .{ .min = 0.2, .max = 1 };
     pub const bench_cumulus_turret_spread: Range = .{ .min = 0, .max = 0.45 };
-    pub const bench_cumulus_pulse_size: Range = .{ .min = 0.2, .max = 1 };
+    pub const bench_cumulus_sphere_size: Range = .{ .min = scene.CloudBench.cumulus_sphere_size_least, .max = 1 };
     pub const bench_cumulus_pulse_heads: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_pulse_girth: Range = .{ .min = 0.1, .max = 0.5 };
     pub const bench_cumulus_pulse_rise: Range = .{ .min = 0.3, .max = 1.2 };
@@ -117,11 +121,11 @@ pub const ranges = struct {
     pub const bench_cumulus_pulse_head: Range = .{ .min = 0, .max = 1.5 };
     pub const bench_cumulus_pulse_taper: Range = .{ .min = 0, .max = 0.85 };
     pub const bench_cumulus_pulse_wander: Range = .{ .min = 0, .max = 0.9 };
-    pub const bench_cumulus_pulse_lean: Range = .{ .min = 0, .max = 0.6 };
     pub const bench_cumulus_lobe_size: Range = .{ .min = 0.25, .max = 0.75 };
     pub const bench_cumulus_base_spheres: Range = .{ .min = 0.1, .max = 0.8 };
     pub const bench_cumulus_lobe_spheres: Range = .{ .min = 0, .max = 0.8 };
     pub const bench_cumulus_depth: Range = .{ .min = 0.25, .max = 1.5 };
+    pub const bench_cumulus_layer_depth_m: Range = .{ .min = 200, .max = 3000 };
     pub const bench_cumulus_length_most: Range = .{ .min = 1, .max = 4 };
     pub const bench_cumulus_depth_spread: Range = .{ .min = 0, .max = 0.9 };
     pub const bench_cumulus_thermals_most: Range = .{ .min = 1, .max = 8 };
@@ -504,6 +508,11 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
         else => {},
     }
     enumCombo(scene.CloudBench.View, "view", &bench.view);
+    if (bench.view == .bubbles) {
+        const seed_min: u32 = 0;
+        const seed_max: u32 = scene.CloudBench.sky_seed_max;
+        _ = c.ImGui_SliderScalarEx("bubble map seed", c.ImGuiDataType_U32, &bench.bubble_seed, &seed_min, &seed_max, "%u", c.ImGuiSliderFlags_AlwaysClamp);
+    }
     enumCombo(scene.CloudBench.Upscaler, "upscaler", &bench.upscaling.upscaler);
     if (bench.upscaling.upscaler == .dlss) {
         const dlss = renderer.shared.device.dlss();
@@ -713,6 +722,10 @@ fn sideOf(extent_m: f64, tile_m: f64, room: u32) u32 {
 const field_fields = [_]Field{
     .{ .name = "sky_seed" },
     .{ .name = "sky_wind_m_s" },
+    .{ .name = "sky_wind_direction_degrees" },
+    .{ .name = "sky_shear_m_s_km", .cumulus = true },
+    .{ .name = "sky_shear_direction_degrees", .cumulus = true },
+    .{ .name = "sky_streets", .cumulus = true },
     .{ .name = "sky_coverage" },
     .{ .name = "sky_patchiness" },
     .{ .name = "sky_patch_m", .log = true },
@@ -763,7 +776,7 @@ const base_fields = [_]Field{
 };
 
 const pulses_fields = [_]Field{
-    .{ .name = "cumulus_pulse_size" },
+    .{ .name = "cumulus_sphere_size" },
     .{ .name = "cumulus_column_width_least" },
     .{ .name = "cumulus_turret_spread" },
     .{ .name = "cumulus_pulse_girth" },
@@ -773,12 +786,12 @@ const pulses_fields = [_]Field{
     .{ .name = "cumulus_pulse_taper" },
     .{ .name = "cumulus_pulse_wander" },
     .{ .name = "cumulus_pulse_rise" },
-    .{ .name = "cumulus_pulse_lean" },
     .{ .name = "cumulus_updraft_unevenness" },
 };
 
 const domes_fields = [_]Field{
     .{ .name = "cumulus_depth" },
+    .{ .name = "cumulus_layer_depth_m" },
     .{ .name = "cumulus_depth_spread" },
     .{ .name = "cumulus_dome_skew" },
     .{ .name = "cumulus_dome_peak" },

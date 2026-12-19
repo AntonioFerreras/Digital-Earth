@@ -1536,8 +1536,12 @@ struct WispShift
 
 float part_displaced(uint index, float4 sphere, Billowed billows, float4 part, float3 point, float fade, uint scales_max, float billowy, inout WispShift wisps)
 {
-    float billowed = part.w == SPHERE_BASE ? billowy * saturate(0.5 + 0.5 * (point.y - sphere.y) / sphere.w) : 1.0;
-    float lean = billow_scales.stretch.w * (part.w == SPHERE_BASE ? 1.0 : 1.0 - edge_thinning(index, part, point.y));
+    bool is_base = part.w == SPHERE_BASE;
+    // Sphere-level base wisps & fractus shreds stay purely wispy (`wisp_shift`) instead of
+    // cauliflower Worley billows, creating fluid sweeping strands and skipping `displaced()`.
+    bool is_shred = is_base && (sphere_bands[index].z == WISP_SCORE_SHRED);
+    float billowed = is_shred ? 0.0 : (is_base ? billowy * saturate(0.5 + 0.5 * (point.y - sphere.y) / sphere.w) : 1.0);
+    float lean = billow_scales.stretch.w * (is_base ? 1.0 : 1.0 - edge_thinning(index, part, point.y));
     float shifted = billowed > 0.0 ? displaced(billows, point, fade, scales_max, lean) : 0.0;
     if (billowed >= 1.0)
         return shifted;
@@ -1640,8 +1644,22 @@ float2 base_draws(float3 point, uint cloud)
         c[k] = float2(hash_unit(h.x), hash_unit(h.y));
     }
     float2 val = lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y);
+    // Second finer octave breaks the LCL condensation plane into ragged multi-scale patches.
+    float2 p2 = p * 2.4;
+    float2 cell2 = floor(p2);
+    float2 f2 = p2 - cell2;
+    f2 = f2 * f2 * (3.0 - 2.0 * f2);
+    float c2[4];
+    for (uint k = 0; k < 4; k++)
+    {
+        int2 corner = int2(cell2) + int2(int(k & 1u), int(k >> 1u));
+        uint h = pcg4d(uint4(uint(corner.x), uint(corner.y), seed, 0x9e3779b9u)).x;
+        c2[k] = hash_unit(h);
+    }
+    float fine = lerp(lerp(c2[0], c2[1], f2.x), lerp(c2[2], c2[3], f2.x), f2.y);
+    float spread_n = lerp(val.x, fine, 0.30);
     float decay = smoothstep(0.55, 1.0, rec.lifecycle());
-    return float2(bench.bases.y * lerp(0.75, 1.65, decay) * (2.0 * val.x - 1.0), val.y);
+    return float2(bench.bases.y * lerp(0.75, 1.65, decay) * (2.0 * spread_n - 1.0), val.y);
 }
 
 // The `base_draws` read last, which a point straight above or below it of the same
@@ -1754,12 +1772,15 @@ float4 advected(float3 point, uint count, uint wave, bool use_wave, float voxel,
         return float4(point, 0.0);
     uint steps = uint(bench.advection.w);
     float carry = share * bench.advection.x / float(steps);
-    float3 wind = float3(share * bench.advection_edges.y * saturate(two.gaps.x / bench.advection_edges.z) / float(steps), 0.0, 0.0);
+    float2 along = bench.wind.xy;
+    float3 wind = share * bench.advection_edges.y * saturate(two.gaps.x / bench.advection_edges.z) / float(steps) * float3(along.x, 0.0, along.y);
     float3 across = float3(1.0, float2(1.0 / bench.advection_shape.x));
     float3 at = point;
     for (uint step = 0; step < steps; step++)
     {
-        float3 drifted = (at - float3(bench.sky.z, 0.0, bench.sky.w)) * across.yxx;
+        // The eddies are read and their flow taken with x along the wind.
+        float3 from = at - float3(bench.sky.z, 0.0, bench.sky.w);
+        float3 drifted = float3(along.x * from.x + along.y * from.z, from.y, along.x * from.z - along.y * from.x) * across.yxx;
         float3 flow = 0.0;
         float total = 0.0;
         float gain = 1.0;
@@ -1773,10 +1794,48 @@ float4 advected(float3 point, uint count, uint wave, bool use_wave, float voxel,
             gain *= bench.advection.z;
             cell *= 0.5;
         }
-        at -= carry * across * flow / total + wind;
+        float3 flowed = across * flow / total;
+        at -= carry * float3(along.x * flowed.x - along.y * flowed.z, flowed.y, along.y * flowed.x + along.x * flowed.z) + wind;
     }
     float3 carried = at - point;
     return float4(point + carried * min(1.0, reach / max(length(carried), FLOAT_MIN)), 1.0);
+}
+
+// The extinction per metre at `height` of the cloud `cloud`, whose base starts `spread`
+// above its profile's and whose updraft mixes over `mixing`. Aged / outer-rim parcels
+// lift slightly and soften vertically so the entrained bottom perimeter dissolves softly
+// while the moist central updraft keeps a crisp flat condensation base.
+float cloud_extinction(uint cloud, float height, float spread, float mixing, float local_age, float shred)
+{
+    float4 profile = cloud_profiles[cloud];
+    float metres = bench.origin.w;
+    float decay = smoothstep(0.55, 1.0, cloud_records[cloud].lifecycle());
+    float aged_rim = smoothstep(0.45, 0.96, local_age);
+    float softness = bench.bases.w * lerp(0.85, 2.8, decay) * lerp(1.0, 2.0, aged_rim) * metres;
+    // Gently lift aged main-body rim bases without erasing low-lying sphere-level base wisps/shreds.
+    float rim_lift = 1.2 * bench.bases.w * aged_rim * (1.0 - shred);
+    return cumulus_extinction((height - (profile.x - bench.bases.x + spread + rim_lift)) * metres, mixing * metres, profile, softness);
+}
+
+// The density inside the cloud at `point`, which the pool's spheres `nearest` lie
+// nearest, the nearer `mixed` of the way: its base starts `spread` above its profile's.
+// Where the two are of different clouds their profiles blend as the spheres' parts do,
+// so that clouds that overlap meet without a step where the nearer changes.
+float interior_density(float3 point, float height, uint2 nearest, uint count, float mixed, float mixing, float spread)
+{
+    float age_first = sphere_towers[nearest.x].z;
+    float age_second = count > 1 ? sphere_towers[nearest.y].z : age_first;
+    float local_age = lerp(age_second, age_first, mixed);
+    float shred = lerp(float(sphere_bands[count > 1 ? nearest.y : nearest.x].z == WISP_SCORE_SHRED), float(sphere_bands[nearest.x].z == WISP_SCORE_SHRED), mixed);
+    uint2 clouds = nearest / CLOUD_SPHERES_MAX;
+    float extinction = cloud_extinction(clouds.x, height, spread, mixing, local_age, shred);
+    if (count > 1 && clouds.y != clouds.x && mixed < 1.0)
+    {
+        float other = bench.bases.y != 0.0 ? base_draws(point, clouds.y).x : 0.0;
+        extinction = lerp(cloud_extinction(clouds.y, height, other, mixing, local_age, shred), extinction, mixed);
+    }
+    float local_keep = lerp(1.0, 0.24, smoothstep(0.28, 1.0, local_age));
+    return min(extinction * local_keep / bench.medium.x, 1.0);
 }
 
 // Analytic interior cumulus extinction when a point is already guaranteed `settled`.
@@ -1785,20 +1844,10 @@ float cumulus_settled_density(float3 point, float height, NearestTwo two, uint c
     uint2 nearest = uint2(reaching[two.slots.x], reaching[two.slots.y]);
     float4 first = sphere_parts[nearest.x];
     float4 second = count > 1 ? sphere_parts[nearest.y] : first;
-    uint cloud = nearest.x / CLOUD_SPHERES_MAX;
-    float4 profile = cloud_profiles[cloud];
     float mixed = parts_mixed(two, count);
     float mixing = 1.0 / lerp(1.0 / second.x, 1.0 / first.x, mixed);
-    float spread = bench.bases.y != 0.0 ? bases.at(point, cloud).x : 0.0;
-    float start = profile.x - bench.bases.x + spread;
-    float metres = bench.origin.w;
-    float decay = smoothstep(0.55, 1.0, cloud_records[cloud].lifecycle());
-    float softness = bench.bases.w * lerp(0.85, 2.8, decay) * metres;
-    float age_first = sphere_towers[nearest.x].z;
-    float age_second = count > 1 ? sphere_towers[nearest.y].z : age_first;
-    float local_age = lerp(age_second, age_first, mixed);
-    float local_keep = lerp(1.0, 0.24, smoothstep(0.28, 1.0, local_age));
-    return min(cumulus_extinction((height - start) * metres, mixing * metres, profile, softness) * local_keep / bench.medium.x, 1.0);
+    float spread = bench.bases.y != 0.0 ? bases.at(point, nearest.x / CLOUD_SPHERES_MAX).x : 0.0;
+    return interior_density(point, height, nearest, count, mixed, mixing, spread);
 }
 
 // The density at `point` of a cumulus sky's clouds, of the `count` candidate spheres
@@ -1840,8 +1889,13 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
     float4 nearer = reached_sphere(two.slots.x);
     float4 farther = reached_sphere(two.slots.y);
     float down = lerp(saturate((farther.y - point.y) / max(distance(point, farther.xyz), FLOAT_MIN)), saturate((nearer.y - point.y) / max(distance(point, nearer.xyz), FLOAT_MIN)), weight);
+    float shred = lerp(float(sphere_bands[count > 1 ? nearest.y : nearest.x].z == WISP_SCORE_SHRED), float(sphere_bands[nearest.x].z == WISP_SCORE_SHRED), weight);
     float wisped = max(wisp_share(point.y - profile.x, cached_rec.shape.z), two.own_wisp);
-    float pushed = wisps_move() * wisped * (1.0 - pow(down, bench.edges.w));
+    // Keep wisps active around oblique lower-rim flanks and full-strength on base-wisp
+    // plumes/shreds, while smoothing the flat interior underside.
+    float flat_under = smoothstep(0.32, 0.98, down);
+    float under_keep = lerp(1.0 - pow(flat_under, bench.edges.w), 1.0, shred);
+    float pushed = wisps_move() * wisped * under_keep;
     // Exact local wisp_noise bounds BEFORE the displaced-surface loop:
     // `wisp_push` interpolates between `wnoise.x` and `wnoise.y`, so its exact value
     // lies strictly in `[min(wnoise.x, wnoise.y), max(wnoise.x, wnoise.y)] * wisp_amp`.
@@ -1850,17 +1904,12 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
     float2 swing = float2(0.0);
     if (wisp_amp > 0.0)
     {
-        // A shred's wisps are read where a flow carries the place, which bends their
-        // strands; between a shred and another sphere, as far as the shred's share goes.
-        // An eddy a voxel cannot hold carries nothing.
+        // A shred's or base-wisp plume's wisps are carried along curl flow to bend their
+        // strands into fluid filaments; an eddy a voxel cannot hold carries nothing.
         float3 read_at = point;
-        float carry = bench.wisps_fine.z * saturate(bench.wisps_fine.w / voxel - 1.0);
-        if (carry > 0.0)
-        {
-            float shred = lerp(float(sphere_bands[count > 1 ? nearest.y : nearest.x].z == WISP_SCORE_SHRED), float(sphere_bands[nearest.x].z == WISP_SCORE_SHRED), weight);
-            if (shred > 0.0)
-                read_at += shred * carry * curl_flow((point - float3(bench.sky.z, 0.0, bench.sky.w)) / bench.wisps_fine.w, 0);
-        }
+        float carry = 2.2 * bench.wisps_fine.z * saturate(bench.wisps_fine.w / voxel - 1.0);
+        if (carry > 0.0 && shred > 0.0)
+            read_at += shred * carry * curl_flow((point - float3(bench.sky.z, 0.0, bench.sky.w)) / bench.wisps_fine.w, 0);
         wnoise = wisps_noise(read_at, voxel);
         swing = wisp_amp * float2(min(wnoise.x, wnoise.y), max(wnoise.x, wnoise.y));
     }
@@ -1882,7 +1931,6 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
         drawn = bases.at(point, cloud);
         have_drawn = true;
     }
-    float start = profile.x - bench.bases.x + drawn.x;
     float2 distances = FLOAT_MAX;
     bool settled = false;
     WispShift wisps = { ~0u, 0.0, 0.0 };
@@ -1951,14 +1999,7 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
     // No surface read near enough to give any density.
     if (!settled && distances.x == FLOAT_MAX)
         return 0.0;
-    float metres = bench.origin.w;
-    float decay = smoothstep(0.55, 1.0, cached_rec.lifecycle());
-    float softness = bench.bases.w * lerp(0.85, 2.8, decay) * metres;
-    float age_first = sphere_towers[nearest.x].z;
-    float age_second = count > 1 ? sphere_towers[nearest.y].z : age_first;
-    float local_age = lerp(age_second, age_first, mixed);
-    float local_keep = lerp(1.0, 0.24, smoothstep(0.28, 1.0, local_age));
-    float extinction = min(cumulus_extinction((height - start) * metres, mixing * metres, profile, softness) * local_keep / bench.medium.x, 1.0);
+    float extinction = interior_density(point, height, nearest, count, mixed, mixing, drawn.x);
     if (settled)
         return extinction;
     float edge = smooth_min(distances.x, distances.y, width).x;
