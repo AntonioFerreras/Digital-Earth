@@ -189,6 +189,10 @@ pub const Sky = struct {
     reach: f32,
     /// How far the wind has carried the sky along x and z.
     drift: [2]f32,
+    /// Living convective evolution clock in seconds (0 when wind is paused).
+    evolve_s: f32 = 0,
+    /// Use the previous multi-headed terraced canopy & meandering column shaping.
+    canopy: bool = false,
     /// The scales of billows on every cloud.
     billows: u32,
     /// SpherePoolUniforms' `far`, but for its unused last, its `cover` and its `sizes`.
@@ -213,11 +217,12 @@ pub fn placeSky(spheres: *Spheres, sky: Sky) void {
     spheres.shared.far = .{ sky.far[0], sky.far[1], sky.far[2], 0 };
     spheres.shared.cover = sky.cover;
     spheres.shared.sizes = sky.sizes;
-    spheres.shared.drift = .{ sky.drift[0], sky.drift[1], 0, 0 };
+    spheres.shared.drift = .{ sky.drift[0], sky.drift[1], sky.evolve_s, 0 };
     const cumulus = scene.CloudBench.Cumulus;
     const metres_per_unit = scene.CloudBench.origin[3];
     spheres.shared.footprint = .{ cumulus.length_least, 0, cumulus.classes_drawn, cumulus.surface_dimension };
-    for (cumulus.classes, 0..) |class, k| {
+    const classes = if (sky.canopy) cumulus.canopy_classes else cumulus.classes;
+    for (classes, 0..) |class, k| {
         const m = metres_per_unit;
         spheres.shared.classes[3 * k] = .{ @floatCast(class.width_m[0] / m), @floatCast(class.width_m[1] / m), @floatCast(class.depth_m[0] / m), @floatCast(class.depth_m[1] / m) };
         spheres.shared.classes[3 * k + 1] = .{ @floatCast(class.depth_per_width[0]), @floatCast(class.depth_per_width[1]), @floatCast(class.turrets[0]), @floatCast(class.turrets[1]) };

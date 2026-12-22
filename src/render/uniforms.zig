@@ -66,7 +66,8 @@ pub const CloudBenchFlags = packed struct(u32) {
     narrow_pyramid: bool = false,
     view_average: bool = false,
     view_average_cap: bool = false,
-    _pad24: u1 = 0,
+    /// Previous multi-headed terraced canopy & meandering column shaping (`CumulusShaping.canopy`).
+    cumulus_canopy: bool = false,
     /// Read by the host alone: the approximation's rays and noise change every frame.
     jitter: bool = false,
     /// Read by the host alone: a sky's clouds grow their spheres in

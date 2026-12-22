@@ -425,7 +425,8 @@ const ShapeKey = struct {
         const flags: uniforms.CloudBenchFlags = @bitCast(b.options[2]);
         const shape_flags: u32 = (@as(u32, @intFromBool(flags.growth_cap)) << 0) |
             (@as(u32, @intFromBool(flags.sky_clusters)) << 1) |
-            (@as(u32, @intFromBool(flags.sky_cold_pools)) << 2);
+            (@as(u32, @intFromBool(flags.sky_cold_pools)) << 2) |
+            (@as(u32, @intFromBool(flags.cumulus_canopy)) << 3);
         return .{
             .clouds = clouds,
             .sky_layout = b.sky[0..2].*,
@@ -902,6 +903,7 @@ pub fn record(
         mode.approximation_key = approximation_key;
     }
 
+    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     const sky = frame.cloud_bench.sky;
     if (sky[0] > 0 and clouds.count > 0) {
         // The sky's clouds are as high, as large and as billowy as the first named.
@@ -914,6 +916,8 @@ pub fn record(
             .scale = first.place[3],
             .reach = frame.cloud_bench.sky_far[3],
             .drift = .{ sky[2], sky[3] },
+            .evolve_s = frame.cloud_evolve_s,
+            .canopy = flags.cumulus_canopy,
             .billows = first.seed[2],
             .far = frame.cloud_bench.sky_far[0..3].*,
             .cover = frame.cloud_bench.sky_cover,
@@ -938,7 +942,6 @@ pub fn record(
         .depth_size = frame.cloud_bench.billow_depth[2],
         .depth_falloff = frame.cloud_bench.billow_depth[3],
     });
-    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     const half_height = frame.uniforms.camera_forward[3];
     const seen: ?BrickMap.View = if (flags.view_cascades) .{
         .forward = frame.uniforms.camera_forward[0..3].*,

@@ -156,6 +156,7 @@ pub const Frame = struct {
     cloud_upscaling: scene.CloudBench.Upscaling = .{},
     cloud_bricks_budget: u32 = 8192,
     cloud_wind_active: bool = false,
+    cloud_evolve_s: f32 = 0,
     /// How far the camera moved since the previous frame, metres, taken from its f64
     /// positions.
     camera_step: [3]f32 = @splat(0),
@@ -389,6 +390,7 @@ pub fn renderSignaled(renderer: *Renderer, view: View, tone: Post.Tone, fence_si
         .cloud_upscaling = renderer.cloud_bench.upscaling,
         .cloud_bricks_budget = renderer.cloud_bench.bricks_budget,
         .cloud_wind_active = renderer.cloud_bench.sky_wind_m_s != 0,
+        .cloud_evolve_s = if (renderer.cloud_bench.sky_wind_m_s != 0 and renderer.cloud_bench.cumulus_shaping == .mounds) @floatCast(renderer.cloud_bench.sky_time_s) else 0,
         .camera_step = if (renderer.previous_position) |previous| @as(@Vector(3, f32), @floatCast(view.position - previous)) else @splat(0),
         .exposure = @floatCast(tone.exposure),
         .accum = renderer.accum,

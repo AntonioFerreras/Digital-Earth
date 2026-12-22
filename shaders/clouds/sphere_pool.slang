@@ -28,6 +28,29 @@ public StructuredBuffer<float4> cloud_boxes;
 // evaluated once during cloud growth.
 public StructuredBuffer<float4> sphere_bands;
 public static const float WISP_SCORE_SHRED = -2.0;
+// In a standalone fractus patch each slot is a tapered ribbon segment.
+// cloud_spheres is its midpoint and a proxy radius for sphere lighting;
+// bands.xy still bound it. parts.xyz is the half segment and towers.xyz
+// the unit width axis. -parts.w packs extinction and 1 + core strength.
+// bands.w and towers.w pack width and thickness at both ends respectively.
+// Each pair uses two half floats. All lengths are in bench units.
+public static const float WISP_SCORE_RIBBON = -3.0;
+public static const float RIBBON_SKIRT = 1.28;
+
+public float ribbon_warp()
+{
+    return min(1.36 * bench.wisps_fine.z, 0.36 * bench.cumulus_fractus.z);
+}
+
+public float pack_ribbon_pair(float2 r)
+{
+    return asfloat(f32tof16(r.x) | (f32tof16(r.y) << 16));
+}
+
+public float2 unpack_ribbon_pair(float r)
+{
+    return float2(f16tof32(asuint(r) & 65535u), f16tof32(asuint(r) >> 16));
+}
 // Per sphere of a cumulus sky (modes/cloud_spheres.slang's `cumulus`), bench units:
 // x the length over which its updraft mixes in dry air; y how far it blends with its
 // neighbours, none for a tower's; z the unit its billows or wisps are read in, as the recipe's are in a
@@ -107,7 +130,10 @@ public float wisps_move()
 public float wisp_share(float above, float depth)
 {
     float height = bench.wisps.z * depth;
-    return height > 0.0 ? pow(saturate(1.0 - above / height), bench.wisps.w) : 0.0;
+    float base_w = height > 0.0 ? pow(saturate(1.0 - above / height), bench.wisps.w) : 0.0;
+    if ((bench.options.z & CLOUD_BENCH_CUMULUS_CANOPY) == 0)
+        base_w *= lerp(0.22, 0.72, saturate(depth / 95.0));
+    return base_w;
 }
 
 // What a cumulus sky's wisps' noise is scaled by at most where it pushes the edge of
@@ -117,7 +143,7 @@ public float wisp_share(float above, float depth)
 public float sphere_wisps_move(uint index, float4 part)
 {
     float depth = wisps_move();
-    if (depth <= 0.0)
+    if (depth <= 0.0 || part.w < 0.0)
         return 0.0;
     float4 sphere = cloud_spheres[index];
     uint cloud = index / CLOUD_SPHERES_MAX;

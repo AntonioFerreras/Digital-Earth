@@ -20,6 +20,7 @@ const named = [_][2][]const u8{
     .{ "sky_size_max", "largest cloud size" },
     .{ "sky_size_power", "small cloud bias" },
     .{ "sky_shapes", "cloud type" },
+    .{ "cumulus_shaping", "cumulus shaping" },
     .{ "sky_cumulus_tile_m", "cloud spacing (m)" },
     .{ "sky_clusters", "gather into clusters" },
     .{ "sky_cold_pools", "cold pool clearings and arcs" },

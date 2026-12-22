@@ -166,7 +166,7 @@ pub const CloudBench = struct {
     /// A cumulus sky's tiles in place of `sky_tile_m`: as wide as the widest
     /// mediocris, so that clouds cover a fair-weather sky's share of it and the
     /// largest neighbours touch. A sky that draws congestus, 5 km wide, wants wider.
-    sky_cumulus_tile_m: f64 = 1400,
+    sky_cumulus_tile_m: f64 = 2000,
     /// The wind at the clouds' bases, which carries the sky's clouds: its speed, the
     /// way it blows, counter-clockwise from +x seen from above, and how long it has
     /// blown. The layer under the bases is mixed, so its wind is the same at every
@@ -182,7 +182,7 @@ pub const CloudBench = struct {
     /// in it, so that a cloud leans that way, the more the higher and the older.
     /// Fair-weather cumulus stands in about 2; large-eddy studies reach 9
     /// (`Cumulus.shear_dilution`).
-    sky_shear_m_s_km: f64 = 2,
+    sky_shear_m_s_km: f64 = 0,
     sky_shear_direction_degrees: f64 = 0,
     /// How far a cumulus sky's clouds gather into streets along the wind, as the
     /// rolls of a windy boundary layer line them up: none for none, 1 for rows with
@@ -213,16 +213,20 @@ pub const CloudBench = struct {
     /// simulation. A cloud's far distances are as many times farther as it is large.
     sky_size_min: f64 = 0.5,
     sky_size_max: f64 = 4,
-    sky_size_power: f64 = 1.7,
+    sky_size_power: f64 = 1.35,
     /// Whether the sky's clouds are all the recipe's own two rows and one tower, or
     /// each by its seed has its own rows and towers, taller the larger it is; or
     /// whether each is a cumulus of a base and up to two towers (`Cumulus`), whose
     /// density grows from its base as a rising parcel's liquid water does.
     sky_shapes: SkyShapes = .varied,
+    /// Cumulus shaping generator when `sky_shapes == .cumulus`: `mounds` uses the
+    /// overhauled terraced convective mound engine; `canopy` uses the previous
+    /// multi-headed terraced canopy and meandering column method.
+    cumulus_shaping: CumulusShaping = .mounds,
     /// A cumulus's spheres blend as metaballs over this share of its base spheres'
     /// mean radius, and its towers' billows bulge out by this share of their reach
     /// more than they cut in.
-    sky_smoothing: f64 = 0.5,
+    sky_smoothing: f64 = 0,
     sky_billow_lean: f64 = 0.5,
     /// What the billows' noise is: this share of it rounded cells, a ball's profile
     /// about each of a lattice's points with a crease where two meet, and the rest
@@ -330,11 +334,11 @@ pub const CloudBench = struct {
     cumulus_base_spheres: f64 = 0.3,
     cumulus_lobe_spheres: f64 = 0.15,
     /// How deep a cumulus grows, of the depth its class draws for its width.
-    cumulus_depth: f64 = 0.6,
+    cumulus_depth: f64 = 0.95,
     /// How far over the cumulus's bases the inversion lies that stops them: one that
     /// would grow deeper stands this deep and what its updraft overshoots by, so the
     /// widest clouds of a sky top out near one level.
-    cumulus_layer_depth_m: f64 = 1000,
+    cumulus_layer_depth_m: f64 = 1600,
     /// What keeps the cumulus of a sky from one shape. Their proportions: a base's
     /// length is up to this many of its widths, and a class's shallowest clouds are
     /// this share shallower than its depth per width and least depth have them. And
@@ -358,7 +362,7 @@ pub const CloudBench = struct {
     cumulus_thermal_stretch: f64 = 0.5,
     cumulus_thermal_evenness: f64 = 0,
     cumulus_length_most: f64 = 3,
-    cumulus_depth_spread: f64 = 0.55,
+    cumulus_depth_spread: f64 = 0.3,
     cumulus_thermals_most: f64 = 5,
     cumulus_thermal_spacing_least: f64 = 0.3,
     cumulus_thermal_spacing_most: f64 = 0.6,
@@ -369,6 +373,9 @@ pub const CloudBench = struct {
     /// its pulses rise as high at the rim as at the core, a flat top over steep
     /// flanks; one is a paraboloid.
     cumulus_dome_peak: f64 = 0.64,
+    /// Chance of a separate fractus patch in a moist, unoccupied mound tile.
+    /// Zero leaves just the shreds attached to or shed by existing clouds.
+    cumulus_fractus_patch_chance: f64 = 0,
     /// A cumulus's fractus, the scraps of cloud about and between cumulus: the widest
     /// cloud of the sky has up to `cumulus_fractus_most` shreds and a narrower one as
     /// many fewer, each a few small spheres at the level where the air condenses,
@@ -426,8 +433,8 @@ pub const CloudBench = struct {
     /// each updraft condenses at its own height, and the starts blend over
     /// `cumulus_base_blend` of the spheres' radii across.
     cumulus_profile_drop_m: f64 = 0,
-    cumulus_base_spread_m: f64 = 0,
-    cumulus_base_blend: f64 = 1,
+    cumulus_base_spread_m: f64 = 93.751,
+    cumulus_base_blend: f64 = 0.5298,
     /// How far the condensation levels of the rising parcels about a point spread, as
     /// a logistic distribution's scale, none for a base as sharp as the adiabatic
     /// profile's: a cloud's density is their mean extinction, so that its base rises
@@ -435,7 +442,7 @@ pub const CloudBench = struct {
     /// tenths of a g/kg and of a kelvin under a warm base spread the levels some 40
     /// to 65 m, at 125 m per kelvin of dew point depression, whose logistic scale is
     /// √3/π of that; the least of it reads best.
-    cumulus_base_softness_m: f64 = 22,
+    cumulus_base_softness_m: f64 = 14.708,
     /// How a cumulus's density fades about its billowed surface, over the fade's
     /// width, a base sphere's its fringe and a tower's a voxel: `centred` from its
     /// profile's half a fade in to none half a fade out, so that every trough thins
@@ -454,7 +461,7 @@ pub const CloudBench = struct {
     /// growing and have no age; the rest draw one up to `cumulus_tower_age_max`, spent,
     /// and thin from their foot up to a height that rises with it, less the higher, so
     /// that a young tower's top stays crisp and an old one's whole height fades.
-    cumulus_edge_thinning_m: f64 = 0,
+    cumulus_edge_thinning_m: f64 = 156.25,
     cumulus_tower_age_max: f64 = 1,
     cumulus_tower_growing_share: f64 = 0.5,
     /// How far a cumulus's wisps push its edge in and out all told, none for no wisps:
@@ -464,10 +471,10 @@ pub const CloudBench = struct {
     /// repeats every `cumulus_wisp_period_m`. They fade where the cloud's edge faces
     /// down, by how far it does raised to `cumulus_wisp_underside_power`, so that the
     /// underside stays smooth and the flanks fray.
-    cumulus_wisp_depth_m: f64 = 360,
+    cumulus_wisp_depth_m: f64 = 489.583,
     cumulus_wisp_height: f64 = 1,
-    cumulus_wisp_falloff: f64 = 1,
-    cumulus_wisp_period_m: f64 = 1000,
+    cumulus_wisp_falloff: f64 = 1.014,
+    cumulus_wisp_period_m: f64 = 1488,
     /// `cumulus_wisp_fine` of the wisps' noise is its high frequency read again at
     /// `cumulus_wisp_fine_period_m`, so that the edge frays finer than the period's
     /// noise goes while its large shapes stay; none leaves the period's noise alone.
@@ -528,9 +535,12 @@ pub const CloudBench = struct {
     /// two the count falls evenly with the distance, its last sphere shrunk by what
     /// part of a sphere the count leaves over, so that none comes or goes at once. With
     /// `sky_far_spheres` at its most every cloud grows them all.
-    sky_near_m: f64 = 10000,
-    sky_far_m: f64 = 30000,
-    sky_far_spheres: u32 = 384,
+    sky_near_m: f64 = 5000,
+    sky_far_m: f64 = 15000,
+    sky_far_spheres: u32 = 256,
+    /// Disables all cloud noise (billows, wisps, erosion, advection, and base height noise)
+    /// without clearing individual sliders.
+    disable_noise: bool = false,
     /// Draws the step phase from a blue noise tile over the screen, so that a frame's
     /// noise carries no low frequencies, instead of the hash.
     blue_noise: bool = true,
@@ -685,6 +695,7 @@ pub const CloudBench = struct {
     /// How many frames take turns at a job, a power of two.
     pub const Rounds = enum(u3) { @"1", @"2", @"4", @"8", @"16" };
     pub const SkyShapes = enum(u8) { recipe, varied, cumulus };
+    pub const CumulusShaping = enum(u8) { mounds, canopy };
     pub const CumulusDensityFade = enum(u8) { centred, whole_inside, outside };
     pub const CumulusFringe = enum(u8) { recipe, sphere };
 
@@ -710,6 +721,11 @@ pub const CloudBench = struct {
         /// over its upper half that stand on columns. "About as deep" is taken within
         /// a quarter either way.
         pub const classes = [3]Class{
+            .{ .width_m = .{ 180, 1400 }, .depth_m = .{ 130, 520 }, .depth_per_width = .{ 0.22, 0.52 }, .turrets = .{ 0, 0 }, .turret_width_m = .{ 0, 0 }, .protrusion_per_width = .{ 0, 0 } },
+            .{ .width_m = .{ 600, 3200 }, .depth_m = .{ 400, 1950 }, .depth_per_width = .{ 0.36, 1.05 }, .turrets = .{ 0, 0 }, .turret_width_m = .{ 0, 0 }, .protrusion_per_width = .{ 0, 0 } },
+            .{ .width_m = .{ 1000, 5000 }, .depth_m = .{ 2000, 6000 }, .depth_per_width = .{ 1, 3 }, .turrets = .{ 3, 10 }, .turret_width_m = .{ 300, 1500 }, .protrusion_per_width = .{ 1, 2.5 } },
+        };
+        pub const canopy_classes = [3]Class{
             .{ .width_m = .{ 150, 1500 }, .depth_m = .{ 50, 700 }, .depth_per_width = .{ 0, 1 }, .turrets = .{ 0, 0 }, .turret_width_m = .{ 0, 0 }, .protrusion_per_width = .{ 0, 0 } },
             .{ .width_m = .{ 500, 4000 }, .depth_m = .{ 450, 2000 }, .depth_per_width = .{ 0.45, 1.15 }, .turrets = .{ 0, 0 }, .turret_width_m = .{ 0, 0 }, .protrusion_per_width = .{ 0, 0 } },
             .{ .width_m = .{ 1000, 5000 }, .depth_m = .{ 2000, 6000 }, .depth_per_width = .{ 1, 3 }, .turrets = .{ 3, 10 }, .turret_width_m = .{ 300, 1500 }, .protrusion_per_width = .{ 1, 2.5 } },
@@ -860,12 +876,17 @@ pub const CloudBench = struct {
     /// How many tiles of the sky a cloud's spheres may lie from its own: a cumulus's
     /// by half its widest class's longest base, its fractus's reach and a shred's
     /// length past it.
+    pub fn cumulusClasses(bench: CloudBench) [3]Cumulus.Class {
+        return if (bench.cumulus_shaping == .canopy) Cumulus.canopy_classes else Cumulus.classes;
+    }
+
     pub fn skyReachTiles(bench: CloudBench) f64 {
         if (bench.sky_shapes != .cumulus) return 1;
-        const widest = Cumulus.classes[Cumulus.classes_drawn - 1].width_m[1];
+        const classes = bench.cumulusClasses();
+        const widest = classes[Cumulus.classes_drawn - 1].width_m[1];
         const shred = 2 * shred_spheres * bench.cumulus_fractus_radius_m * @max(bench.cumulus_fractus_stretch, 1);
         // Shear leans a cloud no farther than it is deep.
-        const leaned = if (bench.sky_shear_m_s_km != 0) bench.cumulus_depth * Cumulus.classes[Cumulus.classes_drawn - 1].depth_m[1] else 0;
+        const leaned = if (bench.sky_shear_m_s_km != 0) bench.cumulus_depth * classes[Cumulus.classes_drawn - 1].depth_m[1] else 0;
         return @ceil((0.5 * widest * @max(bench.cumulus_length_most, Cumulus.length_least) + shred + leaned) / bench.skyTileM() + bench.cumulus_fractus_reach + 0.6);
     }
 
@@ -885,7 +906,7 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool, image: [2]u32) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .spheres_rounds_log2 = @backingInt(bench.spheres_rounds), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .view_average_cap = bench.view_network_average_cap, .jitter = bench.jitter, .sky_clusters = bench.sky_clusters, .sky_cold_pools = bench.sky_cold_pools, .spatial_sky = bench.spatial_sky_light };
+        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .spheres_rounds_log2 = @backingInt(bench.spheres_rounds), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .view_average_cap = bench.view_network_average_cap, .cumulus_canopy = bench.cumulus_shaping == .canopy, .jitter = bench.jitter, .sky_clusters = bench.sky_clusters, .sky_cold_pools = bench.sky_cold_pools, .spatial_sky = bench.spatial_sky_light };
         const wind_turn = std.math.degreesToRadians(bench.sky_wind_direction_degrees);
         const wind_way = [2]f64{ @cos(wind_turn), @sin(wind_turn) };
         const drift = bench.sky_wind_m_s * bench.sky_time_s / metres_per_unit;
@@ -911,9 +932,9 @@ pub const CloudBench = struct {
             // Bricks out of the camera's view are filled with every scale of billows, as those in it.
             .detail = .{ uniforms.billow_scales, @backingInt(bench.light_network_node_reads), @backingInt(bench.light_network_walk_sun), @min(bench.view_network_points, view_network_points_max) },
             .sky_shape = .{ @floatCast(bench.sky_smoothing), @floatCast(bench.sky_billow_lean), @floatCast(bench.cumulus_billow_size), @floatCast(bench.cumulus_dilution_radii) },
-            .wisps = .{ @floatCast(if (bench.cumulus_advection) 0 else bench.cumulus_wisp_depth_m / metres_per_unit), @floatCast(bench.cumulus_wisp_period_m / metres_per_unit), @floatCast(bench.cumulus_wisp_height), @floatCast(bench.cumulus_wisp_falloff) },
+            .wisps = .{ @floatCast(if (bench.disable_noise or bench.cumulus_advection) 0 else bench.cumulus_wisp_depth_m / metres_per_unit), @floatCast(bench.cumulus_wisp_period_m / metres_per_unit), @floatCast(bench.cumulus_wisp_height), @floatCast(bench.cumulus_wisp_falloff) },
             .wisps_fine = .{ @floatCast(bench.cumulus_wisp_fine_period_m / metres_per_unit), @floatCast(bench.cumulus_wisp_fine), @floatCast(bench.cumulus_fractus_warp_m / metres_per_unit), @floatCast(bench.cumulus_fractus_warp_period_m / metres_per_unit) },
-            .bases = .{ @floatCast(bench.cumulus_profile_drop_m / metres_per_unit), @floatCast(bench.cumulus_base_spread_m / metres_per_unit), @floatCast(bench.cumulus_base_blend), @floatCast(bench.cumulus_base_softness_m / metres_per_unit) },
+            .bases = .{ @floatCast(bench.cumulus_profile_drop_m / metres_per_unit), @floatCast(if (bench.disable_noise) 0 else bench.cumulus_base_spread_m / metres_per_unit), @floatCast(bench.cumulus_base_blend), @floatCast(bench.cumulus_base_softness_m / metres_per_unit) },
             .edges = .{ @floatCast(bench.cumulus_edge_thinning_m / metres_per_unit), @floatCast(bench.cumulus_tower_age_max), @floatCast(bench.cumulus_tower_growing_share), @floatCast(bench.cumulus_wisp_underside_power) },
             .cumulus_shape = .{ @floatCast(bench.cumulus_base_height), @floatCast(bench.cumulus_body_height), @floatCast(bench.cumulus_column_width_least), @floatCast(bench.cumulus_turret_width) },
             .cumulus_turrets = .{ @floatCast(bench.cumulus_turret_reach_power), @floatCast(bench.cumulus_turret_widening), @floatCast(bench.cumulus_turret_height_most), @floatCast(bench.cumulus_turret_spread) },
@@ -924,15 +945,15 @@ pub const CloudBench = struct {
             .cumulus_footprints = .{ @floatCast(bench.cumulus_thermal_chaining), @floatCast(bench.cumulus_thermal_stretch), @floatCast(bench.cumulus_thermal_evenness), @floatCast(bench.cumulus_thermal_spacing_least) },
             .cumulus_domes = .{ @floatCast(bench.cumulus_dome_skew), @floatCast(bench.cumulus_dome_peak), @floatCast(bench.cumulus_depth_spread), @floatCast(bench.cumulus_pulse_head) },
             .cumulus_fractus = .{ @floatCast(bench.cumulus_fractus_most), @floatCast(bench.cumulus_fractus_reach * bench.skyTileM() / metres_per_unit), @floatCast(bench.cumulus_fractus_radius_m / metres_per_unit), @floatCast(bench.cumulus_fractus_mixing_m / metres_per_unit) },
-            .advection = .{ @floatCast(if (bench.cumulus_advection) bench.cumulus_advection_m / metres_per_unit else 0), @floatCast(bench.cumulus_advection_eddy_size_m / metres_per_unit), @floatCast(bench.cumulus_advection_roughness), @floatCast(@round(bench.cumulus_advection_steps)) },
-            .advection_edges = .{ @floatCast(bench.cumulus_advection_depth_m / metres_per_unit), @floatCast(bench.cumulus_advection_wind_m / metres_per_unit), @floatCast(bench.cumulus_advection_wind_distance_m / metres_per_unit), @floatCast(@round(bench.cumulus_advection_octaves)) },
-            .advection_shape = .{ @floatCast(bench.cumulus_advection_stretch), 0, 0, 0 },
-            .billow_depth = .{ @floatCast(bench.sky_billow_depth), @floatCast(bench.sky_billow_roughness), @floatCast(bench.sky_billow_depth_size_m / metres_per_unit), @floatCast(bench.sky_billow_depth_falloff) },
+            .advection = .{ @floatCast(if (!bench.disable_noise and bench.cumulus_advection) bench.cumulus_advection_m / metres_per_unit else 0), @floatCast(bench.cumulus_advection_eddy_size_m / metres_per_unit), @floatCast(bench.cumulus_advection_roughness), @floatCast(@round(bench.cumulus_advection_steps)) },
+            .advection_edges = .{ @floatCast(bench.cumulus_advection_depth_m / metres_per_unit), @floatCast(if (bench.disable_noise) 0 else bench.cumulus_advection_wind_m / metres_per_unit), @floatCast(bench.cumulus_advection_wind_distance_m / metres_per_unit), @floatCast(@round(bench.cumulus_advection_octaves)) },
+            .advection_shape = .{ @floatCast(bench.cumulus_advection_stretch), @floatCast(bench.cumulus_fractus_patch_chance), 0, 0 },
+            .billow_depth = .{ @floatCast(if (bench.disable_noise) 0 else bench.sky_billow_depth), @floatCast(bench.sky_billow_roughness), @floatCast(bench.sky_billow_depth_size_m / metres_per_unit), @floatCast(bench.sky_billow_depth_falloff) },
             .billow_shape = .{ @floatCast(bench.sky_billow_valleys), @floatCast(bench.sky_billow_underside), @floatFromInt(@intFromBool(bench.sky_billow_fractal)), @floatCast(bench.sky_billow_distortion) },
-            .erosion = .{ @floatCast(if (bench.cumulus_advection) 0 else bench.cumulus_erosion), @floatCast(bench.cumulus_erosion_period_m / metres_per_unit), @floatCast(bench.cumulus_erosion_fine_period_m / metres_per_unit), @floatCast(bench.cumulus_erosion_fine) },
+            .erosion = .{ @floatCast(if (bench.disable_noise or bench.cumulus_advection) 0 else bench.cumulus_erosion), @floatCast(bench.cumulus_erosion_period_m / metres_per_unit), @floatCast(bench.cumulus_erosion_fine_period_m / metres_per_unit), @floatCast(bench.cumulus_erosion_fine) },
             .cumulus_pulses = .{ @floatCast(bench.cumulus_pulse_heads), @floatCast(bench.cumulus_pulse_taper), @floatCast(bench.cumulus_pulse_wander), 1.0 / (Cumulus.inversion_stability * metres_per_unit) },
             .cumulus_girths = .{ @floatCast(bench.cumulus_pulse_girth), @floatCast(bench.cumulus_pulse_balls), @floatCast(bench.cumulus_pulse_rise), @floatCast(bench.cumulus_depth) },
-            .cumulus_density = .{ @floatFromInt(@backingInt(bench.cumulus_density_fade)), @floatFromInt(@intFromBool(bench.cumulus_fringe == .sphere)), @floatCast(bench.cumulus_wisped_spheres), @floatCast(bench.cumulus_wisped_spheres_max_amount) },
+            .cumulus_density = .{ @floatFromInt(@backingInt(bench.cumulus_density_fade)), @floatFromInt(@intFromBool(bench.cumulus_fringe == .sphere)), @floatCast(if (bench.disable_noise) 0 else bench.cumulus_wisped_spheres), @floatCast(bench.cumulus_wisped_spheres_max_amount) },
             .cumulus_shreds = .{ @floatCast(bench.cumulus_fractus_lift), @floatCast(bench.cumulus_fractus_core), @floatCast(bench.cumulus_fractus_stretch), @floatCast(bench.cumulus_fractus_wisps) },
             .wind = .{ @floatCast(wind_way[0]), @floatCast(wind_way[1]), @floatCast(bench.sky_streets), @floatCast(Cumulus.street_spacing_depths * bench.volumes[0].base_altitude_m / bench.skyTileM()) },
             .shear = .{

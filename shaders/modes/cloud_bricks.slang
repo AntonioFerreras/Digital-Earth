@@ -453,6 +453,33 @@ interface ICellPass
     static void cell(uint head, uint sphere);
 };
 
+float ribbon_carry(float voxel)
+{
+    return ribbon_warp() * saturate(bench.wisps_fine.w / voxel - 1.0);
+}
+
+// Project both elliptical end caps onto the grid axes. Their convex hull
+// bounds every interpolated cross-section, including the rounded joins.
+float4 ribbon_bounds(uint index, float4 band, float filter, out float3 lo, out float3 hi)
+{
+    float3 axis = sphere_parts[index].xyz;
+    float4 side = sphere_towers[index];
+    float2 w = unpack_ribbon_pair(band.w);
+    float2 h = unpack_ribbon_pair(side.w);
+    float3 s = side.xyz * side.xyz;
+    float3 a = RIBBON_SKIRT * sqrt(max(0.0, lerp(h.x * h.x, w.x * w.x, s)));
+    float3 b = RIBBON_SKIRT * sqrt(max(0.0, lerp(h.y * h.y, w.y * w.y, s)));
+    float voxel = 2.0 * filter;
+    float pad = filter + ribbon_carry(voxel);
+    lo = min(-axis - a, axis - b) - pad;
+    hi = max(-axis + a, axis + b) + pad;
+    // Also reject corners of the AABB outside the thin, tilted slab.
+    float3 n = cross(axis, side.xyz);
+    n *= rsqrt(max(dot(n, n), 1e-9));
+    float half_brick = filter * float(BRICK_VOXELS);
+    return float4(n, RIBBON_SKIRT * max(h.x, h.y) + pad + half_brick * dot(abs(n), float3(1.0)));
+}
+
 // Hands `P` the cells that list the pool's sphere `index`: in each cascade those of
 // its level there that it reaches and that are not `left_out`.
 void sphere_cells<P : ICellPass>(uint index)
@@ -475,8 +502,11 @@ void sphere_cells<P : ICellPass>(uint index)
         uint level = list_level(cascade, reach);
         float edge = edge_c * float(1u << level);
         float3 centre = sphere.xyz - bricks.corners[cascade].xyz;
-        int3 low = max(int3(floor((centre - reach) / edge)), 0);
-        int3 high = min(int3(floor((centre + reach) / edge)) + 1, int3(bricks.extent.xyz >> level));
+        float3 box_lo = -reach, box_hi = reach;
+        if (band_data.z == WISP_SCORE_RIBBON && !keep_full_wisps)
+            ribbon_bounds(index, band_data, FADE_HALF * edge_c, box_lo, box_hi);
+        int3 low = max(int3(floor((centre + box_lo) / edge)), 0);
+        int3 high = min(int3(floor((centre + box_hi) / edge)) + 1, int3(bricks.extent.xyz >> level));
         if (any(high <= low))
             continue;
         int3 covered_low;
@@ -575,18 +605,20 @@ struct SphereBox
     float3 centre;
     float outer;
     float inner;
+    float4 slab;
 
-    __init(float4 sphere, float2 band, uint cascade, int3 covered_low, int3 covered_high)
+    __init(float4 sphere, float2 band, float3 box_lo, float3 box_hi, float4 plane, uint cascade, int3 covered_low, int3 covered_high)
     {
         int3 ext = int3(bricks.extent.xyz);
         float edge = brick_edge(cascade);
+        slab = plane;
         outer = sphere_reach(sphere, band, edge);
         // None but cloud lies within `inner` of the sphere's centre.
         inner = sphere.w + band.x - FADE_HALF * edge;
         float3 corner = bricks.corners[cascade].xyz;
         centre = sphere.xyz - corner;
-        low = max(int3(floor((centre - outer) / edge)), 0);
-        int3 high = min(int3(floor((centre + outer) / edge)) + 1, ext);
+        low = max(int3(floor((centre + box_lo) / edge)), 0);
+        int3 high = min(int3(floor((centre + box_hi) / edge)) + 1, ext);
         int4 shift = bricks.shifts[cascade];
         bool idle = !slab_active(cascade) && shift.w == 0 && all(shift.xyz == 0);
         if (slab_active(cascade) && shift.w == 0 && all(shift.xyz == 0))
@@ -615,6 +647,7 @@ struct SphereBox
         box.extent = WaveReadLaneAt(extent, lane);
         box.rows = WaveReadLaneAt(rows, lane);
         box.centre = WaveReadLaneAt(centre, lane);
+        box.slab = WaveReadLaneAt(slab, lane);
         box.outer = WaveReadLaneAt(outer, lane);
         box.inner = WaveReadLaneAt(inner, lane);
         return box;
@@ -634,7 +667,7 @@ struct SphereBox
             // The brick's corners from the sphere's centre.
             float3 from = float3(brick) * edge - centre;
             float3 to = from + edge;
-            if (length(clamp(float3(0.0), from, to)) > outer)
+            if (abs(dot(slab.xyz, from + 0.5 * edge)) > slab.w || length(clamp(float3(0.0), from, to)) > outer)
                 continue;
             // A cumulus's density varies within its spheres, so its bricks all have voxels.
             bool solid = !sky_cumulus() && length(max(abs(from), abs(to))) < inner;
@@ -748,7 +781,12 @@ void sphere_bricks(uint index)
         int3 covered_low;
         int3 covered_high;
         left_out(cascade, covered_low, covered_high);
-        SphereBox box = SphereBox(sphere, band, cascade, covered_low, covered_high);
+        float3 box_hi = sphere_reach(sphere, band, brick_edge(cascade));
+        float3 box_lo = -box_hi;
+        float4 plane = 0.0;
+        if (band_data.z == WISP_SCORE_RIBBON)
+            plane = ribbon_bounds(index, band_data, FADE_HALF * brick_edge(cascade), box_lo, box_hi);
+        SphereBox box = SphereBox(sphere, band, box_lo, box_hi, plane, cascade, covered_low, covered_high);
         if (!active)
             box.rows = 0;
         int2 rows = int2(int(bricks.extent.y), 0);
@@ -1300,6 +1338,13 @@ static const uint REACHING_MAX = 1024;
 // and how many do, though they be more than are kept.
 static groupshared uint reaching[REACHING_MAX];
 static groupshared uint reaching_count;
+// Separate short list so ribbons cannot change a neighbouring mound's
+// density, nearest pair, wisp classification or interior rejection.
+// The largest sky has 96 * 96 * 1024 slots, leaving the high byte
+// for a mask of the 8 brick octants touched (including their far faces).
+static const uint RIBBON_SLOT_MASK = 0x00ffffffu;
+static groupshared uint ribbon_slots[REACHING_MAX];
+static groupshared uint ribbon_count;
 // What every sample reads of the first of those, kept by the group so that a sample's
 // passes over them read no pool: each one's sphere, and its `Reached::reach`.
 static const uint REACHED_KEPT = 256;
@@ -1560,11 +1605,15 @@ float part_displaced(uint index, float4 sphere, Billowed billows, float4 part, f
 Texture3D<float2> wisp_noise;
 static const float WISP_TEXELS = 129.0;
 
+float2 wisps_sample(float3 place)
+{
+    return wisp_noise.SampleLevel(linear_clamp, (frac(place) * (WISP_TEXELS - 1.0) + 0.5) / WISP_TEXELS, 0.0);
+}
+
 // The wisps' noise at `point`, repeating every `period`: it drifts with the clouds.
 float2 wisps_read(float3 point, float period)
 {
-    float3 place = (point - float3(bench.sky.z, 0.0, bench.sky.w)) / period;
-    return wisp_noise.SampleLevel(linear_clamp, (frac(place) * (WISP_TEXELS - 1.0) + 0.5) / WISP_TEXELS, 0.0);
+    return wisps_sample((point - float3(bench.sky.z, 0.0, bench.sky.w)) / period);
 }
 
 // The wisps' noise at `point`, filled into voxels of `voxel`: the period's, and
@@ -1621,6 +1670,106 @@ float eroded(float3 point, float kept, float voxel)
     float2 range = billow_scales.wisps.xy;
     float gone = bench.erosion.x * (noise - range.x) / (range.y - range.x);
     return saturate((kept - gone) / max(1.0 - gone, FLOAT_MIN));
+}
+
+// In drifting cloud space the curl stretches downwind into long, thin
+// strands. A shorter, less stretched pattern breaks them into uneven lengths.
+// Sample once per voxel so adjoining segments share the same strands.
+float ribbon_fringe(float3 at, float voxel, float strength)
+{
+    float period = bench.wisps_fine.x;
+    float fine = wisps_resolved(voxel, period);
+    if (fine <= 0.0)
+        return 0.0;
+    float2 wind = bench.wind.xy;
+    float along = dot(wind, at.xz);
+    float across = dot(float2(-wind.y, wind.x), at.xz);
+    float3 uv = float3(0.085 * along, at.y, 0.26 * across) / period;
+    float3 threads = curl_flow(uv * WISP_HIGH_CELLS, 2);
+    float2 detail = wisps_sample(uv * float3(2.4, 0.85, 1.8));
+    float streak = smoothstep(0.07, 0.64, threads.z + 0.34 * threads.x + 0.82 * detail.y + 1.67 * detail.x);
+    return fine * min(strength * (0.44 + bench.wisps_fine.y), 1.2) * (streak - 0.39);
+}
+
+// Ribbons never enter the mound nearest-two or solid-interior tests. Evaluate
+// the projected ellipse with short rounded ends, fading sub-voxel sections
+// by their projected area. A shared displacement keeps forks joined.
+float ribbon_density(float3 point, uint count, float voxel, uint octant)
+{
+    float strength = bench.cumulus_shreds.w * saturate(wisps_move() / max(bench.cumulus_fractus.z, 1e-5));
+    float3 flow = 0.0;
+    float noise = 0.0;
+    float fringe = 0.0;
+    float body = 1.0;
+    if (strength > 0.0)
+    {
+        float3 drift = float3(bench.sky.z, 0.0, bench.sky.w);
+        float carry = ribbon_carry(voxel);
+        float3 sweep = 0.0;
+        if (carry > 0.0)
+        {
+            float3 q = (point - drift) / bench.wisps_fine.w;
+            flow = curl_flow(q, 0);
+            sweep = flow * carry;
+            float fine = saturate(bench.wisps_fine.w / (2.65 * voxel) - 1.0);
+            if (fine > 0.0)
+                flow += 0.44 * fine * curl_flow(q * 2.65, 1);
+            flow.y *= 0.79;
+            flow *= carry * rsqrt(max(dot(flow, flow), 1.0));
+        }
+        float resolved = wisps_resolved(voxel, bench.wisps.y);
+        if (resolved > 0.0)
+        {
+            float2 n = wisps_read(point + flow, bench.wisps.y);
+            body = 1.0 + clamp(2.8 * n.x + 0.8 * n.y, -0.90, 0.55) * resolved;
+            noise = clamp(strength * (0.79 * n.x + 1.22 * n.y), -0.84, RIBBON_SKIRT - 1.0) * resolved;
+
+            // Bend the strands mostly with the broad curl to keep them continuous.
+            fringe = resolved * ribbon_fringe(point - drift + 0.53 * sweep + 0.13 * flow, voxel, strength);
+        }
+    }
+    float density = 0.0;
+    for (uint k = 0; k < count; k++)
+    {
+        uint entry = ribbon_slots[k];
+        if ((entry & (1u << (24u + octant))) == 0)
+            continue;
+        uint index = entry & RIBBON_SLOT_MASK;
+        float4 axis = sphere_parts[index];
+        float4 side = sphere_towers[index];
+        float3 delta = point + flow - cloud_spheres[index].xyz;
+        float inv_len = rsqrt(max(dot(axis.xyz, axis.xyz), 1e-9));
+        float3 dir = axis.xyz * inv_len;
+        float t = clamp(dot(delta, dir) * inv_len, -1.0, 1.0);
+        float2 w = unpack_ribbon_pair(sphere_bands[index].w);
+        float2 h = unpack_ribbon_pair(side.w);
+        float2 r = lerp(float2(w.x, h.x), float2(w.y, h.y), 0.5 * t + 0.5);
+        // Radius broadening is at most sqrt(0.13) * RIBBON_SKIRT
+        // voxels, within the half-voxel margin used for brick selection.
+        float2 filtered2 = r * r + 0.13 * voxel * voxel;
+        float3 p = delta - t * axis.xyz;
+        float x = dot(p, side.xyz);
+        float y = dot(p, cross(dir, side.xyz));
+        float z = dot(p, dir);
+        float d2 = x * x / filtered2.x + (y * y + z * z) / filtered2.y;
+        float2 profile = unpack_ribbon_pair(-axis.w);
+        // Confine the extra extinction to the thicker knots. Tails and
+        // edges erode fully even when the middle retains a bright core.
+        float core = (profile.y - 1.0) * smoothstep(0.26, 0.92, r.x / max(bench.cumulus_fractus.z, 1e-5))
+            * (1.0 - smoothstep(0.0, 0.53, d2));
+        float radius = sqrt(d2);
+        float depth = 1.0 + noise * (1.0 - 0.45 * core) - radius;
+        float cover = smoothstep(0.0, 0.81, depth);
+        // Follow the deformed surface. Fade inward before the dense body
+        // and taper stray filaments to zero inside the brick bounds.
+        float edge = smoothstep(-0.56, 0.02, depth) * (1.0 - smoothstep(0.06, 0.45, depth));
+        edge *= smoothstep(0.0, 0.18, RIBBON_SKIRT - radius);
+        cover = saturate(cover + 0.84 * edge * fringe);
+        float opacity = r.x * r.y * rsqrt(filtered2.x * filtered2.y);
+        opacity *= smoothstep(0.05, 0.65, min(r.x, r.y) / voxel);
+        density = max(density, profile.x * (1.0 + 2.4 * body * core) * opacity * cover);
+    }
+    return density;
 }
 
 // Smooth O(1) 2D value noise in cloud-recipe XZ space at the base-sphere blend scale:
@@ -2054,6 +2203,7 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
     if (thread == 0)
     {
         reaching_count = 0;
+        ribbon_count = 0;
         wisping_count = 0;
         wisps_share_most = 0;
         brick_max_fade = asuint(voxel);
@@ -2113,9 +2263,31 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
             of_pool = list_spheres_target[listed_first[level] + listed - before];
             float4 sphere = cloud_spheres[of_pool];
             float3 from = low - sphere.xyz;
-            float pushed = CUMULUS ? wisps_move() * asfloat(wisps_share_most) : sphere_wisps_move(of_pool, sphere_parts[of_pool]);
-            float2 band = wisped_band_of(sphere_bands[of_pool], pushed, billow_scales.wisps.xy, wisp_share_val, wisp_thresh, wisp_resolved);
-            hit = length(clamp(float3(0.0), from, from + edge)) <= sphere_reach(sphere, band, edge);
+            float4 data = sphere_bands[of_pool];
+            if (CUMULUS && data.z == WISP_SCORE_RIBBON)
+            {
+                float3 box_lo, box_hi;
+                float4 plane = ribbon_bounds(of_pool, data, 0.5 * voxel, box_lo, box_hi);
+                if (all(from <= box_hi) && all(from + edge >= box_lo) && abs(dot(plane.xyz, from + 0.5 * edge)) <= plane.w)
+                {
+                    uint slot;
+                    InterlockedAdd(ribbon_count, 1u, slot);
+                    if (slot < REACHING_MAX)
+                    {
+                        float3 mid = from + 0.5 * edge;
+                        uint mask = mid.x < box_lo.x ? 0xaa : mid.x > box_hi.x ? 0x55 : 0xff;
+                        mask &= mid.y < box_lo.y ? 0xcc : mid.y > box_hi.y ? 0x33 : 0xff;
+                        mask &= mid.z < box_lo.z ? 0xf0 : mid.z > box_hi.z ? 0x0f : 0xff;
+                        ribbon_slots[slot] = of_pool | (mask << 24);
+                    }
+                }
+            }
+            else
+            {
+                float pushed = CUMULUS ? wisps_move() * asfloat(wisps_share_most) : sphere_wisps_move(of_pool, sphere_parts[of_pool]);
+                float2 band = wisped_band_of(data, pushed, billow_scales.wisps.xy, wisp_share_val, wisp_thresh, wisp_resolved);
+                hit = length(clamp(float3(0.0), from, from + edge)) <= sphere_reach(sphere, band, edge);
+            }
         }
         uint hit_count = WaveActiveCountBits(hit);
         uint hit_prefix = WavePrefixCountBits(hit);
@@ -2312,6 +2484,12 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
                 float4 from = (!c_settled && bench.advection.x > 0.0) ? advected(point, c_count, c_wave_idx, c_wave, voxel, wisp_resolved) : float4(point, 1.0);
                 density = from.w > 0.0 ? cumulus_density(from.xyz, point.y, c_count, c_wave_idx, c_wave, c_settled, c_wisp, voxel, scales_max, wisp_resolved, wisp_share_val, wisp_thresh, bases) : 0.0;
             }
+            if (ribbon_count > 0)
+            {
+                uint octant = WaveGetLaneCount() == 32 ? c_wave_idx :
+                    (sample.x >= 4 ? 1u : 0u) | (sample.y >= 4 ? 2u : 0u) | (sample.z >= 4 ? 4u : 0u);
+                density = max(density, ribbon_density(point, min(ribbon_count, REACHING_MAX), voxel, octant));
+            }
         }
         else
             density = union_density(point, reached, voxel, scales_max);
@@ -2322,8 +2500,8 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
     GroupMemoryBarrierWithGroupSync();
     if (thread == 0)
     {
-        if (reaching_count > REACHING_MAX)
-            InterlockedMax(brick_cursor[2], reaching_count);
+        if (max(reaching_count, ribbon_count) > REACHING_MAX)
+            InterlockedMax(brick_cursor[2], max(reaching_count, ribbon_count));
         brick_detail[slot] = scales_max | faces_given << DETAIL_FACES_SHIFT;
         // `fill_faces` adds the far faces the next bricks give.
         brick_means_target[slot] = asfloat(density_sum);

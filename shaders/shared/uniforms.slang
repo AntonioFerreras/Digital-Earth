@@ -121,6 +121,9 @@ public static const uint CLOUD_BENCH_VIEW_AVERAGE = 1u << 22;
 // Caps `averaged_point`'s sampling ball radius to one cascade brick so thin clouds do not
 // jump across air into neighbouring dense clouds.
 public static const uint CLOUD_BENCH_VIEW_AVERAGE_CAP = 1u << 23;
+// Cumulus shaping mode: 0 = overhauled terraced convective mounds (default),
+// 1 = previous multi-headed terraced canopy & meandering columns.
+public static const uint CLOUD_BENCH_CUMULUS_CANOPY = 1u << 24;
 // Cumulus sky mesoscale organization modes (modes/cloud_spheres.slang's `place_clouds`):
 // Neyman-Scott convective parent clusters, sparse random-radius cold pools, or both.
 public static const uint CLOUD_BENCH_SKY_CLUSTERS = 1u << 29;
@@ -303,7 +306,7 @@ public struct CloudBenchUniforms {
     // units; w the flow's octaves.
     public float4 advection_edges;
     // x how many times as long along the wind as across it the flow's eddies are;
-    // yzw unused.
+    // y: independent fractus patch chance in mound skies. zw: unused.
     public float4 advection_shape;
     // x: how far a billow scale's shift follows the height of the coarser scales'
     // there; y: how far the billows fade on a sphere's underside. `BillowUniforms`'

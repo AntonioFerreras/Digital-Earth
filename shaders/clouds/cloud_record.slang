@@ -23,8 +23,8 @@ public struct CloudRecord
     public float4 turn;
     // x: its seed; y: the spheres it grows at most, the recipe's first, largest ones;
     // z: the scales of billows that displace its surface, none for the plain union;
-    // w: encoded cumulus lifecycle stage (0 = legacy/neutral 0.5, 1..65535 = [0, 1]
-    // from actively growing to mature to decaying/passive).
+    // w: low 16 bits encode cumulus lifecycle (0 = legacy/neutral 0.5, 1..65535 = [0, 1]
+    // from actively growing to mature to decaying/passive). Bit 16 marks a fractus patch.
     public uint4 seed;
     // x: not zero where its rows and towers vary from the recipe's own by its seed;
     // y: how tall it then builds, from 0, a flat cloud, to 1; zw: unused. For a

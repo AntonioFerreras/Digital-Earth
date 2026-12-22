@@ -137,6 +137,7 @@ pub const ranges = struct {
     pub const bench_cumulus_updraft_unevenness: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_dome_skew: Range = .{ .min = 0, .max = 0.9 };
     pub const bench_cumulus_dome_peak: Range = .{ .min = 0, .max = 1 };
+    pub const bench_cumulus_fractus_patch_chance: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_fractus_most: Range = .{ .min = 0, .max = 16 };
     pub const bench_cumulus_fractus_reach: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_fractus_radius_m: Range = .{ .min = 20, .max = 200 };
@@ -549,6 +550,7 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
     fieldSection(panel, bench, loaded, text);
     const cumulus = bench.sky_shapes == .cumulus;
+    _ = c.ImGui_Checkbox("disable all noise", &bench.disable_noise);
     section("billows", bench, loaded, &billows_fields);
     if (cumulus) {
         // A cumulus's spheres: where they stand, then how its density fills them.
@@ -557,7 +559,10 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
         section("pulses", bench, loaded, &pulses_fields);
         section("domes", bench, loaded, &domes_fields);
         section("lobes", bench, loaded, &lobes_fields);
-        section("fractus", bench, loaded, &fractus_fields);
+        if (bench.cumulus_shaping == .mounds)
+            section("fractus", bench, loaded, &mound_fractus_fields)
+        else
+            section("fractus", bench, loaded, &fractus_fields);
         section("density and edges", bench, loaded, &density_edges_fields);
         section("wisps", bench, loaded, &wisps_fields);
         section("erosion", bench, loaded, &erosion_fields);
@@ -733,6 +738,7 @@ const field_fields = [_]Field{
     .{ .name = "sky_size_max", .log = true, .range = "sky_size" },
     .{ .name = "sky_size_power" },
     .{ .name = "sky_shapes" },
+    .{ .name = "cumulus_shaping", .cumulus = true },
     .{ .name = "sky_cumulus_tile_m", .log = true, .cumulus = true },
     .{ .name = "sky_clusters", .cumulus = true },
     .{ .name = "sky_cold_pools", .cumulus = true },
@@ -814,6 +820,8 @@ const fractus_fields = [_]Field{
     .{ .name = "cumulus_fractus_warp_m" },
     .{ .name = "cumulus_fractus_warp_period_m", .log = true },
 };
+
+const mound_fractus_fields = [_]Field{.{ .name = "cumulus_fractus_patch_chance" }} ++ fractus_fields;
 
 const density_edges_fields = [_]Field{
     .{ .name = "cumulus_dilution_radii" },

@@ -1171,7 +1171,7 @@ float3 nearest_colour(float3 point, uint cascade, uint3 brick, bool parts)
         return UNCLASSED_COLOUR;
     if (!parts)
         return CLASS_COLOURS[min(uint(cloud_records[found / CLOUD_SPHERES_MAX].shape.y), 2u)];
-    return sphere_parts[found].w == SPHERE_BASE ? PART_COLOURS[0] : PART_COLOURS[1 + min(uint(sphere_towers[found].w), 3u)];
+    return sphere_parts[found].w != SPHERE_TOWER ? PART_COLOURS[0] : PART_COLOURS[1 + min(uint(sphere_towers[found].w), 3u)];
 }
 
 // A cumulus sky's clouds coloured flat, as the cascades view colours them, by the
