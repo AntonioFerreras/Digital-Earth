@@ -13,6 +13,10 @@ public static const uint CLOUD_SPHERES_MAX = 1024;
 public static const uint RECIPE_SPHERES_MAX = 128;
 public static const uint NO_PARENT = 0xffffffff;
 
+// The low 16 bits of seed.w hold the lifecycle. Include the growth mode
+// in the cached record so a tile switching between mounds and scraps regrows.
+public static const uint FRACTUS_PATCH = 1u << 16;
+
 public struct CloudRecord
 {
     // xyz: where the recipe's origin lies; w: lengths per recipe unit.

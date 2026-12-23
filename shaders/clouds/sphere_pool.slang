@@ -28,10 +28,11 @@ public StructuredBuffer<float4> cloud_boxes;
 // evaluated once during cloud growth.
 public StructuredBuffer<float4> sphere_bands;
 public static const float WISP_SCORE_SHRED = -2.0;
-// In a standalone fractus patch each slot is a tapered ribbon segment.
+// For both fractus and attached wisps each slot is a tapered ribbon segment.
 // cloud_spheres is its midpoint and a proxy radius for sphere lighting;
 // bands.xy still bound it. parts.xyz is the half segment and towers.xyz
-// the unit width axis. -parts.w packs extinction and 1 + core strength.
+// the unit width axis. -parts.w packs half-float extinction in the low
+// bits and either two fractus core weights or 1 + attached core strength.
 // bands.w and towers.w pack width and thickness at both ends respectively.
 // Each pair uses two half floats. All lengths are in bench units.
 public static const float WISP_SCORE_RIBBON = -3.0;
@@ -51,6 +52,23 @@ public float2 unpack_ribbon_pair(float r)
 {
     return float2(f16tof32(asuint(r) & 65535u), f16tof32(asuint(r) >> 16));
 }
+
+// Two 7-bit knot weights leave room to bias the upper word into
+// 0x2000..0x5fff. The packed float stays positive and normal before
+// store_ribbon applies the sign tag, even when both weights are zero.
+public float pack_fractus_profile(float extinction, float2 weights)
+{
+    uint2 ends = uint2(round(saturate(weights) * 127.0));
+    uint code = 0x2000u + (ends.x | (ends.y << 7));
+    return asfloat(f32tof16(extinction) | (code << 16));
+}
+
+public float fractus_core_weight(float profile, float along)
+{
+    uint code = (asuint(profile) >> 16) - 0x2000u;
+    return lerp(float(code & 127u), float(code >> 7), along) / 127.0;
+}
+
 // Per sphere of a cumulus sky (modes/cloud_spheres.slang's `cumulus`), bench units:
 // x the length over which its updraft mixes in dry air; y how far it blends with its
 // neighbours, none for a tower's; z the unit its billows or wisps are read in, as the recipe's are in a

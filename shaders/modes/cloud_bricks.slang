@@ -1345,6 +1345,17 @@ static groupshared uint reaching_count;
 static const uint RIBBON_SLOT_MASK = 0x00ffffffu;
 static groupshared uint ribbon_slots[REACHING_MAX];
 static groupshared uint ribbon_count;
+// Most bricks see only one kind. Only mixed bricks need to check the
+// owning cloud again while evaluating individual segments.
+static const uint RIBBON_ATTACHED = 1u;
+static const uint RIBBON_LOOSE = 2u;
+static groupshared uint ribbon_kinds;
+
+bool loose_ribbon(uint index)
+{
+    return (cloud_records[index / CLOUD_SPHERES_MAX].seed.w & FRACTUS_PATCH) != 0;
+}
+
 // What every sample reads of the first of those, kept by the group so that a sample's
 // passes over them read no pool: each one's sphere, and its `Reached::reach`.
 static const uint REACHED_KEPT = 256;
@@ -1715,6 +1726,43 @@ float2 mound_wisps(float3 point, float3 strands_at, float fine, float base, floa
     return clamp(broad + float2(1.45, 0.55) * strands, billow_scales.wisps.x, billow_scales.wisps.y);
 }
 
+// Roll the broad wisps in the wind/height plane. Fine strands share
+// the eddy centres but turn less, so they can fray across a curled rim.
+static const float FRACTUS_FINE_TURN = 0.22;
+
+float2 roll_offset(float2 arm, float angle)
+{
+    return (cos(angle) - 1.0) * arm + sin(angle) * float2(-arm.y, arm.x);
+}
+
+float3 fractus_flow(float3 p, out float footprint, out float3 fine_air)
+{
+    float2 wind = bench.wind.xy;
+    float3 air = float3(dot(p.xz, wind), p.y, dot(p.xz, float2(-wind.y, wind.x)));
+    float span = max(3.72 * bench.wisps_fine.w, 1e-5);
+    float amount = saturate(22.0 * bench.wisps_fine.z / span);
+    float3 gust = curl_flow(air * float3(0.53, 0.45, 0.38) / span, 6);
+    float3 offset = amount * span * float3(0.28, 0.28, 0.10) * gust;
+    fine_air = air + 0.51 * offset;
+    air += offset;
+
+    // Stagger the rows and bend them across the wind.
+    float2 uv = air.xy / span + float2(0.17, 0.29);
+    uv.x += 0.618 * floor(uv.y);
+    float2 arm = frac(uv) - 0.5;
+    // Both angle and slope vanish at the rim of each roll.
+    float reach = saturate(1.0 - 4.0 * dot(arm, arm));
+    float spin = amount * clamp(3.98 * (0.84 + 0.80 * gust.z), 0.0, 5.2);
+    float turn = spin * reach * reach;
+    fine_air.xy += span * roll_offset(arm, FRACTUS_FINE_TURN * turn);
+    air.xy += span * roll_offset(arm, turn);
+
+    // The radial shear r * abs(d turn / dr) peaks halfway up the falloff.
+    float shear = 4.0 * spin * reach * (1.0 - reach);
+    footprint = 1.0 + 0.43 * shear;
+    return air;
+}
+
 // Ribbons never enter the mound nearest-two or solid-interior tests. Evaluate
 // the projected ellipse with short rounded ends, fading sub-voxel sections
 // by their projected area. A shared displacement keeps forks joined.
@@ -1725,6 +1773,13 @@ float ribbon_density(float3 point, uint count, float voxel, uint octant)
     float noise = 0.0;
     float fringe = 0.0;
     float body = 1.0;
+    float moisture = 0.0;
+    float veil = 0.0;
+    float dry = 0.0;
+    float tear = 0.0;
+    float breakup = 0.0;
+    float filaments = 0.0;
+    float edge_detail = 0.0;
     if (strength > 0.0)
     {
         float3 drift = float3(bench.sky.z, 0.0, bench.sky.w);
@@ -1745,12 +1800,71 @@ float ribbon_density(float3 point, uint count, float voxel, uint octant)
         if (resolved > 0.0)
         {
             float2 n = wisps_read(point + flow, bench.wisps.y);
+            float gain = min(strength * (0.44 + bench.wisps_fine.y), 1.2);
+            // One continuous field across all loose branches. Broad patches
+            // control both water content and how strongly the wind tears
+            // the cloud into thinner streaks. Filter at each field's scale.
+            if ((ribbon_kinds & RIBBON_LOOSE) != 0)
+            {
+                float3 at = point - drift + 0.68 * flow;
+                float cell = 1.74 * bench.cumulus_fractus.z;
+                float patch_weight = saturate(cell / voxel - 1.0);
+                float3 patch = curl_flow(at / max(cell, 1e-5), 4) * patch_weight;
+
+                float footprint;
+                float3 fine_air;
+                float3 air = fractus_flow(point - drift + 0.41 * flow, footprint, fine_air);
+                fine_air += 0.051 * cell * patch;
+                air += 0.033 * cell * patch;
+                float filtered_voxel = voxel * footprint;
+
+                // Short tufts carry the body. Keep the strongest wind stretch
+                // for filaments in the torn patches.
+                float layer_period = 0.74 * bench.wisps.y;
+                float2 layer = wisps_sample(air * float3(0.43, 0.89, 0.58) / layer_period);
+                layer = lerp(n, layer, wisps_resolved(filtered_voxel, layer_period));
+                moisture = 0.62 * patch.x + 1.94 * lerp(n.x, layer.x, 0.55) + 0.24 * layer.y + 0.14 * n.y;
+                breakup = smoothstep(0.0, 2.0, strength) * resolved;
+                tear = smoothstep(-0.08, 0.23, patch.z + 0.36 * n.y);
+
+                // Blend the two paths for intermediate scales. Filter by the
+                // corresponding shear so sharp turns retain small tufts.
+                float fine_voxel = lerp(voxel, filtered_voxel, FRACTUS_FINE_TURN);
+                const float fine_share = 0.29;
+                float period = 0.29 * bench.wisps.y;
+                float3 uv = lerp(air, fine_air, fine_share) * float3(0.46, 0.94, 0.74);
+                float detail_voxel = lerp(filtered_voxel, fine_voxel, fine_share);
+                float2 detail = wisps_sample(uv / period) * wisps_resolved(detail_voxel, period);
+
+                float3 folds = curl_flow(fine_air * float3(0.31, 1.0, 0.69) * (WISP_HIGH_CELLS / bench.wisps_fine.x), 2);
+                filaments = smoothstep(0.025, 0.47, patch.y + 0.45 * patch.z + 0.42 * detail.x)
+                    * (smoothstep(0.13, 0.56, folds.z + 0.35 * folds.x + 0.42 * detail.y) - 0.48)
+                    * 1.03 * gain * wisps_resolved(fine_voxel, bench.wisps_fine.x);
+                edge_detail = lerp(0.10, 1.36, tear) * (0.82 * n.y + 1.61 * detail.x + 1.02 * detail.y)
+                    + 1.56 * filaments;
+
+                // A dry pocket crosses overlapping ribbons, even at their axes.
+                // Stretch across the wind so gaps reach through a tuft. Leave
+                // a little extra moisture between gaps to keep its outline.
+                float3 gap_at = lerp(fine_air, air, 0.18);
+                float3 eddy = curl_flow(gap_at * float3(1.0, 0.72, 0.44) / max(cell, 1e-5), 7);
+                float drying = eddy.x + 0.40 * eddy.z + 0.19 * patch.z - 0.28 * detail.x;
+                dry = patch_weight * smoothstep(-0.07, 0.23, drying);
+                moisture += 0.042 * patch_weight;
+                edge_detail *= 1.0 - 0.44 * dry;
+
+                // Leave a thin, uneven connection through dry pockets.
+                // Share the same variation across intersecting segments.
+                float variation = smoothstep(-0.26, 0.22, moisture + 1.14 * edge_detail);
+                veil = 0.51 * breakup * lerp(0.32, 1.0, variation);
+            }
             body = 1.0 + clamp(2.8 * n.x + 0.8 * n.y, -0.90, 0.55) * resolved;
             noise = clamp(strength * (0.79 * n.x + 1.22 * n.y), -0.84, RIBBON_SKIRT - 1.0) * resolved;
 
             // Bend the strands mostly with the broad curl to keep them continuous.
-            float gain = wisps_resolved(voxel, bench.wisps_fine.x) * min(strength * (0.44 + bench.wisps_fine.y), 1.2);
-            fringe = resolved * wind_filaments(point - drift + 0.53 * sweep + 0.13 * flow, gain, false);
+            if ((ribbon_kinds & RIBBON_ATTACHED) != 0)
+                fringe = resolved * wind_filaments(point - drift + 0.53 * sweep + 0.13 * flow,
+                    gain * wisps_resolved(voxel, bench.wisps_fine.x), false);
         }
     }
     float density = 0.0;
@@ -1777,22 +1891,65 @@ float ribbon_density(float3 point, uint count, float voxel, uint octant)
         float y = dot(p, cross(dir, side.xyz));
         float z = dot(p, dir);
         float d2 = x * x / filtered2.x + (y * y + z * z) / filtered2.y;
-        float2 profile = unpack_ribbon_pair(-axis.w);
-        // Confine the extra extinction to the thicker knots. Tails and
-        // edges erode fully even when the middle retains a bright core.
-        float core = (profile.y - 1.0) * smoothstep(0.26, 0.92, r.x / max(bench.cumulus_fractus.z, 1e-5))
-            * (1.0 - smoothstep(0.0, 0.53, d2));
         float radius = sqrt(d2);
+        bool loose = ribbon_kinds == RIBBON_LOOSE;
+        if (ribbon_kinds == (RIBBON_ATTACHED | RIBBON_LOOSE))
+            loose = loose_ribbon(index);
+        float extinction = f16tof32(asuint(-axis.w) & 65535u);
+        float width = r.x / max(bench.cumulus_fractus.z, 1e-5);
+        float core;
+        if (loose)
+        {
+            // Broad knots away from the anchor should stay translucent.
+            // Keep the narrow connections visible as the core fades.
+            float weight = fractus_core_weight(-axis.w, 0.5 * t + 0.5);
+            core = weight * (1.0 - smoothstep(0.0, 0.94, d2));
+            extinction *= lerp(1.20, lerp(0.36, 0.79, weight), smoothstep(0.24, 1.0, width));
+        }
+        else
+        {
+            float interior = f16tof32(asuint(-axis.w) >> 16) - 1.0;
+            core = interior * smoothstep(0.26, 0.92, width) * (1.0 - smoothstep(0.0, 0.53, d2));
+        }
         float depth = 1.0 + noise * (1.0 - 0.45 * core) - radius;
-        float cover = smoothstep(0.0, 0.81, depth);
+        float fill = 1.0;
+        float threads = fringe;
+        float inner_density = body;
+        if (loose)
+        {
+            // Dry the core before finding the rim so the new inner edges
+            // fray too. The driest pockets can still hold a few strands.
+            float water = moisture + 0.69 * (0.44 - radius) + 0.07 * core;
+            water -= max(0.0, water + 0.48) * dry;
+            float rim = 1.0 - smoothstep(-0.01, 0.30, water);
+            float torn = water + rim * edge_detail;
+            float condensed = smoothstep(-0.042, lerp(0.58, 0.19, tear), torn);
+
+            // Let the underlying moisture support wisps across small gaps.
+            // An isolated peak of edge noise in dry air should stay faint.
+            float sheet = smoothstep(-0.61, 0.06, water);
+            condensed = lerp(condensed, sheet, 0.08) * lerp(0.19, 1.0, sheet);
+            fill = lerp(1.0, condensed * lerp(1.45, 0.8, tear), breakup);
+            float surface = 0.24 + lerp(water, torn, 0.79) + 0.18 * radius;
+            depth = lerp(depth, min(RIBBON_SKIRT - radius, surface), breakup);
+            threads = filaments * (2.0 * breakup);
+            inner_density = lerp(body, 1.0, 0.85 * breakup * (1.0 - rim));
+        }
+        float cover = smoothstep(0.0, loose ? lerp(0.81, 0.31, breakup) : 0.81, depth);
         // Follow the deformed surface. Fade inward before the dense body
         // and taper stray filaments to zero inside the brick bounds.
         float edge = smoothstep(-0.56, 0.02, depth) * (1.0 - smoothstep(0.06, 0.45, depth));
         edge *= smoothstep(0.0, 0.18, RIBBON_SKIRT - radius);
-        cover = saturate(cover + 0.84 * edge * fringe);
+        cover = saturate(cover + 0.84 * edge * threads);
         float opacity = r.x * r.y * rsqrt(filtered2.x * filtered2.y);
         opacity *= smoothstep(0.05, 0.65, min(r.x, r.y) / voxel);
-        density = max(density, profile.x * (1.0 + 2.4 * body * core) * opacity * cover);
+        float boost = (loose ? 1.65 : 2.4) * inner_density * core;
+        // Confine the veil to the ribbon interior. Edges still tear away
+        // completely, and the surviving cloud receives no extra density.
+        float coverage = cover * fill;
+        if (loose)
+            coverage = max(coverage, veil * (1.0 - smoothstep(0.0, 1.04, d2)));
+        density = max(density, extinction * (1.0 + boost) * opacity * coverage);
     }
     return density;
 }
@@ -2257,6 +2414,7 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
     {
         reaching_count = 0;
         ribbon_count = 0;
+        ribbon_kinds = 0;
         wisping_count = 0;
         wisps_share_most = 0;
         brick_max_fade = asuint(voxel);
@@ -2332,6 +2490,7 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
                         mask &= mid.y < box_lo.y ? 0xcc : mid.y > box_hi.y ? 0x33 : 0xff;
                         mask &= mid.z < box_lo.z ? 0xf0 : mid.z > box_hi.z ? 0x0f : 0xff;
                         ribbon_slots[slot] = of_pool | (mask << 24);
+                        InterlockedOr(ribbon_kinds, loose_ribbon(of_pool) ? RIBBON_LOOSE : RIBBON_ATTACHED);
                     }
                 }
             }
