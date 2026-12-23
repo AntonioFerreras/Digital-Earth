@@ -91,6 +91,7 @@ public static const uint CLOUD_BENCH_SPHERE_LIGHT = 1u << 3;
 // The approximation reads the sphere light from the spheres at each of its steps, not
 // from the bricks.
 public static const uint CLOUD_BENCH_SPHERE_LIGHT_DIRECT = 1u << 4;
+public static const uint CLOUD_BENCH_DISTANT_MOUNDS = 1u << 5;
 // The sun's table corrects the sphere light of whole spheres alone, not of cut ones.
 public static const uint CLOUD_BENCH_CUT_SKIPS_TABLE = 1u << 7;
 // A whole sphere's light is read no lower near its surface than the diffusion allows
@@ -378,11 +379,11 @@ public struct SpherePoolUniforms {
     // each; y: the height of their recipes' origins; z: lengths per recipe unit;
     // w: how many tiles a cloud's spheres may lie from its own.
     public float4 sky;
-    // xy: how far the wind has carried the sky along x and z; zw: unused.
+    // xy: wind drift, z: evolution time in seconds, w: distant grid side (0 disables).
     public float4 drift;
     // A cloud of the sky nearer the camera than x, bench units, grows all its spheres,
     // one farther than y grows z at most, and one between a count that falls evenly
-    // with its distance; w: unused.
+    // with its distance; w: distant mound fade radius in bench units.
     public float4 far;
     // Where the sky's clouds lie. x: the share of its tiles that hold a cloud; y: how
     // far that share swings between the middles of the cover's patches and the gaps
@@ -394,7 +395,7 @@ public struct SpherePoolUniforms {
     public float4 sizes;
     // A cumulus sky's clouds, each drawn between the two of a range
     // (scene.zig's `CloudBench.Cumulus`). x: its base's length per width at the least;
-    // y: unused; z: how many of `classes`, the first, it is drawn from; w: its
+    // y: near grid radius in bench units; z: how many of `classes`, the first, it is drawn from; w: its
     // surface's fractal dimension.
     public float4 footprint;
     // Per class, three: widths and depths, bench units; depth per width and turrets;

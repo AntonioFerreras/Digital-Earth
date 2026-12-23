@@ -25,6 +25,7 @@ parts: gpu.Buffer,
 towers: gpu.Buffer,
 profiles: gpu.Buffer,
 grows: gpu.Buffer,
+distant: ?gpu.Buffer = null,
 place_clouds: CloudBench.Kernel,
 grow: CloudBench.Kernel,
 /// The host's records the GPU holds, `shared.counts[0]` of them: the config's
@@ -43,6 +44,9 @@ initialized: bool,
 pub const clouds_max = 96 * 96;
 /// CLOUD_SPHERES_MAX in shaders/clouds/cloud_record.slang.
 pub const cloud_spheres_max = 1024;
+const DistantGrid = scene.CloudBench.DistantGrid;
+/// One header and up to eight lobes per distant tile.
+const distant_stride = 9;
 /// THREAD_ROW there.
 const thread_row = 1 << 16;
 
@@ -76,6 +80,8 @@ pub const Global = enum {
     cloud_profiles,
     cloud_profiles_target,
     cloud_grows_target,
+    distant_mounds,
+    distant_mounds_target,
 };
 pub const Params = std.EnumArray(Global, ?gpu.Kernel.Param);
 
@@ -163,6 +169,7 @@ fn initBuffer(device: gpu.Device, count: u64, comptime Element: type, label: [*:
 pub fn deinit(spheres: Spheres) void {
     spheres.grow.deinit();
     spheres.place_clouds.deinit();
+    if (spheres.distant) |buffer| buffer.deinit();
     spheres.grows.deinit();
     spheres.profiles.deinit();
     spheres.towers.deinit();
@@ -179,6 +186,7 @@ pub fn deinit(spheres: Spheres) void {
 pub const Sky = struct {
     /// The clouds along a side of the square about the camera.
     side: u32,
+    distant: bool,
     seed: u32,
     /// The edge of a cloud's tile, the height of the clouds' recipes' origins and the
     /// lengths per recipe unit, in the frame the spheres are in.
@@ -214,13 +222,14 @@ pub fn placeSky(spheres: *Spheres, sky: Sky) void {
     spheres.shared.counts[2] = sky.side;
     spheres.shared.counts[3] = sky.billows;
     spheres.shared.sky = .{ sky.tile, sky.height, sky.scale, sky.reach };
-    spheres.shared.far = .{ sky.far[0], sky.far[1], sky.far[2], 0 };
+    const grid: DistantGrid = if (sky.distant) .init(sky.tile, sky.side) else .{};
+    spheres.shared.far = .{ sky.far[0], sky.far[1], sky.far[2], DistantGrid.radius };
     spheres.shared.cover = sky.cover;
     spheres.shared.sizes = sky.sizes;
-    spheres.shared.drift = .{ sky.drift[0], sky.drift[1], sky.evolve_s, 0 };
+    spheres.shared.drift = .{ sky.drift[0], sky.drift[1], sky.evolve_s, @floatFromInt(grid.side) };
     const cumulus = scene.CloudBench.Cumulus;
     const metres_per_unit = scene.CloudBench.origin[3];
-    spheres.shared.footprint = .{ cumulus.length_least, 0, cumulus.classes_drawn, cumulus.surface_dimension };
+    spheres.shared.footprint = .{ cumulus.length_least, grid.near_radius, cumulus.classes_drawn, cumulus.surface_dimension };
     const classes = if (sky.canopy) cumulus.canopy_classes else cumulus.classes;
     for (classes, 0..) |class, k| {
         const m = metres_per_unit;
@@ -239,6 +248,8 @@ pub fn place(spheres: *Spheres, device: gpu.Device, records: []const Record) gpu
     // A sky's records overwrote the host's.
     const held = if (spheres.shared.counts[2] == 0) spheres.placed[0..spheres.shared.counts[0]] else spheres.placed[0..0];
     spheres.shared.counts[2] = 0;
+    spheres.shared.drift[3] = 0;
+    spheres.shared.footprint[1] = 0;
     if (held.len > 0 and std.mem.eql(u8, std.mem.sliceAsBytes(held), std.mem.sliceAsBytes(records))) return;
     // Frames in flight may still read what the upload replaces.
     try device.waitIdle();
@@ -249,6 +260,26 @@ pub fn place(spheres: *Spheres, device: gpu.Device, records: []const Record) gpu
     }
     @memcpy(spheres.placed[0..records.len], records);
     spheres.shared.counts[0] = @intCast(records.len);
+}
+
+pub fn distantTiles(spheres: *const Spheres) u32 {
+    const side: u32 = @intFromFloat(spheres.shared.drift[3]);
+    return side * side;
+}
+
+/// Grow geometrically so dragging the slider rarely waits on frames in flight.
+fn reserveDistant(spheres: *Spheres, device: gpu.Device, tiles: u32) gpu.Error!void {
+    const held = if (spheres.distant) |buffer| buffer.size / (distant_stride * @sizeOf([4]f32)) else 0;
+    if (tiles <= held) return;
+    // Widen before multiplying by the stride. @min infers only u18 here.
+    const capacity: u64 = @min(DistantGrid.max_side * DistantGrid.max_side, @max(tiles, 2 * held));
+    const buffer = try initBuffer(device, capacity * distant_stride, [4]f32, "distant mounds");
+    errdefer buffer.deinit();
+    if (spheres.distant) |old| {
+        try device.waitIdle();
+        old.deinit();
+    }
+    spheres.distant = buffer;
 }
 
 /// The pool's places that the clouds' blocks span, a kernel's threads over them.
@@ -283,7 +314,11 @@ pub fn make(spheres: *Spheres, run: CloudBench.Run, rounds: u32, budget: u32) gp
     spheres.frames +%= 1;
     spheres.initialized = true;
     if (spheres.shared.counts[2] > 0) {
-        try run.dispatch(spheres.place_clouds, spheres.place_clouds.groups(.{ clouds, 1, 1 }));
+        const tiles = spheres.distantTiles();
+        try spheres.reserveDistant(run.shared.device, tiles);
+        // The distant grid is only sampled during voxel fill.
+        const extra = if (cold or run.mode.bricks.any_made) tiles else 0;
+        try run.dispatch(spheres.place_clouds, spheres.place_clouds.groups(.{ clouds + extra, 1, 1 }));
         try run.lap("spheres: place");
     }
     // A group of threads to a cloud.
@@ -305,5 +340,6 @@ pub fn resource(spheres: *const Spheres, global: Global) gpu.CommandList.Binding
         .sphere_towers, .sphere_towers_target => .{ .buffer = spheres.towers },
         .cloud_profiles, .cloud_profiles_target => .{ .buffer = spheres.profiles },
         .cloud_grows_target => .{ .buffer = spheres.grows },
+        .distant_mounds, .distant_mounds_target => .{ .buffer = spheres.distant orelse spheres.spheres },
     };
 }

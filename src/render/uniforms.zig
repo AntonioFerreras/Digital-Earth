@@ -47,7 +47,7 @@ pub const CloudBenchFlags = packed struct(u32) {
     blue_noise: bool = false,
     sphere_light: bool = false,
     sphere_light_direct: bool = false,
-    _pad5: u1 = 0,
+    distant_mounds: bool = false,
     /// Read by the host alone: clouds/BrickMap.zig's cascades lie over the view.
     view_cascades: bool = false,
     sphere_light_cut_skips_table: bool = false,

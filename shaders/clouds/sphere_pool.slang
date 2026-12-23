@@ -377,15 +377,36 @@ public int2 sky_tile(float2 xz)
     return int2(floor((xz - pool.drift.xy) / pool.sky.x));
 }
 
-// The pool's block of the cloud of the sky's `tile`: its place on the grid modulo the
-// square's side, which it keeps while it lies in the square about the camera.
-public uint sky_block(int2 tile)
+// Both grids wrap world tiles the same way, including negative coordinates.
+uint wrapped_tile(int2 tile, uint side)
 {
-    uint side = pool.counts.z;
     // Remainders of unsigned values alone: a negative tile's counted from -1 down.
     uint2 from_zero = uint2(select(tile < 0, -1 - tile, tile)) % side;
     uint2 wrapped = select(tile < 0, side - 1 - from_zero, from_zero);
     return wrapped.x + side * wrapped.y;
+}
+
+// A separate, toroidally indexed sky for the horizon. Its stride matches
+// Spheres.zig. The header holds base height, peak density and lobe count.
+// Each lobe stores centre xz, horizontal radius and height above the base.
+public static const uint DISTANT_STRIDE = 9;
+public StructuredBuffer<float4> distant_mounds;
+
+public uint distant_start(int2 tile)
+{
+    return wrapped_tile(tile, uint(pool.drift.w)) * DISTANT_STRIDE;
+}
+
+public float near_radius()
+{
+    return pool.footprint.y;
+}
+
+// The pool's block of the cloud of the sky's `tile`: its place on the grid modulo the
+// square's side, which it keeps while it lies in the square about the camera.
+public uint sky_block(int2 tile)
+{
+    return wrapped_tile(tile, pool.counts.z);
 }
 
 // In xyz the direction out of the cloud through `pos`, as far as the clouds' boxes

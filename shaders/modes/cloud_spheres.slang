@@ -33,6 +33,7 @@ import shared.uniforms;
 import spectral.cie;
 
 RWStructuredBuffer<CloudRecord> cloud_records_target;
+RWStructuredBuffer<float4> distant_mounds_target;
 RWStructuredBuffer<float4> sphere_bands_target;
 RWStructuredBuffer<float4> cloud_spheres_target;
 RWStructuredBuffer<uint> cloud_parents_target;
@@ -584,12 +585,26 @@ static const float MEDIOCRIS_SHRINK = 0.35;
 [numthreads(64, 1, 1)]
 void place_clouds(uint3 thread: SV_DispatchThreadID)
 {
-    uint side = pool.counts.z;
-    if (thread.x >= side * side)
+    // The second grid shares the exact weather, competition, size and
+    // lifecycle draws below, but never enters the full sphere grow queue.
+    // Padding at the end of a near-only dispatch must never touch the
+    // cached distant grid when the near side is not a multiple of eight.
+    uint far_first = (pool.counts.x + 63u) & ~63u;
+    bool distant = thread.x >= far_first;
+    uint side = distant ? uint(pool.drift.w) : pool.counts.z;
+    uint id = distant ? thread.x - far_first : thread.x;
+    if (id >= side * side)
         return;
     float edge = pool.sky.x;
     float2 camera = camera_bench().xz;
-    int2 tile = sky_tile(camera) - int(side / 2) + int2(thread.x % side, thread.x / side);
+    int2 tile = sky_tile(camera) - int(side / 2) + int2(id % side, id / side);
+    if (distant)
+    {
+        distant_mounds_target[distant_start(tile)] = 0.0;
+        float r = length((float2(tile) + 0.5) * edge + pool.drift.xy - camera);
+        if (r < 0.76 * near_radius() - 4.0 * edge || r > (0.5 * float(side) + 1.0) * edge)
+            return;
+    }
     uint block = sky_block(tile);
     float planet = PLANET_RADIUS / bench.origin.w;
     bool cumulus = sky_cumulus();
@@ -652,6 +667,9 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
             }
         }
 
+        // Distant fractus patches are below a voxel at this scale.
+        if (distant && !holds)
+            return;
         float width = self.width;
         // Stage runs from growing (0) through mature (0.5) to passive (1).
         // Large multi-pulse clouds resist horizontal shrinkage, while small
@@ -786,6 +804,14 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
         float droplets = clamp(sky_n * exp(lerp(-0.55, 0.55, hash_unit(water.z))) * lerp(1.0, 0.55, body_stage), pool.droplets.x, pool.droplets.y);
         profile = float4(record.place.y, f0, droplets, lerp(pool.water.z, pool.water.w, hash_unit(water.y)));
     }
+    if (distant)
+    {
+        make_distant_mound(tile, record.place, float2(cos(turn), sin(turn)), hash.w, shape, profile, camera);
+        return;
+    }
+    if (pool.drift.w > 0.0 && distance(at, camera) > near_radius() + 2.0 * edge)
+        holds = false;
+
     // Quantize distance-based sphere LOD to 32-sphere steps with hysteresis against the
     // held cloud record so smooth camera translation does not invalidate hundreds of
     // clouds every frame.
@@ -1481,8 +1507,8 @@ Footprint build_footprint(uint seed, inout float2 extent, bool humilis)
         }
     }
 
-    float2 low = FLOAT_MAX;
-    float2 high = -FLOAT_MAX;
+    float2 centroid = 0.0;
+    float3 moments = 0.0;
     float main_dir = hash_range(h0.w, 0.0, 2.0 * PI);
     uint4 h_br = pcg4d(uint4(1, seed, 1, 0));
     float arm_sign = hash_unit(h_br.x) < 0.5 ? 1.0 : -1.0;
@@ -1584,12 +1610,45 @@ Footprint build_footprint(uint seed, inout float2 extent, bool humilis)
             middle = best_mid;
         }
         fp.thermals[k] = float4(middle, rad.x, rad.y);
-        low = min(low, middle - rad);
-        high = max(high, middle + rad);
+        // Area-weighted moments of the feeder ellipses, including each
+        // ellipse's own variance. A diagonal chain can have square bounds.
+        float weight = shares[k] / total;
+        centroid += weight * middle;
+        moments.xy += weight * (middle * middle + 0.25 * rad * rad);
+        moments.z += weight * middle.x * middle.y;
     }
 
-    // Rotate longest bounding axis to X, then scale UNIFORMLY so thermals never stretch into
-    // smooth aligned ellipses or artificial straight sausages.
+    // The covariance eigenvalues are (trace +/- gap) / 2. Use their
+    // ratio to detect thin clouds regardless of the direction of growth.
+    moments.xy -= centroid * centroid;
+    moments.z -= centroid.x * centroid.y;
+    float2 delta = float2(moments.x - moments.y, 2.0 * moments.z);
+    float gap = length(delta);
+    float trace = moments.x + moments.y;
+    float minor_over_major = sqrt(max(trace - gap, 0.0) / max(trace + gap, 1e-6));
+    // A soft limit per cloud keeps occasional long banks. Leave
+    // footprints already below their limit alone.
+    float bank = hash_unit(pcg4d(uint4(0, seed, 35, 0)).x);
+    float limit = min(bench.cumulus_updrafts.w, 1.08 + 1.20 * bank * bank);
+    float pull = clamp(1.12 * (1.0 - limit * minor_over_major), 0.0, 0.41);
+
+    // Project each centre onto the major axis using the double-angle
+    // identity. Adjust spacing only, leaving each lobe's own shape intact.
+    float2 double_angle = delta / max(gap, 1e-6);
+    float2 low = FLOAT_MAX;
+    float2 high = -FLOAT_MAX;
+    for (uint k = 0; k < fp.count; k++)
+    {
+        float4 th = fp.thermals[k];
+        float2 p = th.xy;
+        float2 along = 0.5 * (p + double_angle.x * float2(p.x, -p.y) + double_angle.y * p.yx);
+        th.xy += pull * (0.58 * (p - along) - along);
+        fp.thermals[k] = th;
+        low = min(low, th.xy - th.zw);
+        high = max(high, th.xy + th.zw);
+    }
+
+    // Normalize the area using the adjusted bounds.
     bool across = high.y - low.y > high.x - low.x;
     float2 middle = across ? 0.5 * (low + high).yx : 0.5 * (low + high);
     float2 spread = across ? 0.5 * (high - low).yx : 0.5 * (high - low);
@@ -1657,6 +1716,33 @@ Footprint build_footprint(uint seed, inout float2 extent, bool humilis)
         }
     }
     return fp;
+}
+
+// Collapse each feeder to one flattened lobe. The footprint and rotation
+// match grow_cumulus, without running pulses, packing, exposure or billows.
+void make_distant_mound(int2 tile, float4 place, float2 turn, uint seed, float4 shape, float4 profile, float2 camera)
+{
+    float radius = min(pool.far.w, 0.5 * pool.drift.w * pool.sky.x);
+    float range = distance(place.xz, camera);
+    float fade = 1.0 - smoothstep(0.82 * radius, radius, range);
+    if (fade <= 0.0 || range < 0.76 * near_radius() - 3.0 * pool.sky.x)
+        return;
+    bool humilis = shape.y == 0.0;
+    float2 extent = RECIPE_HALF_WIDTH * (humilis ? 1.20 : 1.14);
+    Footprint fp = build_footprint(seed, extent, humilis);
+    uint start = distant_start(tile);
+    float dz = shape.z * bench.origin.w;
+    float peak = cumulus_extinction(0.48 * dz, max(0.7 * dz, 1.0), profile, bench.bases.w * bench.origin.w);
+    float density = saturate(peak / bench.medium.x) * 0.58 * fade * fade;
+    distant_mounds_target[start] = float4(place.y, density, float(fp.count), 0.0);
+    for (uint k = 0; k < fp.count; ++k)
+    {
+        float4 th = fp.thermals[k] * place.w;
+        float2 centre = place.xz + float2(dot(turn, th.xy), dot(turn, float2(th.y, -th.x)));
+        float r = sqrt(th.z * th.w) * 1.06;
+        float h = shape.z * lerp(0.32, 0.86, saturate(fp.rises[k] / fp.tallest));
+        distant_mounds_target[start + 1 + k] = float4(centre, r, h);
+    }
 }
 
 // Build an irregular, branching 2D cumulus footprint using stateless hashes.
@@ -4044,10 +4130,7 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     // 1. Build organic branching feeder-root ensemble (4..8 ellipses, preserving D_eq / nom_w ~= 1.0).
     float4 counts = pool.classes[3 * kind + 1];
     float4 turrets = pool.classes[3 * kind + 2];
-    float length_ratio = hash_range(pcg4d(uint4(0, seed, 8, 0)).x, pool.footprint.x, max(bench.cumulus_updrafts.w, pool.footprint.x));
-    float2 extent = RECIPE_HALF_WIDTH * float2(length_ratio, 1.0);
-    // Restore full WMO horizontal footprint spread (compensates smaller medium-scale turrets).
-    extent *= (kind == 0u) ? 1.20 : 1.14;
+    float2 extent = RECIPE_HALF_WIDTH * ((kind == 0u) ? 1.20 : 1.14);
     Footprint fp = build_footprint(seed, extent, kind == 0u);
 
     float area_est = 0.0;
@@ -6373,10 +6456,7 @@ void bubbles_main(uint3 thread: SV_DispatchThreadID, uint local_idx: SV_GroupInd
     }
     uint2 size = frame.frame.yz;
     uint seed = bench.samples.z;
-    float length_ratio = hash_range(pcg4d(uint4(0, seed, 8, 0)).x, pool.footprint.x, max(bench.cumulus_updrafts.w, pool.footprint.x));
-    float2 extent = RECIPE_HALF_WIDTH * float2(length_ratio, 1.0);
-    // Restore full WMO horizontal footprint spread (compensates smaller medium-scale turrets).
-    extent *= 1.12;
+    float2 extent = RECIPE_HALF_WIDTH * 1.12;
     Footprint fp = build_footprint(seed, extent, false);
 
     float area = 0.0;

@@ -223,6 +223,8 @@ pub const CloudBench = struct {
     /// overhauled terraced convective mound engine; `canopy` uses the previous
     /// multi-headed terraced canopy and meandering column method.
     cumulus_shaping: CumulusShaping = .mounds,
+    /// Extend the mound grid with low-detail thermal lobes in the outer cascades.
+    distant_mounds: bool = false,
     /// A cumulus's spheres blend as metaballs over this share of its base spheres'
     /// mean radius, and its towers' billows bulge out by this share of their reach
     /// more than they cut in.
@@ -894,6 +896,26 @@ pub const CloudBench = struct {
         return if (bench.sky_shapes == .cumulus) bench.sky_cumulus_tile_m else bench.sky_tile_m;
     }
 
+    /// Size the cheap horizon grid in world units. The full-detail grid
+    /// keeps its fixed sphere budget and hands off sooner at tighter spacing.
+    pub const DistantGrid = struct {
+        pub const radius = 240_000 / metres_per_unit;
+        // Bound custom presets at the viewer's minimum spacing (1 km).
+        pub const max_side = 480;
+        side: u32 = 0,
+        near_radius: f32 = 0,
+
+        pub fn init(tile: f32, near_side: u32) DistantGrid {
+            // A multiple of eight gives whole 64-thread placement groups.
+            const width: u32 = @intFromFloat(@ceil(@min(max_side, 2 * radius / tile)));
+            return .{
+                .side = std.mem.alignForward(u32, width, 8),
+                // Finish the handoff before the outer fade even for sparse skies.
+                .near_radius = @min(0.5 * @as(f32, @floatFromInt(near_side)) * tile, 0.8 * radius),
+            };
+        }
+    };
+
     /// Metres per bench unit.
     pub const metres_per_unit = 10;
     /// PLANET_RADIUS in common/constants.slang.
@@ -906,7 +928,8 @@ pub const CloudBench = struct {
     /// Everything but where the light is taken and the sample counts, which the mode
     /// sets.
     pub fn benchUniforms(bench: CloudBench, single_scattering: bool, image: [2]u32) uniforms.CloudBenchUniforms {
-        const flags: uniforms.CloudBenchFlags = .{ .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .spheres_rounds_log2 = @backingInt(bench.spheres_rounds), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .view_average_cap = bench.view_network_average_cap, .cumulus_canopy = bench.cumulus_shaping == .canopy, .jitter = bench.jitter, .sky_clusters = bench.sky_clusters, .sky_cold_pools = bench.sky_cold_pools, .spatial_sky = bench.spatial_sky_light };
+        const distant = bench.distant_mounds and bench.sky_side > 0 and bench.sky_shapes == .cumulus and bench.cumulus_shaping == .mounds;
+        const flags: uniforms.CloudBenchFlags = .{ .distant_mounds = distant, .sun = bench.sun, .sky = bench.sky, .blue_noise = bench.blue_noise, .sphere_light = bench.light == .sphere_light or bench.light == .light_network, .sphere_light_direct = bench.light == .sphere_light and bench.sphere_light_read == .spheres, .view_cascades = bench.cascades_about == .view, .bricks_kept = bench.bricks_fill == .slabs, .bricks_slabs_log2 = @backingInt(bench.bricks_slabs), .spheres_rounds_log2 = @backingInt(bench.spheres_rounds), .sphere_light_cut_skips_table = bench.sphere_light_cells == .cut and bench.sphere_light_cut_skips_table, .sphere_light_surface_floor = bench.sphere_light_surface_floor, .light_network = bench.light == .light_network, .deep_steps = bench.view_steps_lengthen, .growth_cap = bench.growth_capped, .aerial_perspective = bench.aerial_perspective, .air_shadows = bench.air_cloud_shadows, .view_network = bench.light == .view_network, .narrow_pyramid = bench.view_network_narrow_taps == .pyramid, .view_average = bench.view_network_average, .view_average_cap = bench.view_network_average_cap, .cumulus_canopy = bench.cumulus_shaping == .canopy, .jitter = bench.jitter, .sky_clusters = bench.sky_clusters, .sky_cold_pools = bench.sky_cold_pools, .spatial_sky = bench.spatial_sky_light };
         const wind_turn = std.math.degreesToRadians(bench.sky_wind_direction_degrees);
         const wind_way = [2]f64{ @cos(wind_turn), @sin(wind_turn) };
         const drift = bench.sky_wind_m_s * bench.sky_time_s / metres_per_unit;
@@ -1129,4 +1152,33 @@ test "single scattering allows one bounce and keeps the rest of the preset" {
         restored.config[1] = full.config[1];
         try testing.expectEqualDeep(full, restored);
     }
+}
+
+test "distant mounds only extend opted-in mound skies without growing the sphere pool" {
+    const Case = struct { sky: CloudBench, enabled: bool = false };
+    for ([_]Case{
+        .{ .sky = .{ .sky_side = 96, .sky_shapes = .cumulus } },
+        .{ .sky = .{ .sky_side = 96, .sky_shapes = .cumulus, .distant_mounds = true }, .enabled = true },
+        .{ .sky = .{ .sky_side = 96, .sky_shapes = .cumulus, .distant_mounds = true, .cumulus_shaping = .canopy } },
+        .{ .sky = .{ .sky_side = 96, .sky_shapes = .varied, .distant_mounds = true } },
+        .{ .sky = .{ .sky_side = 0, .sky_shapes = .cumulus, .distant_mounds = true } },
+    }) |case| {
+        const u = case.sky.benchUniforms(false, .{ 1280, 720 });
+        const flags: uniforms.CloudBenchFlags = @bitCast(u.options[2]);
+        try testing.expectEqual(case.enabled, flags.distant_mounds);
+        try testing.expectEqual(96 * 96, case.sky.cloudsRoom());
+    }
+}
+
+test "distant mounds cover the same radius across the spacing slider" {
+    const Grid = CloudBench.DistantGrid;
+    for (1000..8001) |spacing| {
+        const tile = @as(f32, @floatFromInt(spacing)) / CloudBench.metres_per_unit;
+        const grid = Grid.init(tile, 96);
+        try testing.expect(grid.side <= Grid.max_side and grid.side % 8 == 0);
+        try testing.expect(@as(f32, @floatFromInt(grid.side)) * tile >= 2 * Grid.radius);
+        try testing.expect(grid.near_radius <= @min(48 * tile, 0.8 * Grid.radius));
+    }
+    try testing.expectEqual(480, Grid.init(100, 96).side);
+    try testing.expectEqual(240, Grid.init(200, 96).side);
 }

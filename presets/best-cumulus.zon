@@ -116,6 +116,7 @@
         .sky_size_power = 1.078,
         .sky_shapes = .cumulus,
         .cumulus_shaping = .mounds,
+        .distant_mounds = true,
         .sky_smoothing = 0,
         .sky_billow_lean = 0.5,
         .sky_billow_cells = 1,

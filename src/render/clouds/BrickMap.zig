@@ -114,6 +114,8 @@ placed: bool,
 slab: u32,
 /// Remaining periodic slab frames needed to sweep a cloud/billow parameter change.
 slab_sweep_remaining: u32,
+/// Camera xz when the last distance-dependent horizon refresh began.
+horizon_anchor: [2]f32 = .{ 0, 0 },
 /// Whether any cascade had bricks invalidated/made this frame (gates release/clear/mark).
 any_made: bool,
 /// Last sun direction + extinction baked into `brick_traced`, for dirty cascade tracking.
@@ -846,6 +848,7 @@ pub const FollowOptions = struct {
     slabs: ?u32,
     budget: u32,
     wind_active: bool,
+    near_grid_radius: f32,
     extinction: f32,
     force_lists: bool,
 };
@@ -1143,6 +1146,23 @@ pub fn follow(map: *BrickMap, device: gpu.Device, camera: [3]f32, sun: [3]f32, v
                 if (s[3] != 0 or s[0] != 0 or s[1] != 0 or s[2] != 0) any_shifted = true;
             }
         }
+        // The blend into distant mounds and their outer fade move with
+        // the camera, even in still air. Refresh only cascades that can
+        // reach the blend, sharing the normal incremental brick budget.
+        if (!options.wind_active and options.near_grid_radius > 0 and map.slab_sweep_remaining == 0) {
+            const dx = camera[0] - map.horizon_anchor[0];
+            const dz = camera[2] - map.horizon_anchor[1];
+            const step = 0.05 * options.near_grid_radius;
+            if (dx * dx + dz * dz >= step * step) {
+                const z = sides[2] / group_bricks;
+                var first: u32 = 0;
+                while (first < cascades and side_xz * map.cascadeEdge(first) < 0.76 * options.near_grid_radius)
+                    first += 1;
+                map.slab = totalSweepSteps(first, z, options.budget);
+                map.slab_sweep_remaining = totalSweepSteps(cascades, z, options.budget) - map.slab;
+                map.horizon_anchor = .{ camera[0], camera[2] };
+            }
+        }
         // Only run single-tile slab refresh when wind is blowing or a parameter sweep
         // is active, never while draining pending groups or shifting a cascade.
         need_slab = !gpu_busy and !any_shifted and (options.wind_active or map.slab_sweep_remaining > 0);
@@ -1194,6 +1214,7 @@ pub fn follow(map: *BrickMap, device: gpu.Device, camera: [3]f32, sun: [3]f32, v
         map.shared.shifts = @splat(.{ 0, 0, 0, 1 });
         map.shared.origins = @splat(@splat(0));
         map.placed = slabs != null;
+        map.horizon_anchor = .{ camera[0], camera[2] };
         map.slab_sweep_remaining = 0;
         map.any_made = true;
         map.last_made_seq = map.frame_seq;
@@ -1340,7 +1361,7 @@ pub fn build(map: *BrickMap, run: CloudBench.Run, pool_threads: u32, cumulus: bo
                 }
                 if (!cleared_any) continue;
             } else continue,
-            .spheres_made => if ((!keeps or map.any_made) and pool_threads > 0) try run.dispatch(slot.*.?, slot.*.?.groups(Spheres.rows(pool_threads))) else continue,
+            .spheres_made => if ((!keeps or map.any_made) and pool_threads > 0) try run.dispatch(slot.*.?, slot.*.?.groups(Spheres.rows(pool_threads + run.mode.spheres.distantTiles()))) else continue,
             .all_groups => try run.dispatch(slot.*.?, slot.*.?.groups(Spheres.rows(total_groups))),
             .ind_scatter => try run.dispatchIndirect(slot.*.?, map.indirect, ind_scatter_pending * @sizeOf(u32)),
             .ind_count_pending => try run.dispatchIndirect(slot.*.?, map.indirect, ind_count_pending * @sizeOf(u32)),

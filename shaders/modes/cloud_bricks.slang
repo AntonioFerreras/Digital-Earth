@@ -720,6 +720,49 @@ void made_strip_bounds(uint cascade, out float3 strip_lo, out float3 strip_hi)
     }
 }
 
+// The distant grid is its own spatial index. Mark the lobes directly so
+// they never allocate sphere lists or consume the ribbon index bits.
+float3 distant_extent(float4 lobe, float voxel)
+{
+    return float3(lobe.z, 0.56 * lobe.w, lobe.z) * 1.18 + voxel;
+}
+
+float3 distant_centre(float4 lobe, float base)
+{
+    return float3(lobe.x, base + 0.44 * lobe.w, lobe.y);
+}
+
+void mark_distant(uint tile)
+{
+    uint start = tile * DISTANT_STRIDE;
+    float4 header = distant_mounds[start];
+    if (header.z == 0.0)
+        return;
+    for (uint c = 0; c < bricks.size.y; c++)
+    {
+        int4 sh = bricks.shifts[c];
+        if (all(sh == 0) && !slab_active(c))
+            continue;
+        float edge = brick_edge(c);
+        int3 low, high;
+        left_out(c, low, high);
+        int2 rows = int2(int(bricks.extent.y), 0);
+        for (uint k = 0; k < uint(header.z); k++)
+        {
+            float4 lobe = distant_mounds[start + 1 + k];
+            float3 half_box = distant_extent(lobe, edge / float(BRICK_VOXELS));
+            float4 sphere = float4(distant_centre(lobe, header.x), length(half_box));
+            SphereBox box = SphereBox(sphere, 0.0, -half_box, half_box, 0.0, c, low, high);
+            box.mark(c, 0, 1, low, high, rows);
+        }
+        if (rows.x < rows.y)
+        {
+            InterlockedMin(brick_rows_target[2 * c], uint(rows.x));
+            InterlockedMax(brick_rows_target[2 * c + 1], uint(rows.y));
+        }
+    }
+}
+
 // Marks the bricks of the sphere at `index` of the pool in every cascade that it
 // reaches, that the frame makes and that are not `left_out`, a thread to a sphere:
 // most reach none, and few reach many, whose boxes the wave shares out. Each cascade's
@@ -845,7 +888,12 @@ bool take_slots(bool wants, out uint slot)
 [require(spvGroupNonUniform, spvGroupNonUniformVote, spvGroupNonUniformArithmetic, spvGroupNonUniformBallot, spvGroupNonUniformShuffle)]
 void mark_bricks(uint3 thread: SV_DispatchThreadID)
 {
-    sphere_bricks(thread_index(thread));
+    uint index = thread_index(thread);
+    uint first = asuint(bricks.edge.z);
+    if (index < first)
+        sphere_bricks(index);
+    else if (index - first < uint(pool.drift.w * pool.drift.w))
+        mark_distant(index - first);
 }
 
 // Scans all 8x8x8 brick groups (14,336 total across 7 cascades): clears GROUP_THIS_FRAME
@@ -1619,6 +1667,67 @@ static const float WISP_TEXELS = 129.0;
 float2 wisps_sample(float3 place)
 {
     return wisp_noise.SampleLevel(linear_clamp, (frac(place) * (WISP_TEXELS - 1.0) + 0.5) / WISP_TEXELS, 0.0);
+}
+
+// Gather the few lobes that can touch this brick once for all its samples.
+static const uint DISTANT_KEPT = 96;
+static groupshared uint distant_count;
+static groupshared float4 distant_centres[DISTANT_KEPT];
+static groupshared float4 distant_weights[DISTANT_KEPT];
+
+void gather_distant(uint thread, uint threads, float3 low, float edge, float voxel)
+{
+    // Include the maximum horizontal reach of a tilted 3.2 km mound,
+    // plus a tile for the placement pull across the tile boundary.
+    float reach = 500.0 + voxel;
+    int2 first = sky_tile(low.xz - reach) - 1;
+    int2 span = sky_tile(low.xz + edge + reach) + 2 - first;
+    for (uint j = thread; j < uint(span.x * span.y); j += threads)
+    {
+        int2 tile = first + int2(j % uint(span.x), j / uint(span.x));
+        uint start = distant_start(tile);
+        float4 header = distant_mounds[start];
+        for (uint k = 0; k < uint(header.z); k++)
+        {
+            float4 lobe = distant_mounds[start + 1 + k];
+            float3 centre = distant_centre(lobe, header.x);
+            if (any(abs(centre - (low + 0.5 * edge)) > 0.5 * edge + distant_extent(lobe, voxel)))
+                continue;
+            uint at;
+            InterlockedAdd(distant_count, 1, at);
+            if (at < DISTANT_KEPT)
+            {
+                float2 r = float2(lobe.z, 0.56 * lobe.w);
+                float2 filtered = max(r, 0.66 * voxel);
+                float2 ratio = r / filtered;
+                distant_centres[at] = float4(centre, header.y * ratio.x * ratio.x * ratio.y);
+                distant_weights[at] = float4(1.0 / filtered, min(2.0, min(r.x, r.y) / voxel), 0.0);
+            }
+        }
+    }
+}
+
+// One trilinear lookup shared by every lobe at the sample. Drop the
+// perturbation altogether as its wavelength falls below the voxel size.
+float distant_density(float3 point, float voxel)
+{
+    float rough = 1.0 - smoothstep(25.6, 51.2, voxel);
+    float n = 0.0;
+    if (rough > 0.0 && bench.wisps.x > 0.0)
+    {
+        float2 noise = wisps_read(point, 275.0);
+        n = clamp(dot(noise, float2(2.3, 1.35)), -0.82, 0.38) * rough;
+    }
+    float density = 0.0;
+    for (uint i = 0; i < min(distant_count, DISTANT_KEPT); i++)
+    {
+        float4 c = distant_centres[i];
+        float4 w = distant_weights[i];
+        float3 d = (point - c.xyz) * w.xyx;
+        float inside = 0.86 + n - dot(d, d);
+        density = max(density, c.w * saturate(0.22 + inside * w.z));
+    }
+    return density;
 }
 
 // The wisps' noise at `point`, repeating every `period`: it drifts with the clouds.
@@ -2412,6 +2521,7 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
     float3 low = bricks.corners[cascade].xyz + float3(brick) * edge;
     if (thread == 0)
     {
+        distant_count = 0;
         reaching_count = 0;
         ribbon_count = 0;
         ribbon_kinds = 0;
@@ -2458,6 +2568,10 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
             InterlockedMax(wisps_share_most, asuint(most));
         GroupMemoryBarrierWithGroupSync();
     }
+    bool horizon = CUMULUS && pool.drift.w > 0.0 &&
+        length(low.xz + 0.5 * edge - camera_bench().xz) + edge >= 0.76 * near_radius();
+    if (horizon)
+        gather_distant(thread, threads, low, edge, voxel);
     // The listed spheres are shared out among the threads, level after level.
     uint total_listed = listed_count[0] + listed_count[1] + listed_count[2] + listed_count[3];
     uint level = 0;
@@ -2701,6 +2815,13 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
                 uint octant = WaveGetLaneCount() == 32 ? c_wave_idx :
                     (sample.x >= 4 ? 1u : 0u) | (sample.y >= 4 ? 2u : 0u) | (sample.z >= 4 ? 4u : 0u);
                 density = max(density, ribbon_density(point, min(ribbon_count, REACHING_MAX), voxel, octant));
+            }
+            if (horizon)
+            {
+                float range = distance(point.xz, camera_bench().xz);
+                float blend = smoothstep(0.76, 0.94, range / near_radius());
+                float far_density = distant_count > 0 ? distant_density(point, voxel) : 0.0;
+                density = lerp(density, far_density, blend);
             }
         }
         else

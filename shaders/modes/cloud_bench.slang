@@ -123,7 +123,12 @@ struct Light
         bool aerial = (bench.options.z & CLOUD_BENCH_AERIAL_PERSPECTIVE) != 0 && depth >= 0.0;
         float split = aerial ? clamp(depth * bench.origin.w, span.x, span.y) : span.x;
         AirMarch front;
-        air.march(span.x, span.y, split, front, air_hits_ground(origin, dir));
+        bool ground = air_hits_ground(origin, dir);
+        air.march(span.x, span.y, split, front, ground);
+        // At horizon range a ray can leave the planet again and meet
+        // the far cloud layer. The intervening surface occludes it.
+        if ((bench.options.z & CLOUD_BENCH_DISTANT_MOUNDS) != 0 && ground && depth * bench.origin.w > span.y)
+            return air.light();
         // The air behind the clouds is what the whole march gathers past `front`, as the
         // camera sees it: already dimmed by the air in front.
         return front.light() + front.transmittance * cloud + passed * (air.light() - front.light());

@@ -426,7 +426,8 @@ const ShapeKey = struct {
         const shape_flags: u32 = (@as(u32, @intFromBool(flags.growth_cap)) << 0) |
             (@as(u32, @intFromBool(flags.sky_clusters)) << 1) |
             (@as(u32, @intFromBool(flags.sky_cold_pools)) << 2) |
-            (@as(u32, @intFromBool(flags.cumulus_canopy)) << 3);
+            (@as(u32, @intFromBool(flags.cumulus_canopy)) << 3) |
+            (@as(u32, @intFromBool(flags.distant_mounds)) << 4);
         return .{
             .clouds = clouds,
             .sky_layout = b.sky[0..2].*,
@@ -918,6 +919,7 @@ pub fn record(
             .drift = .{ sky[2], sky[3] },
             .evolve_s = frame.cloud_evolve_s,
             .canopy = flags.cumulus_canopy,
+            .distant = flags.distant_mounds,
             .billows = first.seed[2],
             .far = frame.cloud_bench.sky_far[0..3].*,
             .cover = frame.cloud_bench.sky_cover,
@@ -974,6 +976,7 @@ pub fn record(
         .slabs = slabs,
         .budget = frame.cloud_bricks_budget,
         .wind_active = frame.cloud_wind_active,
+        .near_grid_radius = mode.spheres.shared.footprint[1],
         .extinction = frame.cloud_bench.medium[0],
         .force_lists = flags.sphere_light or sampled_now,
     });
