@@ -906,6 +906,8 @@ struct Footprint
     float2 lee;
     uint count;
     uint bite_count;
+    // Three bits per thermal, with at most eight roots in the mound layout.
+    uint parent_bits;
 
     // Smooth bite factor in [0, 1]: 0 inside a carved concave bay, ramping smoothly to 1
     // over a transition rim so bays taper organically instead of cutting vertical cliffs.
@@ -1418,9 +1420,10 @@ struct Footprint
 // Avoids global X-stretching into smooth ovals or ruler-straight bars by mixing natural
 // 2D branching archetypes (irregular island clusters, L/Y/crescent forks, ragged multi-lobe
 // patches, and occasional wind-sheared streaks) plus concave flank entrainment bays.
-Footprint build_footprint(uint seed, inout float2 extent)
+Footprint build_footprint(uint seed, inout float2 extent, bool humilis)
 {
     Footprint fp;
+    fp.parent_bits = 0u;
     fp.bite_count = 0;
     for (uint b = 0; b < BITES_MAX; b++)
         fp.bites[b] = float4(0.0);
@@ -1449,10 +1452,17 @@ Footprint build_footprint(uint seed, inout float2 extent)
                   : (archetype == 3u) ? lerp(base_spacing, 0.32, 0.60)
                   : lerp(base_spacing, 0.29, 0.56);
 
+    // Shallow clouds get most of their silhouette from the roots. Spread
+    // them by a different amount per cloud and keep some size contrast
+    // even when the preset gives every thermal an equal share.
+    float reach = humilis ? hash_range(pcg4d(uint4(0, seed, 34, 0)).x, 1.45, 1.86) : 1.0;
+
     // Mix dominant cores with narrower peninsulas and aprons.
     float evenness = (archetype == 3u) ? max(bench.cumulus_footprints.z, 0.16)
                    : (archetype == 4u) ? max(bench.cumulus_footprints.z, 0.22)
                    : max(bench.cumulus_footprints.z, 0.26);
+    if (humilis)
+        evenness *= 0.50;
     float shares[THERMALS_MAX];
     float total = 0.0;
     for (uint k = 0; k < fp.count; k++)
@@ -1504,6 +1514,7 @@ Footprint build_footprint(uint seed, inout float2 extent)
             else
                 parent_idx = (hash_unit(hk.x) < 0.50) ? (k - 1) : (hk.y % k);
 
+            fp.parent_bits |= parent_idx << (3u * k);
             float4 on = fp.thermals[parent_idx];
             float on_r = 0.5 * (on.z + on.w);
 
@@ -1542,8 +1553,15 @@ Footprint build_footprint(uint seed, inout float2 extent)
                 {
                     turn = hash_range(hc.x, 0.0, 2.0 * PI);
                 }
+                if (humilis)
+                    turn += hash_range(hk.z, -0.65, 0.65);
                 float local_sp = spacing * lerp(0.84, 1.18, hash_unit(hc.y));
-                float2 cand = on.xy + (on_r * 0.68 + local_sp * 0.90 * radius) * float2(cos(turn), sin(turn));
+                float step_len = on_r * 0.68 + local_sp * 0.90 * radius;
+                // Base the separation on both lobes so a small offshoot
+                // still overlaps its parent when the main lobe is large.
+                if (humilis)
+                    step_len = (on_r + radius) * clamp((0.34 + 0.45 * local_sp) * reach, 0.58, 0.90);
+                float2 cand = on.xy + step_len * float2(cos(turn), sin(turn));
                 float min_clear = 1e9;
                 for (uint j = 0; j < k; j++)
                 {
@@ -1552,6 +1570,10 @@ Footprint build_footprint(uint seed, inout float2 extent)
                     float jr = 0.5 * (fp.thermals[j].z + fp.thermals[j].w);
                     min_clear = min(min_clear, distance(cand, fp.thermals[j].xy) - (jr + radius));
                 }
+                // Once the branch clears its neighbours, don't reward
+                // continuing in a straight line over taking a bend.
+                if (humilis)
+                    min_clear = min(min_clear, 0.0);
                 float score = (k == 1) ? hash_unit(hc.z) : min_clear + 0.15 * hash_unit(hc.z);
                 if (score > best_score)
                 {
@@ -1644,6 +1666,7 @@ Footprint build_footprint(uint seed, inout float2 extent)
 Footprint build_footprint_canopy(uint seed, inout float2 extent)
 {
     Footprint fp;
+    fp.parent_bits = 0u;
     fp.bite_count = 0;
     for (uint b = 0; b < BITES_MAX; b++)
         fp.bites[b] = float4(0.0);
@@ -2659,8 +2682,12 @@ ThermalPulseMeta plan_thermal_pulse(
     float f_ang = hash_range(h_front.x, 0.0, 2.0 * PI);
     float2 front_dir = m.lambda > 0.12 ? (-m.slope_dir) : float2(cos(f_ang), sin(f_ang));
 
-    // Map pulses across fp.thermals[0..fp.count), clustering extra tall pulses on active
-    // tower thermals for eccentric-tower / twin-pinnacle regimes.
+    // After one pulse per root, spend up to one per parent link.
+    // Remaining humilis pulses grow locally around their chosen root.
+    bool junction = kind == 0u && p >= fp.count && p < 2u * fp.count - 1u;
+
+    // Cluster extra tall pulses on active tower thermals for the
+    // eccentric-tower and twin-pinnacle regimes.
     uint cluster_id = 0u;
     if (kind >= 1u && regime == 2u)
     {
@@ -2679,6 +2706,10 @@ ThermalPulseMeta plan_thermal_pulse(
     else if (p < fp.count)
     {
         m.root_idx = p;
+    }
+    else if (junction)
+    {
+        m.root_idx = 1u + p - fp.count;
     }
     else
     {
@@ -2718,7 +2749,16 @@ ThermalPulseMeta plan_thermal_pulse(
         // Pull graduated mid-shoulders partway toward thermal 0 to kill sharp 90° L-corners.
         m.root_xz = lerp(fp.thermals[0].xy, th.xy, 0.42);
     }
-    else if (p >= fp.count && fp.count >= 2u && (hp.z % 5u) != 0u)
+    else if (junction)
+    {
+        // Keep shallow growth on the branch. Bridging arbitrary pairs fills
+        // the gaps between the arms of crescents and forks.
+        uint parent = (fp.parent_bits >> (3u * m.root_idx)) & 7u;
+        float2 link = fp.thermals[parent].xy - th.xy;
+        m.root_xz = th.xy + link * hash_range(hp.z, 0.32, 0.68)
+                  + float2(-link.y, link.x) * hash_range(hp.y, -0.24, 0.24);
+    }
+    else if (kind >= 1u && p >= fp.count && fp.count >= 2u && (hp.z % 5u) != 0u)
     {
         // Bias 80% of extra pulses into the saddles between adjacent thermals so tall clouds
         // build thick, cohesive, terraced convective masses instead of separated stalks.
@@ -4008,7 +4048,7 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     float2 extent = RECIPE_HALF_WIDTH * float2(length_ratio, 1.0);
     // Restore full WMO horizontal footprint spread (compensates smaller medium-scale turrets).
     extent *= (kind == 0u) ? 1.20 : 1.14;
-    Footprint fp = build_footprint(seed, extent);
+    Footprint fp = build_footprint(seed, extent, kind == 0u);
 
     float area_est = 0.0;
     float w_sum = 0.0;
@@ -6337,7 +6377,7 @@ void bubbles_main(uint3 thread: SV_DispatchThreadID, uint local_idx: SV_GroupInd
     float2 extent = RECIPE_HALF_WIDTH * float2(length_ratio, 1.0);
     // Restore full WMO horizontal footprint spread (compensates smaller medium-scale turrets).
     extent *= 1.12;
-    Footprint fp = build_footprint(seed, extent);
+    Footprint fp = build_footprint(seed, extent, false);
 
     float area = 0.0;
     float w_sum = 0.0;
