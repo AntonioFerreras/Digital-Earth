@@ -3698,7 +3698,8 @@ uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint c
     uint first = cloud * CLOUD_SPHERES_MAX;
     uint seed = record.seed.x;
     float stage = record.lifecycle();
-    float shed = ribbon_shedding(stage);
+    bool humilis = record.shape.y == 0.0;
+    float shed = ribbon_shedding(stage) * (humilis ? 0.30 : 1.0);
     float metres = bench.origin.w;
     float depth = record.shape.z;
     float share = bench.cumulus_density.z;
@@ -3718,14 +3719,25 @@ uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint c
     float span = 0.0;
     float width = 0.0;
     uint4 h = pcg4d(uint4(lane, seed, 153, 0));
-    bool upper = tower_site(lane);
-    for (uint i = 0; i < 2 * DECAY_ANGLES.getCount(); ++i)
+    bool upper = !humilis && tower_site(lane);
+    uint sites = humilis ? 8u : 2u * DECAY_ANGLES.getCount();
+    for (uint i = 0; i < sites; ++i)
     {
-        bool tower = tower_site(i);
+        bool tower = !humilis && tower_site(i);
         uint4 draw = pcg4d(uint4(i, seed, 152, 0));
-        float2 angles = DECAY_ANGLES[i < 4 ? i % 2 : i / 2];
-        bool positive = i < 4 ? i < 2 : (i & 1u) == 0;
-        float turn = (positive ? 1.0 : -1.0) * hash_range(draw.y, angles.x, angles.y);
+        float turn;
+        if (humilis)
+        {
+            // Visit the rim in golden-angle order so even a two-ribbon
+            // budget samples separate sides of the shallow cloud.
+            turn = float(i) * 2.4 + hash_range(draw.y, -0.30, 0.30);
+        }
+        else
+        {
+            float2 angles = DECAY_ANGLES[i < 4 ? i % 2 : i / 2];
+            bool positive = i < 4 ? i < 2 : (i & 1u) == 0;
+            turn = (positive ? 1.0 : -1.0) * hash_range(draw.y, angles.x, angles.y);
+        }
         float2 normal = cos(turn) * way + sin(turn) * crosswind;
         // Vary the elevation of the supporting plane. Grazing views pick
         // out lower shoulders that would otherwise lose to the same peak.
@@ -3740,6 +3752,12 @@ uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint c
             span = min(span, 2.6 * bench.cumulus_shreds.z * bench.cumulus_fractus.z);
             span = min(span, 0.62 * depth + s.w);
             width = min(0.72 * span, hash_range(h.y, 1.02, 1.65) * bench.cumulus_fractus.z);
+            if (humilis)
+            {
+                float diameter = 2.0 * RECIPE_HALF_WIDTH * record.place.w;
+                span = min(span, min(350.0 / metres, 0.42 * diameter));
+                width = min(width, min(0.51 * depth, 0.56 * span));
+            }
             float age = asfloat(scratch_buckets[winner]);
             float amount = tower ? sphere_wisp_from_band(float4(0.0, 0.0, cap_axis[winner].xy), share, threshold)
                 : wisp_share(max(0.48 * width, s.y - record.place.y), depth);
@@ -3767,10 +3785,11 @@ uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint c
     uint used = main_count + 2u * WaveActiveCountBits(forked);
 
     uint roots = WaveActiveBallot(active).x;
-    // Weather the source patch as well as the strand. Increase its local
+    // Humilis keep the flat pad and its billows intact. Only mediocris
+    // weather the source patch as well as the strand. Increase its local
     // age for extinction and thinning, and pull the outer lobes back.
     // Keep source lanes active through the last partial batch of spheres.
-    for (uint batch = 0; batch < cloud_end && used > 0; batch += GROW_THREADS)
+    for (uint batch = 0; !humilis && batch < cloud_end && used > 0; batch += GROW_THREADS)
     {
         uint k = batch + lane;
         float4 s = k < cloud_end ? grown[k] : float4(0.0);
@@ -3817,7 +3836,16 @@ uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint c
         float3 origin = root.xyz;
         float shell = radius;
         float inset = 0.0;
-        if (upper)
+        float floor_y = record.place.y;
+        if (humilis)
+        {
+            // Leave room for the vertical component of the curl, but
+            // keep narrow strands within reach of the supporting pad.
+            floor_y += 0.70 * width + min(0.35 * width, 0.62 * ribbon_warp());
+            origin += (radius + 0.20 * width) * side;
+            origin.y = floor_y + 0.07 * width;
+        }
+        else if (upper)
         {
             // Sweep across the shoulder, with width and length bounded by
             // the supporting billow even when the cloud is fully spent.
@@ -3847,10 +3875,29 @@ uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint c
         // profile keeps the far end from reading as a single pointed tail.
         float sheet = hash_range(b.y ^ h.x, 0.27, 0.43);
         float thickness = lerp(upper ? 0.80 : sheet, sheet - 0.05, shed);
+        if (humilis)
+        {
+            bend *= 0.72;
+            arch *= 0.43;
+            slope *= 0.45;
+            thickness *= 0.78;
+            // Compensate for the shorter path through the thin sheet.
+            extinction *= 1.37;
+        }
+        else
+            floor_y += width * (upper ? 0.18 : 0.50);
+        float fork_lift = humilis ? 0.035 : 0.09;
         float pinch = hash_range(h.z, 0.23 + 0.16 * shed, 0.75 + 0.28 * shed);
         float tip = hash_range(h.z ^ b.y, 0.28, 0.53);
         float spread = hash_range(b.w, 0.15, 0.34) * ((b.w & 1u) != 0 ? 1.0 : -1.0);
         float3 p = upper ? root.xyz + shell * normalize(origin - root.xyz) : origin;
+        if (humilis)
+        {
+            // Bury the start near its supporting base sphere. Only the
+            // exposed part needs full clearance for the curl.
+            p = root.xyz + (radius - 0.15 * width) * side - 0.24 * span * along;
+            p.y = floor_y - 0.08 * width;
+        }
         float2 r = width * (1.0 - 0.42 * shed) * float2(1.0, thickness);
         float3 joint = origin;
         for (uint j = 0; j < (forked ? 5u : 3u); ++j)
@@ -3863,14 +3910,16 @@ uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint c
             }
             float t = fork ? float(j - 2) * 0.5 : float(j + 1) / 3.0;
             float arc = 4.0 * t * (1.0 - t);
-            float3 pos = fork ? joint + span * (0.51 * t * along + spread * t * side + (0.7 * arch * arc + 0.09 * t) * up)
+            float3 pos = fork ? joint + span * (0.51 * t * along + spread * t * side + (0.7 * arch * arc + fork_lift * t) * up)
                 : origin + span * (t * along + arc * bend * side + (slope * t + arch * arc) * up);
             if (!upper)
             {
                 float peel = fork ? 0.28 * t : t * (2.0 - t);
                 pos += peel * (0.85 * inset * side + 0.36 * shed * width * up);
             }
-            pos.y = max(pos.y, record.place.y + width * (upper ? 0.18 : 0.50));
+            pos.y = max(pos.y, floor_y);
+            if (humilis && j == 0)
+                pos -= 0.15 * width * side;
             if (upper)
             {
                 // Free the tangential sweep first. Keep vertical and
@@ -4344,6 +4393,13 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     uint surface_first = base;
     float height_span = max(depth - base_top, 0.0);
     uint effective_limit = limit;
+    if (kind == 0u)
+    {
+        // Keep the base, billow layout and sphere plumes. Reserve space
+        // for up to two rim ribbons per plume from the last lobe slots.
+        ribbon_budget = min(6u * plume_count, limit - min(count, limit));
+        effective_limit -= ribbon_budget;
+    }
     uint canon_effective_limit = canon_limit;
 
     // 5b. True 3D outward exposure pass over all macro thermal spine & crown spheres
@@ -4524,7 +4580,8 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         for (uint s_base = 0u; s_base < shreds && count < full_limit; s_base += GROW_THREADS)
         {
             uint s = s_base + lane;
-            bool active_s = s < shreds && (ribbon_budget == 0 || s >= plume_count);
+            // Only mediocris trade their sphere plumes for ribbons.
+            bool active_s = s < shreds && (kind != 1u || s >= plume_count);
             bool is_plume = active_s && (s < plume_count);
             bool is_scud = active_s && !is_plume && (s < plume_count + scud_count);
             bool is_outer = active_s && !is_plume && !is_scud;
