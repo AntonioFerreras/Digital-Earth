@@ -142,7 +142,7 @@ pub const ranges = struct {
     pub const bench_cumulus_fractus_reach: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_fractus_radius_m: Range = .{ .min = 20, .max = 200 };
     pub const bench_cumulus_fractus_mixing_m: Range = .{ .min = 2, .max = 500 };
-    pub const bench_cumulus_fractus_core: Range = .{ .min = 1, .max = 64 };
+    pub const bench_cumulus_fractus_core: Range = .{ .min = 1, .max = 1024 };
     pub const bench_cumulus_fractus_stretch: Range = .{ .min = 0.5, .max = 2.5 };
     pub const bench_cumulus_fractus_lift: Range = .{ .min = 0, .max = 1 };
     pub const bench_cumulus_fractus_wisps: Range = .{ .min = 0.5, .max = 2 };

@@ -709,7 +709,9 @@ void place_clouds(uint3 thread: SV_DispatchThreadID)
         if (!canopy && !holds && patch_chance > 0.0 && bench.cumulus_fractus.x > 0.0)
         {
             float moisture = value_noise_2d(self.pos_tiles / max(pool.cover.z, 1.0), 108, pool.counts.y);
-            float patch = lerp(0.35, smoothstep(0.26, 0.67, moisture), contrast);
+            // Keep the gaps between moist pockets clear while allowing a
+            // cluster of adjacent tiles to carry full patches in a wet pocket.
+            float patch = lerp(0.20, smoothstep(0.52, 0.80, moisture), contrast);
             // Thin out the fragments as the sky clears. Below one strand,
             // fade their occurrence continuously to zero.
             float chance = patch_chance * patch * saturate(2.5 * pool.cover.x) * saturate(bench.cumulus_fractus.x);
@@ -3279,6 +3281,60 @@ float eval_mounds_sdf(
     return d;
 }
 
+static const float FRACTUS_EDDY_M = 1450.0;
+static const float FRACTUS_YAW = 2.1; // radians either side of the wind
+
+// A shared field in the drifting sky, independent of the tile and the
+// individual shred. The four channels steer heading, bend, arch and slope.
+// Differentiate the same interpolation for heading change per bench unit.
+float4 fractus_eddy(float2 position, out float2 heading_gradient)
+{
+    float cells_per_unit = bench.origin.w / FRACTUS_EDDY_M;
+    float2 at = position * cells_per_unit;
+    int2 cell = int2(floor(at));
+    float2 f = at - float2(cell);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float4 corners[4];
+    for (uint k = 0; k < 4; k++)
+    {
+        uint2 corner = uint2(cell + int2(k & 1, k >> 1));
+        uint4 bits = pcg4d(uint4(corner, 140, pool.counts.y));
+        corners[k] = float4(bits >> 8u) / 8388608.0 - 1.0;
+    }
+    float4 low = lerp(corners[0], corners[1], u.x);
+    float4 high = lerp(corners[2], corners[3], u.x);
+    float dx = lerp(corners[1].x - corners[0].x, corners[3].x - corners[2].x, u.y);
+    heading_gradient = FRACTUS_YAW * cells_per_unit * 6.0 * f * (1.0 - f) * float2(dx, high.x - low.x);
+    return lerp(low, high, u.y);
+}
+
+// Both loose fractus and attached wisps use the same tapered segment and
+// conservative bounds. The brick kernel filters their profiles by voxel size.
+void store_ribbon(uint slot, float3 prev, float3 p, float2 prev_r, float2 r, float3 lateral,
+    float angle, float opacity, float interior, inout float3 low, inout float3 high)
+{
+    float3 axis = 0.5 * (p - prev);
+    float3 mid = prev + axis;
+    float3 dir = axis * rsqrt(max(dot(axis, axis), 1e-9));
+    // Reference the horizon, even on a tight turn. Projecting a
+    // fixed lateral vector onto the bend can roll it upright.
+    float3 flat = cross(dir, float3(0.0, 1.0, 0.0));
+    flat = dot(flat, flat) > 1e-8 ? normalize(flat) : lateral;
+    float3 side = flat * cos(angle) + cross(flat, dir) * sin(angle);
+    float2 radii = max(prev_r, r);
+    float bound = length(axis) + RIBBON_SKIRT * max(radii.x, radii.y) + ribbon_warp();
+    float proxy = sqrt(radii.x * radii.y);
+    // Store 1 + interior in the upper half so the packed value
+    // remains positive and normal before the ribbon sign tag.
+    cloud_spheres_target[slot] = float4(mid, proxy);
+    sphere_parts_target[slot] = float4(axis, -pack_ribbon_pair(float2(opacity, 1.0 + interior)));
+    sphere_towers_target[slot] = float4(side, pack_ribbon_pair(float2(prev_r.y, r.y)));
+    sphere_bands_target[slot] = float4(-proxy, bound - proxy, WISP_SCORE_RIBBON, pack_ribbon_pair(float2(prev_r.x, r.x)));
+    cloud_parents_target[slot] = NO_PARENT;
+    low = min(low, mid - bound);
+    high = max(high, mid + bound);
+}
+
 // One lane grows a shred. Allocate all the main spines before spending the
 // remaining slots on forks. No sorting or allocation outside the tile's block.
 void grow_fractus_patch(uint lane, uint cloud, CloudRecord record, uint limit)
@@ -3313,8 +3369,11 @@ void grow_fractus_patch(uint lane, uint cloud, CloudRecord record, uint limit)
     float size = bench.cumulus_fractus.z * scale;
     float lift = bench.cumulus_shreds.x * record.shape.z * hash_unit(a.w) + 0.42 * size;
     float3 origin = record.place.xyz + float3(centre.x, lift, centre.y);
-    float heading = hash_range(draw.w, 0.0, 2.0 * PI) + hash_range(b.x, -0.75, 0.75);
-    float2 direction = normalize(float2(cos(heading), sin(heading)) + 0.38 * bench.wind.xy);
+    float2 heading_gradient;
+    float4 eddy = fractus_eddy(origin.xz - pool.drift.xy, heading_gradient);
+    float heading = FRACTUS_YAW * eddy.x + hash_range(b.x, -0.27, 0.27);
+    float2 wind = bench.wind.xy;
+    float2 direction = cos(heading) * wind + sin(heading) * float2(-wind.y, wind.x);
     float3 along = float3(direction.x, 0.0, direction.y);
     float3 across = float3(-direction.y, 0.0, direction.x);
     float3 up = float3(0.0, 1.0, 0.0);
@@ -3340,15 +3399,20 @@ void grow_fractus_patch(uint lane, uint cloud, CloudRecord record, uint limit)
         float yaw = fork == 0 ? 0.0 : (fork == 1 ? 1.0 : -1.0) * hash_range(d.x, 0.45, 1.55);
         float3 tangent = along * cos(yaw) + across * sin(yaw);
         float3 lateral = across * cos(yaw) - along * sin(yaw);
-        float3 bend = hash_range(c.x, -0.31, 0.31) * lateral + hash_range(c.y, -0.145, 0.145) * up;
-        float slope = hash_range(d.y, -0.14, 0.14);
-        float roll = hash_range(c.z, -0.32, 0.32);
-        float twist = hash_range(c.w, -0.86, 0.86);
         float ribbon_length = span * (fork == 0 ? 1.0 : hash_range(d.z, 0.30, 0.72));
+        // At its midpoint the quadratic spine has curvature -8 * bend / length.
+        // Follow the local heading change and leave room for individual curls.
+        float heading_change = dot(heading_gradient, tangent.xz) * ribbon_length;
+        float bend_side = clamp(0.25 * eddy.y - heading_change / 8.0 + hash_range(c.x, -0.11, 0.11), -0.31, 0.31);
+        float arch = clamp(0.125 * eddy.z + hash_range(c.y, -0.060, 0.060), -0.145, 0.145);
+        float3 bend = bend_side * lateral + arch * up;
+        float slope = 0.09 * eddy.w + hash_range(d.y, -0.05, 0.05);
+        float roll = 0.18 * eddy.y + hash_range(c.z, -0.14, 0.14);
+        float twist = 0.52 * eddy.z + hash_range(c.w, -0.34, 0.34);
         float radius = width * (fork == 0 ? 1.0 : hash_range(d.w, 0.40, 0.78));
         float peak = hash_range(shape.y, 0.30, 0.70);
         float thickness = hash_range(shape.z, 0.25, 0.48) + 0.06 * core;
-        bool hook = fork == 0 && steps >= 3 && hash_unit(shape.w) < 0.31;
+        bool hook = fork == 0 && steps >= 3 && hash_unit(shape.w) < 0.31 + 0.26 * eddy.w;
         float3 anchor = fork == 0 ? origin : (fork == 1 ? root : second_root);
         float3 prev = 0.0;
         float2 prev_r = 0.0;
@@ -3364,7 +3428,7 @@ void grow_fractus_patch(uint lane, uint cloud, CloudRecord record, uint limit)
                 // A shear curl turns back over the upper part of the spine.
                 float phase = max(t - 0.40, 0.0) * 6.2;
                 p += ribbon_length * ((0.16 * sin(phase) - phase / 6.2) * tangent
-                    + (1.0 - cos(phase)) * (0.11 * lateral + 0.125 * up));
+                    + (1.0 - cos(phase)) * (-0.42 * bend_side * lateral + 0.125 * up));
             }
             p += radius * (hash_range(knot.x, -0.14, 0.14) * up + hash_range(knot.y, -0.32, 0.32) * lateral);
             // Bound the rise of the entire forked spine by the shred's
@@ -3382,29 +3446,10 @@ void grow_fractus_patch(uint lane, uint cloud, CloudRecord record, uint limit)
             if (j > 0)
             {
                 uint slot = cloud * CLOUD_SPHERES_MAX + start + j - 1;
-                float3 axis = 0.5 * (p - prev);
-                float3 mid = prev + axis;
-                float angle = clamp(roll + twist * (t - 0.5), -0.44, 0.44);
-                float3 dir = axis * rsqrt(max(dot(axis, axis), 1e-9));
-                // Reference the horizon, even on a tight turn. Projecting a
-                // fixed lateral vector onto the bend can roll it upright.
-                float3 flat = cross(dir, up);
-                flat = dot(flat, flat) > 1e-8 ? normalize(flat) : lateral;
-                float3 side = flat * cos(angle) + cross(flat, dir) * sin(angle);
-                float2 radii = max(prev_r, r);
-                float bound = length(axis) + RIBBON_SKIRT * max(radii.x, radii.y) + ribbon_warp();
-                float proxy = sqrt(radii.x * radii.y);
                 float opacity = extinction * (fork == 0 ? 1.24 : 0.73);
                 float interior = core * (fork == 0 ? 1.0 : 0.25);
-                // Store 1 + interior in the upper half so the packed value
-                // remains positive and normal before the ribbon sign tag.
-                cloud_spheres_target[slot] = float4(mid, proxy);
-                sphere_parts_target[slot] = float4(axis, -pack_ribbon_pair(float2(opacity, 1.0 + interior)));
-                sphere_towers_target[slot] = float4(side, pack_ribbon_pair(float2(prev_r.y, r.y)));
-                sphere_bands_target[slot] = float4(-proxy, bound - proxy, WISP_SCORE_RIBBON, pack_ribbon_pair(float2(prev_r.x, r.x)));
-                cloud_parents_target[slot] = NO_PARENT;
-                low = min(low, mid - bound);
-                high = max(high, mid + bound);
+                float angle = clamp(roll + twist * (t - 0.5), -0.44, 0.44);
+                store_ribbon(slot, prev, p, prev_r, r, lateral, angle, opacity, interior, low, high);
             }
             prev = p;
             prev_r = r;
@@ -3421,11 +3466,251 @@ void grow_fractus_patch(uint lane, uint cloud, CloudRecord record, uint limit)
     }
 }
 
+// Find exposed roots on two flanks of the same drifting eddy. Support in
+// the horizontal plane selects the rim, never the flat interior underside.
+// The wave visits base and tower ranges separately. cap_axis.xy still holds
+// the same clustered wisp attributes used for displacement in cloud_bricks.
+uint decay_anchor(uint lane, CloudRecord record, bool tower, float2 normal,
+    uint base_end, uint cloud_end, float threshold, float height_bias)
+{
+    float depth = record.shape.z;
+    float share = bench.cumulus_density.z;
+    float best = -FLOAT_MAX;
+    uint pick = cloud_end;
+    uint end = tower ? cloud_end : base_end;
+    for (uint k = lane + (tower ? base_end : 0); k < end; k += GROW_THREADS)
+    {
+        float4 s = grown[k];
+        float support = dot(s.xz - record.place.xz, normal) + s.w;
+        if (tower)
+        {
+            float own = sphere_wisp_from_band(float4(0.0, 0.0, cap_axis[k].xy), share, threshold);
+            if (own < 0.24 || s.y + s.w < record.place.y + 0.28 * depth)
+                continue;
+            // Prefer exposed billows that can carry a visible patch.
+            support += 0.45 * s.w + 0.20 * depth * own + height_bias * (s.y - record.place.y);
+        }
+        if (support > best)
+        {
+            best = support;
+            pick = k;
+        }
+    }
+    float top = WaveActiveMax(best);
+    return WaveActiveMin(best == top ? pick : cloud_end);
+}
+
+// The first four sites alternate base and tower so small budgets get
+// both. Subsequent groups of four sample each in opposite-side pairs.
+bool tower_site(uint i)
+{
+    return (i & (i < 4 ? 1u : 2u)) != 0;
+}
+
+// Absolute angles to the wind for each pair, in radians. Spread the
+// first roots around the cloud before filling gaps along its rim.
+static const float2 DECAY_ANGLES[] = {
+    float2(0.18, 1.30), float2(0.78, 2.04),
+    float2(1.52, 2.65), float2(0.08, 0.75),
+    float2(1.10, 1.60), float2(2.10, 3.08),
+    float2(2.60, 3.12), float2(1.30, 2.04),
+};
+
+// One wave selects the sites, then one lane per site emits the geometry.
+uint grow_decay(uint lane, uint cloud, CloudRecord record, uint base_end, uint cloud_end,
+    uint first_slot, uint budget, out float3 low, out float3 high)
+{
+    uint first = cloud * CLOUD_SPHERES_MAX;
+    uint seed = record.seed.x;
+    float stage = record.lifecycle();
+    float metres = bench.origin.w;
+    float depth = record.shape.z;
+    float share = bench.cumulus_density.z;
+    // Include the shoulders of wispy patches when choosing tower roots.
+    // The noise on the billows themselves keeps its original threshold.
+    float threshold = share > 0.0 && share < 1.0 ? sphere_wisp_threshold(share) - 0.09 : 0.0;
+    float2 gradient;
+    float4 eddy = fractus_eddy(record.place.xz - pool.drift.xy, gradient);
+    float heading = FRACTUS_YAW * eddy.x;
+    float2 wind = bench.wind.xy;
+    float2 way = wind * cos(heading) + float2(-wind.y, wind.x) * sin(heading);
+    float2 crosswind = float2(-way.y, way.x);
+    uint anchor = 0;
+    float4 root = 0.0;
+    float2 outward = 0.0;
+    float decay = 0.0;
+    float span = 0.0;
+    float width = 0.0;
+    uint4 h = pcg4d(uint4(lane, seed, 153, 0));
+    bool upper = tower_site(lane);
+    for (uint i = 0; i < 2 * DECAY_ANGLES.getCount(); ++i)
+    {
+        bool tower = tower_site(i);
+        uint4 draw = pcg4d(uint4(i, seed, 152, 0));
+        float2 angles = DECAY_ANGLES[i < 4 ? i % 2 : i / 2];
+        bool positive = i < 4 ? i < 2 : (i & 1u) == 0;
+        float turn = (positive ? 1.0 : -1.0) * hash_range(draw.y, angles.x, angles.y);
+        float2 normal = cos(turn) * way + sin(turn) * crosswind;
+        // Vary the elevation of the supporting plane. Grazing views pick
+        // out lower shoulders that would otherwise lose to the same peak.
+        float height_bias = i < 4 ? 0.65 : hash_range(draw.z, -0.14, 1.1);
+        uint winner = decay_anchor(lane, record, tower, normal, base_end, cloud_end, threshold, height_bias);
+        if (winner < cloud_end && lane == i)
+        {
+            float4 s = grown[winner];
+            // Evaluate the base falloff where the ribbon will emerge,
+            // above the flat condensation floor.
+            span = (tower ? hash_range(h.x, 205.0, 395.0) : hash_range(h.x, 280.0, 565.0)) / metres;
+            span = min(span, 2.6 * bench.cumulus_shreds.z * bench.cumulus_fractus.z);
+            span = min(span, 0.62 * depth + s.w);
+            width = min(0.72 * span, hash_range(h.y, 1.02, 1.65) * bench.cumulus_fractus.z);
+            float age = asfloat(scratch_buckets[winner]);
+            float amount = tower ? sphere_wisp_from_band(float4(0.0, 0.0, cap_axis[winner].xy), share, threshold)
+                : wisp_share(max(0.48 * width, s.y - record.place.y), depth);
+            float chance = saturate(amount * ((tower ? 1.75 : 1.35) + 1.85 * age + 1.18 * stage));
+            if (i >= 4)
+                chance *= lerp(0.75, 1.0, smoothstep(0.12, 0.68, max(stage, age)));
+            if (width > 0.0 && hash_unit(draw.x) < chance)
+            {
+                anchor = winner;
+                root = s;
+                outward = normal;
+                decay = saturate(0.70 * amount + 0.60 * age + 0.34 * stage);
+            }
+        }
+    }
+    uint4 b = pcg4d(uint4(lane, seed, 154, 0));
+    // Allocate complete three-segment spines first. Only emit a fork
+    // if its two slots also fit inside the per-cloud LOD budget.
+    uint start = 3u * WavePrefixCountBits(root.w > 0.0);
+    bool active = root.w > 0.0 && start + 3 <= budget;
+    uint main_count = 3u * WaveActiveCountBits(active);
+    bool forked = active && hash_unit(h.w) < (upper ? 0.62 : 0.84);
+    uint branch = main_count + 2u * WavePrefixCountBits(forked);
+    forked = forked && branch + 2 <= budget;
+    uint used = main_count + 2u * WaveActiveCountBits(forked);
+
+    uint roots = WaveActiveBallot(active).x;
+    // Weather the source patch as well as the strand. Increase its local
+    // age for extinction and thinning, and pull the outer lobes back.
+    // Keep source lanes active through the last partial batch of spheres.
+    for (uint batch = 0; batch < cloud_end && used > 0; batch += GROW_THREADS)
+    {
+        uint k = batch + lane;
+        float4 s = k < cloud_end ? grown[k] : float4(0.0);
+        float wear = 0.0;
+        for (uint bits = roots; bits != 0; bits &= bits - 1)
+        {
+            uint i = firstbitlow(bits);
+            float4 from = WaveReadLaneAt(root, i);
+            float strength = WaveReadLaneAt(decay, i);
+            float reach = max(4.1 * from.w, (tower_site(i) ? 675.0 : 440.0) / metres);
+            wear = max(wear, strength * (1.0 - smoothstep(0.37 * reach, reach, distance(s.xyz, from.xyz))));
+        }
+        if (k < cloud_end && wear > 0.0)
+        {
+            // Keep the flat condensation layer continuous under the
+            // weathered shoulders. The exposed rim still sheds ribbons.
+            if (k < base_end)
+                wear *= 0.18;
+            float age = asfloat(scratch_buckets[k]);
+            sphere_towers_target[first + k].z = lerp(age, 1.0, wear);
+            s.w *= 1.0 - (k < base_end ? 0.68 : 0.52) * wear;
+            grown[k] = s;
+            cloud_spheres_target[first + k] = s;
+        }
+    }
+
+    GroupMemoryBarrierWithWaveSync();
+    low = FLOAT_MAX;
+    high = -FLOAT_MAX;
+    if (active)
+    {
+        // Sweep along the rim. Neighbouring roots may also have worn
+        // this billow down, so fit the strand to its final radius.
+        float radius = grown[anchor].w;
+        float2 tangent = float2(-outward.y, outward.x);
+        if (dot(tangent, way) < 0.0)
+            tangent = -tangent;
+        float3 along = float3(tangent.x, 0.0, tangent.y);
+        float3 side = float3(outward.x, 0.0, outward.y);
+        float3 up = float3(0.0, 1.0, 0.0);
+        float3 origin = root.xyz;
+        float shell = radius;
+        if (upper)
+        {
+            // Keep some of the eroded volume as thin, fraying cloud.
+            // The centreline stays close to the surviving sphere.
+            width = min(width, 0.82 * root.w);
+            shell += min(0.28 * radius, 0.35 * width);
+            span = min(span, 1.8 * shell);
+            origin += shell * (0.74 * side + 0.62 * up);
+        }
+        else
+        {
+            origin += (lerp(radius, root.w, 0.62) + 0.35 * width) * side;
+            // Flatten the lower half of the sheet against the base,
+            // keeping its top and horizontal reach near the original rim.
+            origin.y = max(origin.y, record.place.y + 0.60 * width);
+        }
+        origin -= 0.38 * span * along;
+        float lift = (origin.y - record.place.y) * metres;
+        float dilution = bench.cumulus_fractus.w * lerp(1.0, 2.0, decay);
+        float extinction = cumulus_extinction(lift, dilution * metres, cloud_profiles[cloud], bench.bases.w * metres);
+        float bend = clamp(0.12 * eddy.y - dot(gradient, tangent) * span / 8.0 + hash_range(b.x, 0.08, 0.21), 0.04, 0.28);
+        float arch = upper ? 0.06 * eddy.z + hash_range(b.y, -0.06, 0.09)
+            : 0.065 * (eddy.z + hash_range(b.y, -0.5, 0.5));
+        float slope = upper ? hash_range(b.z, -0.15, 0.16) : hash_range(b.z, -0.035, 0.09);
+        // Dense root, torn neck, then a thinner remnant. An uneven section
+        // profile keeps the far end from reading as a single pointed tail.
+        float thickness = upper ? 0.80 : hash_range(b.y ^ h.x, 0.27, 0.43);
+        float pinch = hash_range(h.z, 0.23, 0.75);
+        float tip = hash_range(h.z ^ b.y, 0.28, 0.53);
+        float spread = hash_range(b.w, 0.15, 0.34) * ((b.w & 1u) != 0 ? 1.0 : -1.0);
+        float3 p = upper ? root.xyz + shell * normalize(origin - root.xyz) : origin;
+        float2 r = width * float2(1.0, thickness);
+        float3 joint = origin;
+        for (uint j = 0; j < (forked ? 5u : 3u); ++j)
+        {
+            bool fork = j >= 3;
+            if (j == 3)
+            {
+                p = joint;
+                r = width * float2(0.62, 0.55 * thickness);
+            }
+            float t = fork ? float(j - 2) * 0.5 : float(j + 1) / 3.0;
+            float arc = 4.0 * t * (1.0 - t);
+            float3 pos = fork ? joint + span * (0.51 * t * along + spread * t * side + (0.7 * arch * arc + 0.09 * t) * up)
+                : origin + span * (t * along + arc * bend * side + (slope * t + arch * arc) * up);
+            pos.y = max(pos.y, record.place.y + width * (upper ? 0.18 : 0.50));
+            if (upper)
+            {
+                // Constrain the fork as well as the spine to the surface.
+                float3 delta = pos - root.xyz;
+                pos = root.xyz + delta * min(1.0, shell * rsqrt(max(dot(delta, delta), 1e-10)));
+            }
+            if (j == 0)
+                joint = pos;
+            float taper = fork ? (j == 3 ? 0.65 : 0.23) : (j == 0 ? 0.92 : j == 1 ? pinch : tip);
+            float2 next = width * taper * float2(1.0, thickness);
+            float opacity = extinction * (fork ? 0.70 : 1.0) * (upper ? 2.08 - 1.50 * t : 1.25 - 0.92 * t);
+            opacity *= 1.0 - 0.42 * t * t * t;
+            uint slot = first_slot + (fork ? branch + j - 3 : start + j);
+            store_ribbon(slot, p, pos, r, next, side, arch * 1.3, opacity, (upper ? 0.54 : 0.27) * (1.0 - t), low, high);
+            p = pos;
+            r = next;
+        }
+    }
+    low = WaveActiveMin(low);
+    high = WaveActiveMax(high);
+    return used;
+}
+
 // Constructive parallel growth of a cumulus cloud (humilis, mediocris, or congestus).
 // Returns total sphere count (including base wisps & fractus); `cloud_end` receives the
 // end of the core cloud before Layer 7 wisps/fractus, and `base_end` receives the end of
 // the flat interior base floor (`SPHERE_BASE` spheres after `base_end` are wispy apron patches).
-uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, out uint cloud_end, out uint base_end)
+uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, out uint cloud_end, out uint base_end, out uint ribbon_budget)
 {
     uint seed = record.seed.x;
     float scale = record.place.w;
@@ -3453,7 +3738,15 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
     uint outer_count = (total_wisp_items - plume_count) / 2u; // ~25% -> 0..2 outer streaks
     uint scud_count = total_wisp_items - plume_count - outer_count; // ~25% -> 0..2 rim scud
     uint shreds = total_wisp_items;
+    // Mediocris trade each six-sphere plume and nine body slots for
+    // up to five short strands. Keep the existing per-cloud allocation.
     uint kept_canon = min(plume_count * 6u + scud_count * 3u + outer_count * 4u, 26u);
+    ribbon_budget = 0;
+    if (kind == 1u)
+    {
+        ribbon_budget = 15u * plume_count;
+        kept_canon += ribbon_budget - 6u * plume_count;
+    }
     float fineness = cumulus_fineness();
     float depth_fineness = min(fineness / max(record.shape.x, 0.35), float(COARSE_SPHERE_BASE) / float(CUMULUS_SPHERES));
     // Give mounds the full 960 body+floret+shred slot budget (zero extra VRAM) so r <= 0.194
@@ -4033,7 +4326,7 @@ uint grow_cumulus(uint lane, uint first, CloudRecord record, uint full_limit, ou
         for (uint s_base = 0u; s_base < shreds && count < full_limit; s_base += GROW_THREADS)
         {
             uint s = s_base + lane;
-            bool active_s = s < shreds;
+            bool active_s = s < shreds && (ribbon_budget == 0 || s >= plume_count);
             bool is_plume = active_s && (s < plume_count);
             bool is_scud = active_s && !is_plume && (s < plume_count + scud_count);
             bool is_outer = active_s && !is_plume && !is_scud;
@@ -5385,6 +5678,7 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
 
     uint cloud_end = 0;
     uint base_end = 0;
+    uint ribbon_budget = 0;
     uint count = 0;
     if (cumulus && (record.seed.w & FRACTUS_PATCH) != 0)
     {
@@ -5394,7 +5688,7 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
     if (cumulus)
         count = cumulus_canopy_mode()
             ? grow_cumulus_canopy(lane, first, record, full_limit, cloud_end, base_end)
-            : grow_cumulus(lane, first, record, full_limit, cloud_end, base_end);
+            : grow_cumulus(lane, first, record, full_limit, cloud_end, base_end, ribbon_budget);
     else
     {
         count = grow_recipe_or_varied(lane, first, record, full_limit, record.shape.x != 0.0);
@@ -5437,6 +5731,9 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
         float reach = cumulus ? part_reach(part) : 0.0;
         float encoded_reach = is_base ? (-1.0 - reach) : reach;
         float4 tower_data = cumulus ? sphere_towers_target[first + k] : float4(0.0);
+        // Reuse the coarse-sort scratch until decay has selected its roots.
+        if (ribbon_budget > 0)
+            scratch_buckets[k] = asuint(tower_data.z);
         float wisp_stage = is_tower ? (cumulus_canopy_mode() ? tower_data.z : saturate(tower_data.z * 0.72 - 0.08)) : cloud_stage;
         // Tag Layer 7 base-wisp plumes/fractus AND macro wispy lower-apron patches (`k >= base_end && is_base`)
         // as `WISP_SCORE_SHRED` so they receive pure fluid wispy displacement and curl-warped strands.
@@ -5451,6 +5748,17 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
     low = WaveActiveMin(low);
     high = WaveActiveMax(high);
     GroupMemoryBarrierWithWaveSync();
+
+    // Keep ribbons out of the sphere band measurements and coarse proxy grid.
+    uint attached = 0;
+    float3 ribbon_low = FLOAT_MAX;
+    float3 ribbon_high = -FLOAT_MAX;
+    if (ribbon_budget > 0 && count < full_limit && cloud_end > 0)
+    {
+        attached = grow_decay(lane, group.x, record, base_end, cloud_end, first + count,
+            min(ribbon_budget, full_limit - count), ribbon_low, ribbon_high);
+        GroupMemoryBarrierWithWaveSync();
+    }
 
     // Measure 2 spheres per warp simultaneously (16 Fibonacci probes each), staging bands
     // in `cap_axis[k].zw` and flushing all `count` bands in coalesced 32-lane stores.
@@ -5684,7 +5992,9 @@ void grow(uint3 group: SV_GroupID, uint lane: SV_GroupIndex)
 
     if (lane != 0)
         return;
-    cloud_sizes_target[group.x] = count | (coarse_count << 16);
+    low = min(low, ribbon_low);
+    high = max(high, ribbon_high);
+    cloud_sizes_target[group.x] = (count + attached) | (coarse_count << 16);
     cloud_boxes_target[group.x] = count > 0 ? float4(0.5 * (low + high), 0.5 * distance(low, high)) : float4(record.place.xyz, 0.0);
 }
 

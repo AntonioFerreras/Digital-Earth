@@ -1672,23 +1672,47 @@ float eroded(float3 point, float kept, float voxel)
     return saturate((kept - gone) / max(1.0 - gone, FLOAT_MIN));
 }
 
+// Humilis and mediocris shed broader folds than loose fractus. Filter
+// them at the same physical scale used to sample the wind field.
+float mound_wisp_period()
+{
+    return 2.25 * bench.wisps_fine.x;
+}
+
 // In drifting cloud space the curl stretches downwind into long, thin
 // strands. A shorter, less stretched pattern breaks them into uneven lengths.
 // Sample once per voxel so adjoining segments share the same strands.
-float ribbon_fringe(float3 at, float voxel, float strength)
+float wind_filaments(float3 at, float gain, bool attached)
 {
-    float period = bench.wisps_fine.x;
-    float fine = wisps_resolved(voxel, period);
-    if (fine <= 0.0)
+    if (gain <= 0.0)
         return 0.0;
     float2 wind = bench.wind.xy;
     float along = dot(wind, at.xz);
     float across = dot(float2(-wind.y, wind.x), at.xz);
+    float period = attached ? mound_wisp_period() : bench.wisps_fine.x;
     float3 uv = float3(0.085 * along, at.y, 0.26 * across) / period;
+    // Keep a shorter aspect ratio on folds still attached to a cloud.
+    if (attached)
+        uv.x *= 1.75;
     float3 threads = curl_flow(uv * WISP_HIGH_CELLS, 2);
     float2 detail = wisps_sample(uv * float3(2.4, 0.85, 1.8));
-    float streak = smoothstep(0.07, 0.64, threads.z + 0.34 * threads.x + 0.82 * detail.y + 1.67 * detail.x);
-    return fine * min(strength * (0.44 + bench.wisps_fine.y), 1.2) * (streak - 0.39);
+    float field = threads.z + 0.34 * threads.x + (attached ? 0.35 : 0.82) * detail.y + 1.67 * detail.x;
+    float streak = attached ? smoothstep(-0.16, 0.9, field) : smoothstep(0.07, 0.64, field);
+    return gain * (streak - 0.39);
+}
+
+// Fray protruding folds of a mound in patches. The lower flanks of humilis
+// shed more strands than growing mediocris towers. Attached shreds already
+// mark torn air, so they need no patch mask.
+float2 mound_wisps(float3 point, float3 strands_at, float fine, float base, float shred, bool humilis)
+{
+    float2 broad = wisps_read(point, bench.wisps.y);
+    float patch = smoothstep(humilis ? -0.08 : -0.015, 0.17, broad.x + 0.32 * broad.y);
+    float amount = lerp(humilis ? 1.2 : 0.68, humilis ? 1.8 : 1.5, base);
+    float strands = wind_filaments(strands_at, fine * lerp(amount * patch, 1.9, shred), true);
+    // Bias strands toward the outer channel and keep the displacement inside
+    // the same conservative bounds used to select bricks and skip interiors.
+    return clamp(broad + float2(1.45, 0.55) * strands, billow_scales.wisps.x, billow_scales.wisps.y);
 }
 
 // Ribbons never enter the mound nearest-two or solid-interior tests. Evaluate
@@ -1725,7 +1749,8 @@ float ribbon_density(float3 point, uint count, float voxel, uint octant)
             noise = clamp(strength * (0.79 * n.x + 1.22 * n.y), -0.84, RIBBON_SKIRT - 1.0) * resolved;
 
             // Bend the strands mostly with the broad curl to keep them continuous.
-            fringe = resolved * ribbon_fringe(point - drift + 0.53 * sweep + 0.13 * flow, voxel, strength);
+            float gain = wisps_resolved(voxel, bench.wisps_fine.x) * min(strength * (0.44 + bench.wisps_fine.y), 1.2);
+            fringe = resolved * wind_filaments(point - drift + 0.53 * sweep + 0.13 * flow, gain, false);
         }
     }
     float density = 0.0;
@@ -1793,6 +1818,12 @@ float2 base_draws(float3 point, uint cloud)
         c[k] = float2(hash_unit(h.x), hash_unit(h.y));
     }
     float2 val = lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y);
+    float decay = smoothstep(0.55, 1.0, rec.lifecycle());
+    float spread = bench.bases.y * lerp(0.75, 1.65, decay);
+    // Keep gentle, broad undulations in the condensation level of
+    // mound mediocris. Leave the finer breakup to the exposed sides.
+    if ((bench.options.z & CLOUD_BENCH_CUMULUS_CANOPY) == 0 && rec.shape.y == 1.0)
+        return float2(0.56 * spread * (2.0 * val.x - 1.0), val.y);
     // Second finer octave breaks the LCL condensation plane into ragged multi-scale patches.
     float2 p2 = p * 2.4;
     float2 cell2 = floor(p2);
@@ -1807,8 +1838,7 @@ float2 base_draws(float3 point, uint cloud)
     }
     float fine = lerp(lerp(c2[0], c2[1], f2.x), lerp(c2[2], c2[3], f2.x), f2.y);
     float spread_n = lerp(val.x, fine, 0.30);
-    float decay = smoothstep(0.55, 1.0, rec.lifecycle());
-    return float2(bench.bases.y * lerp(0.75, 1.65, decay) * (2.0 * spread_n - 1.0), val.y);
+    return float2(spread * (2.0 * spread_n - 1.0), val.y);
 }
 
 // The `base_draws` read last, which a point straight above or below it of the same
@@ -2044,7 +2074,20 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
     // plumes/shreds, while smoothing the flat interior underside.
     float flat_under = smoothstep(0.32, 0.98, down);
     float under_keep = lerp(1.0 - pow(flat_under, bench.edges.w), 1.0, shred);
-    float pushed = wisps_move() * wisped * under_keep;
+    // Halve the combined base and tower displacement for mound humilis and
+    // mediocris without changing the wisp masks or the noise frequencies.
+    bool mound = (bench.options.z & CLOUD_BENCH_CUMULUS_CANOPY) == 0 && cached_rec.shape.y < 2.0;
+    float above_floor = 1.0;
+    if (mound && cached_rec.shape.y == 1.0)
+    {
+        // Base sphere centres sit on the condensation plane. Even a
+        // horizontal sphere normal can belong to the flat underside.
+        float above = point.y - (profile.x - bench.bases.x);
+        float transition = min(0.20 * cached_rec.shape.z, 160.0 / bench.origin.w);
+        above_floor = smoothstep(0.0, transition, above);
+        under_keep *= lerp(0.18, 1.0, above_floor);
+    }
+    float pushed = wisps_move() * wisped * under_keep * (mound ? 0.5 : 1.0);
     // Exact local wisp_noise bounds BEFORE the displaced-surface loop:
     // `wisp_push` interpolates between `wnoise.x` and `wnoise.y`, so its exact value
     // lies strictly in `[min(wnoise.x, wnoise.y), max(wnoise.x, wnoise.y)] * wisp_amp`.
@@ -2053,13 +2096,20 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
     float2 swing = float2(0.0);
     if (wisp_amp > 0.0)
     {
-        // A shred's or base-wisp plume's wisps are carried along curl flow to bend their
-        // strands into fluid filaments; an eddy a voxel cannot hold carries nothing.
-        float3 read_at = point;
-        float carry = 2.2 * bench.wisps_fine.z * saturate(bench.wisps_fine.w / voxel - 1.0);
-        if (carry > 0.0 && shred > 0.0)
-            read_at += shred * carry * curl_flow((point - float3(bench.sky.z, 0.0, bench.sky.w)) / bench.wisps_fine.w, 0);
-        wnoise = wisps_noise(read_at, voxel);
+        float3 at = point - float3(bench.sky.z, 0.0, bench.sky.w);
+        float carry = bench.wisps_fine.z * saturate(bench.wisps_fine.w / voxel - 1.0);
+        float fine = mound ? sqrt(saturate(bench.wisps_fine.y)) * wisps_resolved(voxel, mound_wisp_period()) : 0.0;
+        float3 flow = 0.0;
+        if (carry > 0.0 && (shred > 0.0 || fine > 0.0))
+            flow = carry * curl_flow(at / bench.wisps_fine.w, 0);
+        float3 read_at = point + (2.2 * shred + fine) * flow;
+        if (fine > 0.0)
+        {
+            float base = lerp(float(second.w == SPHERE_BASE), float(first.w == SPHERE_BASE), weight);
+            wnoise = mound_wisps(read_at, at + 0.83 * flow, fine, base, shred, cached_rec.shape.y == 0.0);
+        }
+        else
+            wnoise = wisps_noise(read_at, voxel);
         swing = wisp_amp * float2(min(wnoise.x, wnoise.y), max(wnoise.x, wnoise.y));
     }
     // Exact local empty-air early-out: rejects ~85% of wisp-halo air voxels with 0 billow reads.
@@ -2163,6 +2213,9 @@ float cumulus_density(float3 point, float height, uint count, uint wave, bool us
     // the edge.
     float strength = lerp(edge_thinning(nearest.y, second, point.y), edge_thinning(nearest.x, first, point.y), mixed);
     float outside = 1.0 - saturate((0.5 * fade - edge) / thinning);
+    // Preserve a soft, continuous floor where edge erosion would
+    // otherwise cut holes through the thin condensation layer.
+    strength *= lerp(0.61, 1.0, above_floor);
     return density * eroded(point, 1.0 - strength * outside * outside, voxel);
 }
 

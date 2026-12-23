@@ -400,7 +400,7 @@ pub const CloudBench = struct {
     /// what a longer one leaves open; and it lies up to `cumulus_fractus_lift` of its
     /// cloud's depth over where the air condenses, a shred higher up having no flat
     /// underside.
-    cumulus_fractus_core: f64 = 8,
+    cumulus_fractus_core: f64 = 64,
     cumulus_fractus_stretch: f64 = 1.4,
     cumulus_fractus_lift: f64 = 0.3,
     /// How large a shred's sphere reads its wisps beside it, of what a row's sphere of
