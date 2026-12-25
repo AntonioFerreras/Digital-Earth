@@ -1,14 +1,14 @@
-// The cloud bench (src/render/CloudBench.zig): clouds lit by the sun and the sky
-// (modes/cloud_bench_sky.slang), read from the bricks of voxels each frame makes
-// (clouds/brick_map.slang) and rendered two ways into accumulations of their own,
-// which `resolve_main` shows. The reference path-traces them exactly; the
-// approximation marches them once, its light the sun's single scattering, `Octaves`'
-// or the sphere light's (clouds/sphere_light.slang). The droplets are grey, so paths
-// carry one throughput.
+// The cloud bench (src/render/CloudBench.zig) renders the same bricks
+// into two independent accumulations. The reference tracks air, ice and
+// droplets together on a spectral path (clouds/reference.slang). The
+// approximation marches the bricks and composites the RGB atmosphere.
+// resolve_main displays either estimate or compares them.
 
 import atmosphere.media;
 import atmosphere.phase;
 import clouds.air;
+import clouds.cirrus;
+import clouds.reference;
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.cloud_record;
@@ -113,8 +113,9 @@ struct Light
     // lights and dims the clouds, and the air behind is the sky, `passed` of whose
     // light the clouds let through; without it the whole air behind them. With the
     // sky off there is no air.
-    float3 through_air(float3 dir, float3 cloud, float3 passed, float depth, float jitter)
+    float3 through_air(float3 dir, float3 cloud, float3 passed, float depth, float jitter, float sun_jitter, out float2 ice_hit)
     {
+        ice_hit = float2(-1.0, 0.0);
         if (!sky)
             return cloud;
         float3 origin = frame.camera_position.xyz;
@@ -124,7 +125,17 @@ struct Light
         float split = aerial ? clamp(depth * bench.origin.w, span.x, span.y) : span.x;
         AirMarch front;
         bool ground = air_hits_ground(origin, dir);
-        air.march(span.x, span.y, split, front, ground);
+        float ice_t;
+        // The opaque ends of the marches need no ice
+        // behind the lower cloud. The near side is still visible from above.
+        float stop = depth >= 0.0 && all(passed == 0.0) ? min(span.y, depth * bench.origin.w) : span.y;
+        // The ice centroid changes with the view phase. Reuse the sun
+        // walk phase for its shadow so the two offsets vary independently.
+        float4 ice = cirrus_layer(air.air, origin, dir, float2(span.x, stop), jitter, ice_t, false, sun_jitter, true);
+        if (!aerial && ice_t > span.x && ice_t < depth * bench.origin.w)
+            split = ice_t;
+        ice_hit = float2(ice_t / bench.origin.w, ice.a);
+        air.march(span.x, span.y, split, front, ground, 0.0, ice_t, ice);
         // At horizon range a ray can leave the planet again and meet
         // the far cloud layer. The intervening surface occludes it.
         if ((bench.options.z & CLOUD_BENCH_DISTANT_MOUNDS) != 0 && ground && depth * bench.origin.w > span.y)
@@ -132,6 +143,12 @@ struct Light
         // The air behind the clouds is what the whole march gathers past `front`, as the
         // camera sees it: already dimmed by the air in front.
         return front.light() + front.transmittance * cloud + passed * (air.light() - front.light());
+    }
+
+    float3 through_air(float3 dir, float3 cloud, float3 passed, float depth, float jitter)
+    {
+        float2 unused;
+        return through_air(dir, cloud, passed, depth, jitter, 0.5, unused);
     }
 };
 
@@ -176,56 +193,7 @@ void reference_main(uint3 thread: SV_DispatchThreadID)
     CameraRay ray = CameraRay(thread.xy, frame.frame.yz, bench.samples.x, true, float2(0.0));
     if (!ray.s.valid)
         return;
-    Light light = Light();
-    bool sun_on = (bench.options.z & CLOUD_BENCH_SUN) != 0;
-    Air ref_air = Air();
-    float3 sun = light.sun_direction;
-    float extinction = bench_extinction();
-    float3 pos = ray.pos;
-    float3 dir = ray.dir;
-    // The cascade the path's last collision lay in, which the next walk starts by.
-    uint cascade = 0;
-    float3 radiance = 0.0;
-    // Where along the view the path's first collision lies, or nowhere.
-    float first = -1.0;
-    for (uint bounce = 0; bounce < bench.options.y; bounce++)
-    {
-        float t = brick_collision(pos, dir, cascade, extinction, ray.s.rng);
-        if (t < 0.0)
-        {
-            if (bounce > 0 && light.sky)
-            {
-                if ((bench.options.z & CLOUD_BENCH_SPATIAL_SKY) != 0)
-                {
-                    float3 world = bench.origin.xyz + pos * bench.origin.w;
-                    float r = length(world);
-                    if (r < PLANET_RADIUS + 1.0)
-                        world *= (PLANET_RADIUS + 1.0) / max(r, 1.0);
-                    float2 span = air_span(world, dir);
-                    AirMarch air = AirMarch(world, dir, ray.s.rng.next4().x, true);
-                    AirMarch unused;
-                    air.march(span.x, span.y, span.y, unused, air_hits_ground(world, dir));
-                    radiance += air.light();
-                }
-                else
-                    radiance += light.sky_radiance(dir);
-            }
-            break;
-        }
-        if (bounce == 0)
-            first = t;
-        pos += t * dir;
-        cascade = cascade_of(pos, cascade);
-        bool reduce_peak = bounce > 0;
-        if (sun_on)
-        {
-            float3 local_sun = ref_air.sun_irradiance(bench.origin.xyz + pos * bench.origin.w, sun);
-            if (any(local_sun > 0.0))
-                radiance += local_sun * cloud_phase(dot(dir, sun), reduce_peak) * brick_transmittance(pos, sun, cascade, extinction, ray.s.rng);
-        }
-        dir = sample_cloud_phase(ray.s.rng.next4().xyz, dir, reduce_peak);
-    }
-    radiance = light.through_air(ray.dir, radiance, float3(first < 0.0 ? 1.0 : 0.0), first, ray.s.rng.next4().x);
+    float3 radiance = reference_radiance(ray.pos, ray.dir, bench_extinction(), ray.s.rng);
     float3 sum = bench.samples.x == 0 ? float3(0.0) : bench_reference[ray.s.pixel].rgb;
     bench_reference[ray.s.pixel] = float4(sum + (all(isfinite(radiance)) ? radiance : float3(0.0)), 1.0);
 }
@@ -384,7 +352,7 @@ struct ViewMarch : IViewMarch
         {
             float2 offsets = rng.next4().xy;
             if (sun_shines)
-                radiance += weight * light.sun * octaves.sun_light(brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, octaves.sun_depth_max, offsets.x));
+                radiance += weight * light.sun * cirrus_beam(cascade, position) * octaves.sun_light(brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, octaves.sun_depth_max, offsets.x));
             if (light.sky)
             {
                 float4 out_of = cloud_outwards(position, camera);
@@ -397,7 +365,7 @@ struct ViewMarch : IViewMarch
             // isotropic one times exp(-depth), is below exp(-bench.medium.w): the
             // forward peak would show a cut at a fixed depth.
             float depth_max = bench.medium.w + log(max(4.0 * PI * single_phase, 1.0));
-            radiance += weight * light.sun * single_phase * exp(-brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, depth_max, rng.next4().x));
+            radiance += weight * light.sun * cirrus_beam(cascade, position) * single_phase * exp(-brick_optical_depth(position, light.sun_direction, cascade, full, FLOAT_MAX, depth_max, rng.next4().x));
         }
         transmittance *= exp(-step_depth);
     }
@@ -454,6 +422,16 @@ float march_bricks<M : IViewMarch>(inout M march, float3 pos, float3 dir, float 
     return covered.x > 0.0 ? covered.y / covered.x : -1.0;
 }
 
+void store_approximation(uint2 pixel, float3 radiance, float passed, float depth, float2 ice_hit)
+{
+    float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[pixel];
+    bench_approximation[pixel] = sum + float4(radiance, 1.0 - passed * (1.0 - ice_hit.y));
+    // Reproject distant ice where it contributes more than the lower layer.
+    float ice_weight = ice_hit.y * (depth >= 0.0 && depth < ice_hit.x ? passed : 1.0);
+    float cloud_weight = (1.0 - passed) * (depth > ice_hit.x ? 1.0 - ice_hit.y : 1.0);
+    bench_depth[pixel] = ice_weight > max(0.01, cloud_weight) ? ice_hit.x : depth;
+}
+
 // The approximation: the sun's single scattering, or with more bounces the octaves'
 // light.
 [shader("compute")]
@@ -466,10 +444,9 @@ void approximation_main(uint3 thread: SV_DispatchThreadID)
     float4 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     ViewMarch march = ViewMarch(ray.pos, ray.dir, bench.options.y > 1);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
-    float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);
-    float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
-    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - march.transmittance);
-    bench_depth[ray.s.pixel] = depth;
+    float2 ice_hit;
+    float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z, phases.y, ice_hit);
+    store_approximation(ray.s.pixel, radiance, march.transmittance, depth, ice_hit);
 }
 
 // The sphere light's march along the view (clouds/sphere_graph.slang). The sun's beam
@@ -562,7 +539,7 @@ struct LightMarch : IViewMarch
             float forward = forward_series(towards + view_depth + 0.5 * extinction * dt, single_phase, series_angle);
             // The nodes hold the whole less this beam there, which the paths' noise may
             // leave below none.
-            radiance += light.sun * (rescaled * max(exp(-share * towards) + fluence.x, 0.0) + extinction * dt * forward);
+            radiance += light.sun * cirrus_beam(cascade, position) * (rescaled * max(exp(-share * towards) + fluence.x, 0.0) + extinction * dt * forward);
         }
         radiance += rescaled * fluence.yzw;
         transmittance *= exp(-step_depth);
@@ -690,7 +667,7 @@ struct NetworkMarch : IViewMarch
             if (dot(delta, delta) > 400.0)
             {
                 sun_pos = position;
-                local_sun = air.sun_irradiance(bench.origin.xyz + position * bench.origin.w, sun_dir);
+                local_sun = air.sun_irradiance(bench.origin.xyz + position * bench.origin.w, sun_dir) * cirrus_beam(cascade, position);
             }
             if (any(local_sun > 0.0))
             {
@@ -1015,7 +992,7 @@ void view_network_points(uint3 group: SV_GroupID, uint index: SV_GroupIndex)
             : -log(max(cascade_shadow(c, pos, view_sun_shadow_band()), 1e-6)) / (1.0 - cloud_phase_mean_cosine(true));
         float past = max(sun_ray_depth(c, pos) - towards, 0.0);
         float onward = asfloat(bench_pixel_points[3 * pixel + 2][at - bench_pixel_points[3 * pixel + 1].y]);
-        radiance = view_light_radiance(index, pos, view, c, towards, past, onward, density);
+        radiance = view_light_radiance(bench_sun, index, pos, view, c, towards, past, onward, density);
     }
     bench_points[at] = uint4(asuint(radiance), 0);
 }
@@ -1031,8 +1008,14 @@ void view_network_gather(uint3 thread: SV_DispatchThreadID)
         return;
     float4 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     uint pixel = ray.s.pixel.y * bench.render.x + ray.s.pixel.x;
-    uint4 marched = bench_pixel_points[3 * pixel];
-    uint4 points = bench_pixel_points[3 * pixel + 1];
+    // With no liquid volumes the host skips both the march and network.
+    uint4 marched = uint4(0, 0, 0, asuint(1.0));
+    uint4 points = uint4(asuint(-1.0), 0, 0, 0);
+    if (pool.counts.x != 0)
+    {
+        marched = bench_pixel_points[3 * pixel];
+        points = bench_pixel_points[3 * pixel + 1];
+    }
     // Full opacity shares weigh 1 / shares each; the last partial share's point weighs
     // exactly the opacity left over, so thin cloud never drops to no point or jumps a share.
     uint count = points.z & 15u;
@@ -1045,10 +1028,9 @@ void view_network_gather(uint3 thread: SV_DispatchThreadID)
     float3 radiance = asfloat(marched.xyz) + lit;
     float transmittance = asfloat(marched.w);
     float depth = asfloat(points.x);
-    radiance = Light().through_air(ray.dir, radiance, float3(transmittance), depth, phases.z);
-    float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
-    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - transmittance);
-    bench_depth[ray.s.pixel] = depth;
+    float2 ice_hit;
+    radiance = Light().through_air(ray.dir, radiance, float3(transmittance), depth, phases.z, phases.y, ice_hit);
+    store_approximation(ray.s.pixel, radiance, transmittance, depth, ice_hit);
 }
 
 // The approximation by the sphere light. The rescaled medium counts the light the
@@ -1064,10 +1046,9 @@ void sphere_light_main(uint3 thread: SV_DispatchThreadID)
     float4 phases = step_phases(ray.s.pixel, bench.render.z + frame.frame.w, ray.s.rng);
     LightMarch march = LightMarch(ray.dir, phases.y);
     float depth = march_bricks(march, ray.pos, ray.dir, phases.x, ray.s.rng);
-    float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z);
-    float4 sum = bench.samples.y == 0 ? float4(0.0) : bench_approximation[ray.s.pixel];
-    bench_approximation[ray.s.pixel] = sum + float4(radiance, 1.0 - exp(-march.view_depth));
-    bench_depth[ray.s.pixel] = depth;
+    float2 ice_hit;
+    float3 radiance = march.light.through_air(ray.dir, march.radiance, float3(march.transmittance), depth, phases.z, phases.y, ice_hit);
+    store_approximation(ray.s.pixel, radiance, exp(-march.view_depth), depth, ice_hit);
 }
 
 // The optical depth along the view past which the preview shows the cloud opaque.

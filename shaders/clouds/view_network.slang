@@ -4,13 +4,13 @@
 // 2023's MRPNN reads the cloud so). Its lengths are in transport mean free paths.
 
 import atmosphere.phase;
-import atmosphere.scattering_luts;
 import clouds.air;
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.light_network;
 import clouds.sky_probes;
 import common.constants;
+import common.spherical_harmonics;
 import shared.bindings;
 import shared.uniforms;
 
@@ -195,7 +195,7 @@ static groupshared uint s_view_hdr[VIEW_HDR_WORDS];
 // Per input its mean, its scale, and what a stencil tap is squashed by, 0 for none.
 static groupshared float3 s_view_norm[VIEW_INPUTS];
 static groupshared float s_sun_depths_w[VIEW_SUN_FLOATS * VIEW_WIDTH];
-static groupshared float3 s_air_coeff[4];
+static groupshared float3 s_sun;
 static groupshared uint s_view_brick_rows[2 * BRICK_CASCADES_MAX];
 static groupshared float s_cascade_edge[BRICK_CASCADES_MAX];
 static groupshared float s_cascade_inv_edge[BRICK_CASCADES_MAX];
@@ -215,8 +215,6 @@ public void load_view_network_shared(uint thread_index, uint group_size, uint pe
         s_view_norm[i] = view_weights.Load<float4>(VIEW_NORM_AT + 16 * i).xyz;
     for (uint i = thread_index; i < VIEW_SUN_FLOATS * VIEW_WIDTH; i += group_size)
         s_sun_depths_w[i] = view_weights.Load<float>(sun_depths_at + 4 * i);
-    for (uint i = thread_index; i < 4; i += group_size)
-        s_air_coeff[i] = bench_air.Load(int3(int(i), int(AIR_COEFFICIENTS_ROW), 0)).rgb;
     for (uint i = thread_index; i < 2 * BRICK_CASCADES_MAX; i += group_size)
         s_view_brick_rows[i] = i < 2 * bricks.size.y ? brick_rows[i] : 0u;
     for (uint i = thread_index; i < BRICK_CASCADES_MAX; i += group_size)
@@ -232,21 +230,11 @@ public void load_view_network_shared(uint thread_index, uint group_size, uint pe
     }
     if (thread_index == 0)
     {
+        s_sun = bench_air.Load(int3(AIR_SUN, AIR_COEFFICIENTS_ROW, 0)).rgb;
         s_sun_shadow_band = float2(sun_shadow_band[0], sun_shadow_band[1]);
         s_view_has_pending = pending_remaining != 0 ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
-}
-
-float3 view_sun_irradiance(float3 world_pos, float3 sun_dir)
-{
-    ColumnDensity col = ColumnDensity(column_density_lut, world_pos, sun_dir);
-    if (!col.visible)
-        return 0.0;
-    float3 depth = s_air_coeff[AIR_RAYLEIGH] * col.density.x
-                 + s_air_coeff[AIR_MIE] * col.density.y
-                 + s_air_coeff[AIR_OZONE] * col.density.z;
-    return s_air_coeff[AIR_SUN] * exp(-depth);
 }
 
 public float3 view_cascade_corner(uint cascade)
@@ -358,12 +346,21 @@ uint pack_half2(half lo, half hi)
     return uint(asuint16(lo)) | (uint(asuint16(hi)) << 16);
 }
 
+// A brighter probe usually sees sunlit ice. Its extra energy is less
+// blue than the clear sky. Keep the clear-sky colour for attenuation.
+float3 probe_light(float3 sky, float2 uv)
+{
+    float ratio = probe_gain(uv);
+    float3 excess = lerp(sky, float3(dot(sky, float3(0.2126, 0.7152, 0.0722))), 0.8);
+    return min(ratio, 1.0) * sky + max(0.0, ratio - 1.0) * excess;
+}
+
 // Full view-network radiance (sun multiple-scatter + sky + optional spatial sky probes)
 // at `pos` in `cascade`, streaming each stencil level through bank-conflict-free
 // `s_level_packed` into InferencingOptimal CoopVec matrices with a 64-VGPR CoopVec
 // footprint and zero dynamic CoopVec indexing.
 // Requires `load_view_network_shared` to have been called by the workgroup.
-public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, uint cascade, float towards, float past, float onward, float density)
+public float3 view_light_radiance(Texture2D<float4> global_sun, uint thread_index, float3 pos, float3 view, uint cascade, float towards, float past, float onward, float density)
 {
     towards = isfinite(towards) ? max(towards, 0.0) : 16384.0;
     past = isfinite(past) ? max(past, 0.0) : 0.0;
@@ -536,7 +533,8 @@ public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, ui
             {
                 float v = float(nodes[node]);
                 float w = isfinite(v) ? exp(clamp(v, VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX)) : 0.0;
-                sky_lit += w * bench_sky_nodes_table.SampleLevel(linear_clamp, float3(sky_uv, float(node)), 0.0).rgb;
+                sky_lit += w * (cirrus_enabled() ? global_sun.Load(int3(1 + SH3_COUNT + node, 0, 0)).rgb
+                    : bench_sky_nodes_table.SampleLevel(linear_clamp, float3(sky_uv, float(node)), 0.0).rgb);
             }
             sky_lit = max(sky_lit, 0.0);
         }
@@ -551,8 +549,8 @@ public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, ui
                     float v = float(nodes[node]);
                     float w = isfinite(v) ? exp(clamp(v, VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX)) : 0.0;
                     float2 uv = probe.node_luminance(node);
-                    float ratio = uv.x > 1e-7 ? saturate(uv.y / uv.x) : 1.0;
-                    sky_lit += (w * ratio) * bench_sky_nodes_table.SampleLevel(linear_clamp, float3(sky_uv, float(node)), 0.0).rgb;
+                    float3 sky = bench_sky_nodes_table.SampleLevel(linear_clamp, float3(sky_uv, float(node)), 0.0).rgb;
+                    sky_lit += w * probe_light(sky, uv);
                 }
             }
             else
@@ -563,8 +561,8 @@ public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, ui
                     float v = float(nodes[node]);
                     float w = isfinite(v) ? exp(clamp(v, VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX)) : 0.0;
                     float2 uv = probe.node_luminance_unblended(node);
-                    float ratio = uv.x > 1e-7 ? saturate(uv.y / uv.x) : 1.0;
-                    sky_lit += (w * ratio) * bench_sky_nodes_table.SampleLevel(linear_clamp, float3(sky_uv, float(node)), 0.0).rgb;
+                    float3 sky = bench_sky_nodes_table.SampleLevel(linear_clamp, float3(sky_uv, float(node)), 0.0).rgb;
+                    sky_lit += w * probe_light(sky, uv);
                 }
             }
             sky_lit = max(sky_lit, 0.0);
@@ -607,7 +605,7 @@ public float3 view_light_radiance(uint thread_index, float3 pos, float3 view, ui
     float sun_val = float(sun[0]);
     float sun_weight = isfinite(sun_val) ? exp(clamp(sun_val, VIEW_OUTPUT_MIN, VIEW_OUTPUT_MAX)) : 0.0;
     float3 local_sun = (bench.options.z & CLOUD_BENCH_SUN) != 0
-        ? view_sun_irradiance(world, frame.sun_direction.xyz)
+        ? s_sun * solar_transmission(world, frame.sun_direction.xyz)
         : float3(0.0);
-    return local_sun * sun_weight + sky_lit;
+    return local_sun * cirrus_beam(cascade, pos) * sun_weight + sky_lit;
 }

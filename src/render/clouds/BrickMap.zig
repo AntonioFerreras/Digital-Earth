@@ -99,6 +99,8 @@ count_bricks_drain_kernel: CloudBench.Kernel,
 /// `fill_bricks` for a cumulus sky, a thread to a run of samples.
 cumulus_fill: CloudBench.Kernel,
 bounds_kernel: ?CloudBench.Kernel,
+/// The previous build updated every collision bound its voxels needed.
+bounds_valid: bool = false,
 /// Base cascade-0 brick edge from Settings (before dynamic FOV/altitude scaling).
 base_edge: f32,
 /// Target FOV/altitude scale tier (-1 = 0.7x, 0 = 1x, +1 = 2x).
@@ -136,7 +138,7 @@ const cursor_words = 36;
 const cursor_pending_remaining = 29;
 const pending_ring = 16;
 /// Word offsets inside `indirect` (matching IND_* in shaders/modes/cloud_bricks.slang).
-const ind_words = 105;
+const ind_words = 108;
 const ind_scatter_pending = 0;
 const ind_count_pending = 3;
 const ind_clear_lists = 6;
@@ -151,6 +153,7 @@ const ind_pyramid_halve_base = 72;
 const ind_collect_pending = 96;
 const ind_drain_fill = 99;
 const ind_sun_trace_far = 102;
+pub const ind_sky_probes = 105;
 const build_flag_force_lists: u32 = 1 << 0;
 const build_flag_any_made: u32 = 1 << 1;
 
@@ -416,7 +419,8 @@ pub fn init(device: gpu.Device, settings: Settings) gpu.Kernel.LayoutError!Brick
         .format = .rg16_float,
         .width = shadow_side,
         .height = shadow_side,
-        .depth_or_layers = settings.cascades * shadow_slices,
+        // All cumulus slices first, then one cirrus transmission plane per cascade.
+        .depth_or_layers = settings.cascades * (shadow_slices + 1),
         .usage = .{ .shader_resource = true, .unordered_access = true },
         .label = "cloud shadows on the air",
     });
@@ -1405,11 +1409,39 @@ pub fn build(map: *BrickMap, run: CloudBench.Run, pool_threads: u32, cumulus: bo
     );
 }
 
-/// Finds the most the density reads in each brick `build` gave a slot, which the
-/// kernels that track collisions take a brick's majorant from.
-pub fn bound(map: *BrickMap, run: CloudBench.Run) gpu.Error!void {
+const BoundPass = enum {
+    skip,
+    all,
+    fresh,
+
+    fn choose(needed: bool, valid: bool, kept: bool) BoundPass {
+        if (!needed) return .skip;
+        // Cold builds can drain the overflow queue twice, overwriting
+        // the first fill's list. Re-entering PT also needs all slots.
+        return if (valid and kept) .fresh else .all;
+    }
+};
+
+test "bench collision bounds follow fills only on consecutive kept frames" {
+    try std.testing.expectEqual(BoundPass.all, BoundPass.choose(true, false, false));
+    try std.testing.expectEqual(BoundPass.fresh, BoundPass.choose(true, true, true));
+    try std.testing.expectEqual(BoundPass.all, BoundPass.choose(true, true, false));
+    try std.testing.expectEqual(BoundPass.skip, BoundPass.choose(false, true, true));
+    try std.testing.expectEqual(BoundPass.all, BoundPass.choose(true, false, true));
+}
+
+/// Slot majorants depend only on voxels. On a kept frame both new claims
+/// and detail upgrades pass through brick_fresh, including recycled slots.
+pub fn bound(map: *BrickMap, run: CloudBench.Run, needed: bool) gpu.Error!void {
+    const pass = BoundPass.choose(needed, map.bounds_valid, map.shared.refresh[0] != 0);
+    map.bounds_valid = false;
+    if (pass == .skip) return;
     const kernel = try CloudBench.Kernel.ensure(&map.bounds_kernel, run.mode.device, "modes/cloud_bricks", "bound_bricks");
-    try run.dispatchIndirect(kernel, map.arguments, 0);
+    const previous = map.shared.lists[3];
+    defer map.shared.lists[3] = previous;
+    map.shared.lists[3] = @intFromBool(pass == .fresh);
+    try run.dispatchIndirect(kernel, if (pass == .fresh) map.fill_arguments else map.arguments, 0);
+    map.bounds_valid = true;
     try run.lap("bricks: bounds");
 }
 

@@ -37,6 +37,8 @@ clouds_room: u32,
 frames: u32,
 /// Remaining periodic regrow rounds after a cloud/billow shape edit (0 = skip periodic regrow).
 dirty_rounds: u32,
+/// Remaining budgeted placement passes after the last input change.
+placement_passes: u32 = 0,
 /// Whether the sky's sphere pool has completed its initial unbudgeted cold build.
 initialized: bool,
 
@@ -250,14 +252,18 @@ pub fn place(spheres: *Spheres, device: gpu.Device, records: []const Record) gpu
     spheres.shared.counts[2] = 0;
     spheres.shared.drift[3] = 0;
     spheres.shared.footprint[1] = 0;
-    if (held.len > 0 and std.mem.eql(u8, std.mem.sliceAsBytes(held), std.mem.sliceAsBytes(records))) return;
+    // The count alone hides any old records. An empty sky has no uploads
+    // to synchronize with draws still in flight.
+    if (records.len == 0) {
+        spheres.shared.counts[0] = 0;
+        return;
+    }
+    if (std.mem.eql(u8, std.mem.sliceAsBytes(held), std.mem.sliceAsBytes(records))) return;
     // Frames in flight may still read what the upload replaces.
     try device.waitIdle();
-    if (records.len > 0) {
-        try spheres.records.upload(device, 0, std.mem.sliceAsBytes(records));
-        const every: [scene.CloudBench.volume_count]u32 = @splat(1);
-        try spheres.grows.upload(device, 0, std.mem.sliceAsBytes(every[0..records.len]));
-    }
+    try spheres.records.upload(device, 0, std.mem.sliceAsBytes(records));
+    const every: [scene.CloudBench.volume_count]u32 = @splat(1);
+    try spheres.grows.upload(device, 0, std.mem.sliceAsBytes(every[0..records.len]));
     @memcpy(spheres.placed[0..records.len], records);
     spheres.shared.counts[0] = @intCast(records.len);
 }
@@ -302,7 +308,7 @@ pub fn forget(spheres: *Spheres) void {
 /// Grows the spheres of the clouds that grow this frame, a sky's in `rounds`, with
 /// their billows' bands. When `budget > 0` and the sky is already initialized, caps
 /// `!same` regrows per frame and skips periodic rounds once `dirty_rounds` drains to 0.
-pub fn make(spheres: *Spheres, run: CloudBench.Run, rounds: u32, budget: u32) gpu.Error!void {
+pub fn make(spheres: *Spheres, run: CloudBench.Run, rounds: u32, budget: u32, changed: bool) gpu.Error!void {
     assert(std.math.isPowerOfTwo(rounds));
     const clouds = spheres.shared.counts[0];
     if (clouds == 0) return;
@@ -314,6 +320,17 @@ pub fn make(spheres: *Spheres, run: CloudBench.Run, rounds: u32, budget: u32) gp
     spheres.frames +%= 1;
     spheres.initialized = true;
     if (spheres.shared.counts[2] > 0) {
+        // place_clouds admits up to budget changed tiles per pass. Even
+        // when every tile changes, this many identical passes suffice.
+        // Cold placement visits all tiles without a budget. A shifted
+        // brick grid still needs the distant tiles for its new voxels.
+        if (cold) {
+            spheres.placement_passes = 0;
+        } else if (changed) {
+            spheres.placement_passes = std.math.divCeil(u32, clouds, budget) catch unreachable;
+        }
+        if (!cold and active_rounds == 0 and !run.mode.bricks.any_made and spheres.placement_passes == 0) return;
+        spheres.placement_passes -|= 1;
         const tiles = spheres.distantTiles();
         try spheres.reserveDistant(run.shared.device, tiles);
         // The distant grid is only sampled during voxel fill.

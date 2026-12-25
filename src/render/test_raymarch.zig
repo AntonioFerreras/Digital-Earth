@@ -35,6 +35,7 @@ const Fixture = struct {
             .network = null,
             .lut4d = null,
             .cloud_volumes = @splat(null),
+            .clouds_room = (scene.CloudBench{}).cloudsRoom(),
             .earth_maps = undefined,
             .tiles = undefined,
         };
@@ -180,4 +181,27 @@ test "multiple-scattering LUT matches its bake and is physical" {
     for (size[0] / 2 + 1..size[0]) |u| try testing.expect(at(table, u, 0, middle, 1) > at(table, u - 1, 0, middle, 1));
     try testing.expect(at(table, size[0] - 1, size[1] - 1, middle, 1) < at(table, size[0] - 1, 0, middle, 1));
     try testing.expect(at(table, size[0] - 1, 0, middle, 0) > at(table, size[0] - 1, 0, middle, 3));
+}
+
+test "solar disk clips at the local horizon and integrates atmospheric transmission" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+
+    const cases = [_]f32{
+        0,     -1.1, 650,
+        0,     0,    650,
+        2000,  0,    550,
+        10500, -0.5, 690,
+        10500, 0.5,  690,
+        30000, 1.1,  650,
+        30000, 4,    450,
+    };
+    const areas = [_]f32{ 0, 0.5, 0.5, 0.1955, 0.8045, 1, 1 };
+    var results: [cases.len]f32 = undefined;
+    try fixture.run("solar_disk_reference", &cases, 3, &results);
+    for (areas, 0..) |area, i| {
+        try testing.expectApproxEqAbs(area, results[i * 3], 0.001);
+        const reference = results[i * 3 + 2];
+        try testing.expectApproxEqAbs(reference, results[i * 3 + 1], 0.0002 + 0.01 * reference);
+    }
 }

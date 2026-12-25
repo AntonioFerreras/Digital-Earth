@@ -6,6 +6,14 @@ const std = @import("std");
 
 /// The settings whose field names say too little once their prefix is gone.
 const named = [_][2][]const u8{
+    .{ "cirrus", "formation" },
+    .{ "cirrus_coverage", "coverage" },
+    .{ "cirrus_density", "density" },
+    .{ "cirrus_altitude_m", "altitude (m)" },
+    .{ "cirrus_direction_degrees", "trail direction (deg)" },
+    .{ "cirrus_stretch", "trail length" },
+    .{ "cirrus_scale", "formation size" },
+    .{ "cirrus_seed", "formation seed" },
     .{ "sky_side", "clouds per side" },
     .{ "sky_wind_m_s", "wind speed (m/s)" },
     .{ "sky_wind_direction_degrees", "wind direction (deg)" },

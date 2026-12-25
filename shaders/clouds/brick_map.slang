@@ -9,6 +9,7 @@
 module brick_map;
 
 import clouds.bench_frame;
+import clouds.sphere_pool;
 import common.constants;
 import common.rng;
 import shared.bindings;
@@ -48,7 +49,7 @@ public Texture3D<float2> brick_falloff;
 // SHADOW_SLICES places along the clouds' heights:
 // x the exact sun beam through the rescaled medium (for cloud pyramid solid bricks), and
 // y the distance-faded air/ground beam (softening past clouds via penumbra and scatter);
-// along z the cascades' slices one after another.
+// along z the cascades' slices one after another, then one cirrus plane per cascade.
 public Texture3D<float2> sun_shadows;
 // The lowest and highest the clouds reach, as `cloud_band` finds them.
 public StructuredBuffer<float> sun_shadow_band;
@@ -853,18 +854,105 @@ public void shadow_line(uint cascade, float3 pos, float2 band, out float2 box, o
     stretch = along + float2(max(crossing.x, heights.x), min(crossing.y, heights.y));
 }
 
-// Clear-air distance (metres) over which a cloud's direct shadow on air and ground
-// dissolves via solar/aureole penumbra (antumbra 1/(1+(s/L)^2)) and cloud-scattered infill.
-public static const float AIR_SHADOW_REACH_M = 20000.0;
+// Half-opacity distance for a cloud shadow. At 160 km the solar disk
+// projects to about 1.5 km, comparable to a cumulus. Preserve shadows
+// over long slant paths at sunset. AirMarch handles diffuse infill.
+public static const float AIR_SHADOW_REACH_M = 160000.0;
 
-// Surviving fraction of a cloud's shadow opacity after `clear_m` metres of clear air:
-// near unity right behind a cloud (preserving midday shadows and crisp crepuscular rays),
-// falling as an inverse-square antumbra past ~20 km so grazing sunset clouds do not black
-// out the horizon.
 public float air_shadow_fade(float clear_m)
 {
     float u = clear_m / AIR_SHADOW_REACH_M;
     return 1.0 / (1.0 + u * u);
+}
+
+// A sun line has the same ice column for every receiver below the layer.
+// Keep it separate from the cumulus depths used by the network stencil.
+public bool cirrus_enabled()
+{
+    return (bench.options.z & CLOUD_BENCH_SKY) != 0 && all(bench.cirrus.xyz > 0.0);
+}
+
+public uint cirrus_slice(uint cascade)
+{
+    return SHADOW_SLICES * bricks.size.y + cascade;
+}
+
+// The spare channel holds a coarse, horizontal irradiance grid.
+// A hemispherical integral varies on a much wider scale than the beam.
+public static const uint ICE_SKY_SIDE = 17;
+
+float ice_sky_at(uint cascade, float2 uv)
+{
+    float side = float(bricks.lists.z / SHADOW_LINE_RAYS);
+    float z = (float(cirrus_slice(cascade)) + 0.5) / float((SHADOW_SLICES + 1) * bricks.size.y);
+    return sun_shadows.SampleLevel(linear_clamp, float3((saturate(uv) * (ICE_SKY_SIDE - 1) + 0.5) / side, z), 0.0).y;
+}
+
+float ice_sky(float3 pos)
+{
+    if (!cirrus_enabled()) return 1.0;
+    float height = length(bench.origin.xyz + pos * bench.origin.w) - PLANET_RADIUS;
+    float below = saturate(0.5 + (bench.cirrus.w - height) / ICE_DEPTH_M);
+    if (below <= 0.0) return 1.0;
+    // Only the two broadest cascades are needed for diffuse light.
+    uint last = bricks.size.y - 1;
+    uint fine = last > 1 ? last - 2 : 0;
+    float2 near_uv = (pos.xz - bricks.corners[fine].xz) / (float2(bricks.extent.xz) * brick_edge(fine));
+    float2 far_uv = (pos.xz - bricks.corners[last].xz) / (float2(bricks.extent.xz) * brick_edge(last));
+    float2 edge = abs(near_uv - 0.5);
+    float2 far_edge = abs(far_uv - 0.5);
+    float near_sky = ice_sky_at(fine, near_uv);
+    float far_sky = ice_sky_at(last, far_uv);
+    float gain = lerp(near_sky, far_sky, smoothstep(0.34, 0.5, max(edge.x, edge.y)));
+    return lerp(1.0, gain, below * (1.0 - smoothstep(0.43, 0.5, max(far_edge.x, far_edge.y))));
+}
+
+float ice_plane(uint cascade, float3 pos, float radius)
+{
+    float side = float(bricks.lists.z / SHADOW_LINE_RAYS);
+    float2 uv = (sun_ray(cascade, pos) / float(SHADOW_LINE_RAYS) + 0.5) / side;
+    float z = (float(cirrus_slice(cascade)) + 0.5) / float((SHADOW_SLICES + 1) * bricks.size.y);
+    float t = sun_shadows.SampleLevel(linear_clamp, float3(uv, z), 0.0).x;
+    if (radius > 0.0)
+    {
+        float r = radius / (side * brick_edge(cascade));
+        t += sun_shadows.SampleLevel(linear_clamp, float3(uv + float2(r, 0), z), 0.0).x;
+        t += sun_shadows.SampleLevel(linear_clamp, float3(uv - float2(r, 0), z), 0.0).x;
+        t += sun_shadows.SampleLevel(linear_clamp, float3(uv + float2(0, r), z), 0.0).x;
+        t += sun_shadows.SampleLevel(linear_clamp, float3(uv - float2(0, r), z), 0.0).x;
+        t *= 0.2;
+    }
+    // Fade at the edge of the last projection instead of stretching a texel to the horizon.
+    if (cascade + 1 < bricks.size.y) return t;
+    float edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+    return lerp(t, 1.0, smoothstep(0.47, 0.5, edge));
+}
+
+public float cirrus_beam(uint cascade, float3 pos, float footprint = 0.0)
+{
+    if (!cirrus_enabled()) return 1.0;
+    float3 world = bench.origin.xyz + pos * bench.origin.w;
+    float radius = length(world);
+    float height = radius - PLANET_RADIUS;
+    float below = saturate(0.5 + (bench.cirrus.w - height) / ICE_DEPTH_M);
+    // A ray from high air can dip through the ice on its way past
+    // the planet. The ice plane holds the far (sunward) crossing.
+    float along = dot(world, frame.sun_direction.xyz);
+    if (below < 1.0 && along < 0.0)
+    {
+        // Include rays that only graze the upper part of the shell.
+        float outer = PLANET_RADIUS + bench.cirrus.w + 0.5 * ICE_DEPTH_M;
+        float clearance = (radius - outer) * (radius + outer) - along * along;
+        if (clearance < 0.0)
+        {
+            float t = ice_plane(min(cascade, bricks.size.y - 1), pos, 0.35 * footprint);
+            float coverage = smoothstep(0.0, 2.0 * outer * 200.0, -clearance);
+            return lerp(lerp(1.0, t, below), t * lerp(t, 1.0, below), coverage);
+        }
+    }
+    if (below <= 0.0) return 1.0;
+    float t = ice_plane(min(cascade, bricks.size.y - 1), pos, 0.35 * footprint);
+    return lerp(1.0, t, below);
 }
 
 // Raw (exact, air-faded) shadow pair from `sun_shadows` at `pos` in `cascade`, before
@@ -878,7 +966,7 @@ public float2 cascade_shadow_raw(uint cascade, float3 pos, float2 band, out floa
     float slice = stretch.x < stretch.y ? saturate((stretch.y - along) / (stretch.y - stretch.x)) * float(SHADOW_SLICES - 1) : 0.0;
     extra_m = stretch.x < stretch.y ? max(stretch.x - along, 0.0) * bench.origin.w : 0.0;
     float side = float(bricks.lists.z / SHADOW_LINE_RAYS);
-    float3 size = float3(side, side, float(SHADOW_SLICES * bricks.size.y));
+    float3 size = float3(side, side, float((SHADOW_SLICES + 1) * bricks.size.y));
     float3 at = float3(sun_ray(cascade, pos) / float(SHADOW_LINE_RAYS), float(cascade * SHADOW_SLICES) + slice) + 0.5;
     return sun_shadows.SampleLevel(linear_clamp, at / size, 0.0);
 }
@@ -913,16 +1001,20 @@ public float overhead_sky_shadow(float3 pos, float2 band)
     return lerp(0.45, 1.0, 1.0 / (1.0 + 0.5 * tau_vert));
 }
 
-// Distance-faded direct beam shadow at `pos` (.x) and overhead hemispheric sky visibility
-// (.y) for atmospheric multiple scattering and ground sky irradiance.
-public float2 sun_shadow(float3 pos)
+// Direct solar transmission, overhead sky visibility, and the ice-only
+// transmission used to estimate the shadow on twilight skylight.
+public float3 sun_shadow(float3 pos)
 {
     uint last = bricks.size.y - 1;
-    if (!cascade_holds(last, pos))
-        return float2(1.0);
+    bool inside = cascade_holds(last, pos);
+    uint cascade = inside ? cascade_of(pos, 0) : last;
+    float ice = cirrus_beam(cascade, pos);
+    float sky = ice_sky(pos);
+    // No liquid clouds means traceSun never wrote the lower shadow slices.
+    if (!inside || pool.counts.x == 0)
+        return float3(ice, sky, ice);
     float2 band = float2(sun_shadow_band[0], sun_shadow_band[1]);
-    uint cascade = cascade_of(pos, 0);
-    return float2(cascade_air_shadow(cascade, pos, band), overhead_sky_shadow(pos, band));
+    return float3(cascade_air_shadow(cascade, pos, band) * ice, overhead_sky_shadow(pos, band) * sky, ice);
 }
 
 // `cascade_air_shadow` averaged over five taps of radius `radius` across the sun's plane.
@@ -944,8 +1036,20 @@ float filtered_cascade_shadow(uint cascade, float3 pos, float2 band, float radiu
 public float2 sun_shadow_filtered(float3 pos, float footprint)
 {
     uint last = bricks.size.y - 1;
-    if (!cascade_holds(last, pos))
-        return float2(1.0);
+    // Ground penumbra grows with distance to the ice, independently of
+    // the much lower liquid-cloud deck.
+    float ice = 1.0;
+    if (cirrus_enabled())
+    {
+        float3 up = normalize(bench.origin.xyz + pos * bench.origin.w);
+        float height = bench.cirrus.w / bench.origin.w;
+        float width = max(footprint, 2.0 * SUN_ANGULAR_RADIUS * height / max(dot(up, frame.sun_direction.xyz), 0.05));
+        uint c = min(last, uint(max(0.0, floor(log2(width / brick_edge(0))))));
+        while (c < last && !cascade_holds(c, pos)) c++;
+        ice = cirrus_beam(c, pos, width);
+    }
+    if (pool.counts.x == 0 || !cascade_holds(last, pos))
+        return float2(ice, ice_sky(pos));
     float2 band = float2(sun_shadow_band[0], sun_shadow_band[1]);
     uint fine = cascade_of(pos, 0);
     float diffuse = overhead_sky_shadow(pos, band);
@@ -961,7 +1065,7 @@ public float2 sun_shadow_filtered(float3 pos, float footprint)
         float r1 = 0.35 * max(footprint, brick_edge(c1));
         filtered = lerp(s0, filtered_cascade_shadow(c1, pos, band, r1), blend);
     }
-    return float2(filtered, diffuse);
+    return float2(filtered * ice, diffuse * ice_sky(pos));
 }
 
 // The pyramid's levels: a cell to a brick, then halved down to one cell.

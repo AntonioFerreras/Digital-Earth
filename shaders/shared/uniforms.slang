@@ -367,6 +367,10 @@ public struct CloudBenchUniforms {
     // x: Post's exposure stops (`PostUniforms.tone.x`); yzw: camera position in bench
     // units computed on host in f64 (avoids 0.5m f32 quantization at 6,371 km radius).
     public float4 exposure;
+    // Upper ice layer: formation, coverage, optical depth multiplier, altitude (metres).
+    public float4 cirrus;
+    // xy: trail direction divided by scale; z: stretch; w: seed.
+    public float4 cirrus_flow;
 };
 
 // The clouds' spheres as they are made each frame (clouds/sphere_pool.slang).

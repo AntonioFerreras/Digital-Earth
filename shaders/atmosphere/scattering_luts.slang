@@ -40,7 +40,7 @@ static const uint COLUMN_DENSITY_STEP_COUNT = 256;
 static const uint MULTIPLE_SCATTERING_DIRECTION_COUNT = 64;
 static const uint MULTIPLE_SCATTERING_STEP_COUNT = 20;
 // Lambertian ground albedo in the multiple-scattering bake; the original's value.
-static const float MULTIPLE_SCATTERING_GROUND_ALBEDO = 0.04;
+public static const float MULTIPLE_SCATTERING_GROUND_ALBEDO = 0.04;
 
 public float3 lut_texel_centre(uint3 texel, uint3 size)
 {

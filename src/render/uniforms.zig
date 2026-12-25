@@ -127,6 +127,8 @@ pub const CloudBenchUniforms = extern struct {
     previous_up: [4]f32,
     motion: [4]f32,
     exposure: [4]f32,
+    cirrus: [4]f32,
+    cirrus_flow: [4]f32,
 };
 
 pub const SpherePoolUniforms = extern struct {

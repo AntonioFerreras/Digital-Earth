@@ -152,6 +152,15 @@ path-traces and the approximation marches
 With `sky clouds a side` above zero the bench shows a sky of such clouds about the
 camera in place of the config's.
 
+For high ice clouds over cumulus, run `./zig-out/bin/earth view --config presets/cirrus.zon`.
+With `sky` enabled, open **cirrus** and change **formation** to try individual
+[cirrus formations](docs/cirrus.md). The layer defaults to `off`.
+
+In the bench's **split** view, the left half path-traces air, cumulus, cirrus
+and the ground together when **sky** is on. The [aerial perspective and sky
+lighting controls](docs/cirrus.md#checking-aerial-perspective) affect only
+the approximation on the right.
+
 The approximation's light past the sun's single scattering is Wrenninge, Kulla and
 Lundqvist 2013's octaves: each light scattered 8 times over at halving attenuation,
 contribution and eccentricity, the sky's taken to arrive along one ray out from its

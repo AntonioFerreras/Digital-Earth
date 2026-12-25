@@ -86,6 +86,13 @@ pub const ranges = struct {
     pub const bench_volume_offset_m: Range = .{ .min = -20000, .max = 20000 };
     pub const bench_volume_yaw_degrees: Range = .{ .min = -180, .max = 180 };
     pub const bench_volume_scale: Range = .{ .min = 0.25, .max = 4 };
+    pub const bench_cirrus_coverage: Range = .{ .min = 0, .max = 1 };
+    pub const bench_cirrus_density: Range = .{ .min = 0, .max = 4 };
+    pub const bench_cirrus_altitude_m: Range = .{ .min = 6500, .max = 15000 };
+    pub const bench_cirrus_direction_degrees: Range = .{ .min = 0, .max = 360 };
+    pub const bench_cirrus_stretch: Range = .{ .min = 0.25, .max = 3 };
+    pub const bench_cirrus_scale: Range = .{ .min = 0.25, .max = 4 };
+    pub const bench_cirrus_seed: Range = .{ .min = 0, .max = 9999 };
     pub const bench_sky_seed: Range = .{ .min = 0, .max = scene.CloudBench.sky_seed_max };
     pub const bench_sky_wind_m_s: Range = .{ .min = 0, .max = scene.CloudBench.sky_wind_max_m_s };
     pub const bench_sky_wind_direction_degrees: Range = .{ .min = 0, .max = 360 };
@@ -529,6 +536,7 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
     _ = c.ImGui_Checkbox("sky", &bench.sky);
     slider("ground albedo", &config.ground_albedo, ranges.ground_albedo);
     if (bench.sky) {
+        c.ImGui_TextDisabled("Approximation only");
         _ = c.ImGui_Checkbox("aerial perspective", &bench.aerial_perspective);
         _ = c.ImGui_Checkbox("cloud shadows on air", &bench.air_cloud_shadows);
         _ = c.ImGui_Checkbox("spatial sky light", &bench.spatial_sky_light);
@@ -549,6 +557,7 @@ fn drawCloudBench(panel: *Panel, gpa: std.mem.Allocator, config: *Config, loaded
     slider("view depth max", &bench.view_depth_max, ranges.bench_view_depth_max);
     slider("sun depth max", &bench.sun_depth_max, ranges.bench_sun_depth_max);
     fieldSection(panel, bench, loaded, text);
+    section("cirrus", bench, loaded, &cirrus_fields);
     const cumulus = bench.sky_shapes == .cumulus;
     _ = c.ImGui_Checkbox("disable all noise", &bench.disable_noise);
     section("billows", bench, loaded, &billows_fields);
@@ -723,6 +732,17 @@ fn fieldSection(panel: *Panel, bench: *scene.CloudBench, loaded: *const scene.Cl
 fn sideOf(extent_m: f64, tile_m: f64, room: u32) u32 {
     return @intFromFloat(std.math.clamp(@round(extent_m / tile_m), 0, @as(f64, @floatFromInt(room))));
 }
+
+const cirrus_fields = [_]Field{
+    .{ .name = "cirrus" },
+    .{ .name = "cirrus_coverage" },
+    .{ .name = "cirrus_density" },
+    .{ .name = "cirrus_altitude_m" },
+    .{ .name = "cirrus_direction_degrees" },
+    .{ .name = "cirrus_stretch" },
+    .{ .name = "cirrus_scale" },
+    .{ .name = "cirrus_seed" },
+};
 
 const field_fields = [_]Field{
     .{ .name = "sky_seed" },
@@ -913,12 +933,8 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
         .cloud_phase_g = defaults.cloud_scattering.phase_g,
         .cloud_profile_strength = defaults.cloud_scattering.profile_strength,
         .cloud_profile_depth = defaults.cloud_scattering.profile_depth,
-        .bench_bounce_limit = @as(f64, @floatFromInt(defaults.cloud_bench.bounce_limit)),
-        .bench_view_steps = defaults.cloud_bench.view_steps,
-        .bench_render_scale = defaults.cloud_bench.render_scale,
-        .bench_motion_cloud_coverage = defaults.cloud_bench.motion_cloud_coverage,
-        .bench_view_depth_max = defaults.cloud_bench.view_depth_max,
-        .bench_sun_depth_max = defaults.cloud_bench.sun_depth_max,
+        .bench_cell_depth = defaults.cloud_bench.sphere_light_cell_depth,
+        .bench_sky_size = defaults.cloud_bench.sky_size_min,
         .bench_volume_base_altitude_m = defaults.cloud_bench.volumes[0].base_altitude_m,
         .bench_volume_offset_m = defaults.cloud_bench.volumes[0].x_m,
         .bench_volume_yaw_degrees = defaults.cloud_bench.volumes[0].yaw_degrees,
@@ -929,10 +945,19 @@ test "defaults lie inside the slider ranges, and the ranges inside what View acc
     };
     inline for (comptime std.meta.declarations(ranges)) |name| {
         const range: Range = @field(ranges, name);
-        const value: f64 = @field(values, name);
+        // Most bench ranges share their suffix with the config field.
+        const value: f64 = if (@hasField(@TypeOf(values), name)) @field(values, name) else blk: {
+            const v = @field(defaults.cloud_bench, name["bench_".len..]);
+            break :blk switch (@typeInfo(@TypeOf(v))) {
+                .int => @floatFromInt(v),
+                .float => v,
+                else => unreachable,
+            };
+        };
         try testing.expect(range.min < range.max);
         try testing.expect(value >= range.min and value <= range.max);
     }
+    try testing.expect(defaults.cloud_bench.sky_size_max <= ranges.bench_sky_size.max);
     try testing.expect(ranges.vertical_fov_degrees.max <= View.vertical_fov_degrees_max);
     try testing.expect(ranges.aspect_scale.min > 0);
     try testing.expect(std.mem.indexOfScalar(f64, &bench_extinctions, defaults.cloud_bench.extinction) != null);

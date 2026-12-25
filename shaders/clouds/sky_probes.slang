@@ -1,6 +1,6 @@
 // Cascaded 3D probes of the clouds' sky and ground lighting (modes/cloud_bench_sky.slang's
 // `bake_sky_probes`), holding per probe and SKY_NODES direction two non-negative luminances
-// in `rg16f`: unshadowed U (.x) and cloud-shadowed V (.y), with 0 <= V <= U.
+// in `rg16f`: clear sky U (.x) and cloud-lit sky V (.y), including scattered light from ice.
 // Stored in a single 3D texture laid out as
 // (SKY_PROBE_XZ * SKY_NODES, SKY_PROBE_Y * cascades, SKY_PROBE_XZ) so hardware trilinear
 // filtering interpolates spatially with zero bleeding across nodes or cascades.
@@ -12,6 +12,12 @@ import clouds.brick_map;
 import common.constants;
 import shared.bindings;
 import shared.uniforms;
+
+// Bound the gain near twilight where a clear-sky reference can be nearly black.
+public float probe_gain(float2 uv)
+{
+    return uv.x > 1e-7 ? clamp(uv.y / uv.x, 0.0, 8.0) : 1.0;
+}
 
 public static const uint SKY_PROBE_XZ = 16;
 public static const uint SKY_PROBE_Y = 4;

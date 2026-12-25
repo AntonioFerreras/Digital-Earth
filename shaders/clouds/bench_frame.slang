@@ -13,6 +13,7 @@ import shared.bindings;
 import shared.uniforms;
 
 public ConstantBuffer<CloudBenchUniforms> bench;
+public static const float ICE_DEPTH_M = 1400.0;
 
 // The bench frame's position of `world`, planet-centred metres.
 // The transport extinction at unit density, per bench unit: the cloud's in a medium

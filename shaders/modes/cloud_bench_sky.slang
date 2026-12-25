@@ -6,9 +6,11 @@
 
 import atmosphere.media;
 import atmosphere.scattering_luts;
+import atmosphere.solar_disk;
 import clouds.air;
 import clouds.bench_frame;
 import clouds.brick_map;
+import clouds.cirrus;
 import clouds.sky_probes;
 import common.constants;
 import common.spherical_harmonics;
@@ -16,6 +18,92 @@ import shared.bindings;
 import shared.uniforms;
 import spectral.cie;
 import spectral.planck;
+
+[format("rg16f")]
+RWTexture3D<float2> sun_shadows_target;
+
+static const float3 PROBE_LUMINANCE = float3(0.2126, 0.7152, 0.0722);
+
+// Relative diffuse irradiance below the ice. Sample a cosine-weighted
+// hemisphere at the surface, independent of the projected sun lattice.
+// The paired march excludes cumulus here: its overhead term is applied
+// at each receiver, as is the direct beam.
+float ice_sky_gain(uint3 cell)
+{
+    float2 offset = float2(cell.xy) * float2(bricks.extent.xz) / float(ICE_SKY_SIDE - 1);
+    float2 xz = bricks.corners[cell.z].xz + offset * brick_edge(cell.z);
+    float3 up = normalize(bench.origin.xyz + float3(xz.x, 0, xz.y) * bench.origin.w);
+    float3 world = up * (PLANET_RADIUS + 50.0);
+    float3 east = normalize(cross(up, float3(0, 0, 1)));
+    float3 north = cross(east, up);
+    float2 energy = 0.0;
+    float projected_cover = 0.0;
+    const uint rays = 16;
+    for (uint i = 0; i < rays; i++)
+    {
+        float r2 = (float(i) + 0.5) / float(rays);
+        float phi = 2.39996323 * float(i);
+        float3 dir = up * sqrt(1.0 - r2) + sqrt(r2) * (cos(phi) * east + sin(phi) * north);
+        float2 span = air_span(world, dir);
+        AirMarch march = AirMarch(world, dir, 0.5, false);
+        float ice_t;
+        float4 ice = cirrus_layer(march.air, world, dir, span, 0.5, ice_t, true);
+        float3 clear, lit;
+        march.march_shadow_pair(span.x, span.y, false, 0.0, ice_t, ice, clear, lit);
+        energy += float2(dot(clear, PROBE_LUMINANCE), dot(lit, PROBE_LUMINANCE));
+        projected_cover += ice.a;
+    }
+    // The air and surface approximations are driven by *total* incident
+    // energy. Include direct irradiance in both estimates, otherwise a
+    // bright scattering layer over a dark clear sky amplifies blue air
+    // light even as it blocks the sun. Average over the footprint here;
+    // the receiver samples the sharp beam independently.
+    float3 sun = frame.sun_direction.xyz;
+    float mu_s = dot(up, sun);
+    float beam = dot(Air().sun * solar_ground(mu_s, false), PROBE_LUMINANCE);
+    float cover = projected_cover / float(rays);
+    energy *= PI / float(rays);
+    energy += beam * float2(1.0, 1.0 - cover);
+    // The unshadowed air march misses the change in diffuse light
+    // below a deck as its altitude changes. Weight by measured cover
+    // so clearing the ice also removes this correction.
+    // Approximate interception on either leg of a scattered path.
+    float intercepted = cover * (2.0 - cover);
+    return probe_gain(energy) * lerp(1.0, twilight_air_column(mu_s), intercepted);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void trace_ice_sun(uint3 id: SV_DispatchThreadID)
+{
+    trace_ice_line(id.xy);
+}
+
+// Independent of cumulus occupancy, including lines that only hit air or ground.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void bake_cirrus_shadows(uint3 id: SV_DispatchThreadID)
+{
+    if (any(id.xy >= bricks.lists.z / SHADOW_LINE_RAYS) || id.z >= bricks.size.y) return;
+    // The square lattice encloses even a diagonal projection. Skip its
+    // unused margins, including a border for the ground filter. Air beyond
+    // the voxel volume can still sample the whole outermost projection.
+    if (id.z + 1 < bricks.size.y)
+    {
+        float3 size = float3(bricks.extent.xyz);
+        float2 extent = float2(dot(abs(bricks.sun_across[0].xyz), size),
+                               dot(abs(bricks.sun_across[1].xyz), size));
+        if (any(float2(id.xy) > extent + 4.0)) return;
+    }
+    float3 pos = sun_ray_point(id.z, float2(id.xy * SHADOW_LINE_RAYS));
+    float3 line = bench.origin.xyz + pos * bench.origin.w;
+    float beam = ice_transmission(line, frame.sun_direction.xyz);
+    uint last = bricks.size.y - 1;
+    float sky = 1.0;
+    if ((id.z == last || id.z == (last > 1 ? last - 2 : 0)) && all(id.xy < ICE_SKY_SIDE))
+        sky = ice_sky_gain(id);
+    sun_shadows_target[uint3(id.xy, cirrus_slice(id.z))] = float2(beam, sky);
+}
 
 // The ray marcher's multiple-scattering table, as atmosphere/scattering_luts.slang
 // lays it out.
@@ -109,7 +197,69 @@ void bake_air(uint3 thread: SV_DispatchThreadID)
         value = xyz_to_rec709(sunlit_xyz(Extinction(thread.x - AIR_RAYLEIGH))) / sunlight;
     else if (thread.x > AIR_OZONE)
         value = 0.0;
-    bench_air_target[thread.xy] = float4(value, 0.0);
+    // The spectral bake assumes a fixed grey ground. Cache the first
+    // ground bounce per unit albedo in the spare channel, so the slider
+    // can correct it without rebaking. A Lambertian lower hemisphere
+    // contributes mu_s / (2 pi), reduced here for atmospheric losses.
+    float2 uv = (float2(thread.xy) + 0.5) / float2(MULTIPLE_SCATTERING_LUT_SIZE.xy);
+    float mu_s = multiple_scattering_mu_s_h(uv).x;
+    float ground = 0.38 / PI * max(0.0, mu_s);
+    bench_air_target[thread.xy] = float4(value, ground);
+}
+
+// The atmosphere is spherically symmetric, so every horizontal strip
+// through the solar disk has one optical path. Integrate transmission
+// (not optical depth) over the visible part, weighting by strip width.
+[format("rgba16f")]
+RWTexture2D<float4> bench_solar_target;
+
+// Share one stratified set of wavelengths across the texels in a group.
+groupshared float3 disk_extinction[64];
+groupshared float3 disk_weight[64];
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void bake_solar_disk(uint3 id: SV_DispatchThreadID, uint lane: SV_GroupIndex)
+{
+    WavelengthSample sample = sample_wavelength(cie, (float(lane) + 0.5) / 64.0);
+    SpectralMedium medium = SpectralMedium(ozone_cross_section, ozone_profile, sample.wavelength, scene.media, asfloat(scene.config.w));
+    disk_extinction[lane] = medium.extinction;
+    disk_weight[lane] = xyz_to_rec709(sample.cmf * (sample.rcp_pdf * solar_irradiance(sample.wavelength)));
+    GroupMemoryBarrierWithGroupSync();
+
+    uint w, h;
+    bench_solar_target.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+
+    bool ground = id.y >= h - 2;
+    float dip = ground ? 0.0 : MAX_DIP * float(id.y) / float(h - 3);
+    float r = PLANET_RADIUS * rsqrt(1.0 - dip * dip);
+    float u = float(id.x) / float(w - 1);
+    float mu = lerp(-dip - SUN_ANGULAR_RADIUS, 1.0, u * u);
+
+    SolarDisk disk = SolarDisk(mu, dip);
+    Air air = Air();
+    float3 white = 0.0;
+    for (uint k = 0; k < 64; ++k)
+        white += disk_weight[k];
+    float3 sum = 0.0;
+    float weights = 0.0;
+    for (uint i = 0; i < SOLAR_STRIPS; i++)
+    {
+        float weight;
+        float cosine = disk.strip(i, weight);
+        float3 dir = float3(sqrt(max(0.0, 1.0 - cosine * cosine)), cosine, 0.0);
+        ColumnDensity col = ColumnDensity(column_density_lut, float3(0.0, r, 0.0), dir);
+        float3 beam = 0.0;
+        for (uint k = 0; k < 64; ++k)
+            beam += disk_weight[k] * exp(-dot(disk_extinction[k], col.density));
+        beam /= white;
+        if (id.y == h - 1)
+            beam = 0.5 * (1.0 - exp(-air.scatter_depth(col.density)));
+        sum += weight * beam * (ground ? max(cosine, 0.0) : 1.0);
+        weights += weight;
+    }
+    bench_solar_target[id.xy] = float4(max(0.0, sum * (disk.visible_area / max(weights, 1e-8))), 0.0);
 }
 
 // The sky's radiance along `dir` from `pos`, planet-centred metres, without the clouds.
@@ -124,7 +274,16 @@ float3 sky_radiance_for_sun(float3 pos, float3 dir, float3 sun)
 
 float3 sky_radiance(float3 pos, float3 dir)
 {
-    return sky_radiance_for_sun(pos, dir, frame.sun_direction.xyz);
+    if (!cirrus_enabled()) return sky_radiance_for_sun(pos, dir, frame.sun_direction.xyz);
+    // The global sky feeds the non-spatial paths. The altitude/sun table
+    // stays clear: spatial probes account for the local cloud cover.
+    float2 span = air_span(pos, dir);
+    AirMarch march = AirMarch(pos, dir, 0.5, false);
+    float ice_t;
+    float4 ice = cirrus_layer(march.air, pos, dir, span, 0.5, ice_t);
+    AirMarch unused;
+    march.march(span.x, span.y, span.y, unused, air_hits_ground(pos, dir), 0.0, ice_t, ice);
+    return march.light();
 }
 
 [shader("compute")]
@@ -171,7 +330,7 @@ void bake_sun(uint thread: SV_GroupIndex)
     if (thread == 0)
     {
         Air air = Air();
-        bench_sun_target[uint2(0, 0)] = float4(air.sun * air.transmittance(ColumnDensity(column_density_lut, bench.centre.xyz, frame.sun_direction.xyz)), 0.0);
+        bench_sun_target[uint2(0, 0)] = float4(air.sun_irradiance(bench.centre.xyz, frame.sun_direction.xyz), 0.0);
     }
     // A harmonic's sum is then a thread's.
     if (thread >= SH3_COUNT)
@@ -337,7 +496,7 @@ void solve_sky_nodes(uint thread: SV_GroupIndex)
     bench_sun_target[uint2(1 + SH3_COUNT + thread, 0)] = float4(x_i, 0.0);
 }
 
-static const float3 PROBE_LUMINANCE = float3(0.2126, 0.7152, 0.0722);
+
 
 // Per-probe scratch for `bake_sky_probes`: each ray's non-negative unshadowed and
 // cloud-shadowed luminance marched at the probe's position, the 4 grid nodes and weights
@@ -348,11 +507,8 @@ static groupshared float4 probe_ray_weights[SKY_PROBE_GRID_RAYS];
 static groupshared float probe_grid_unshadowed[SKY_GRID_NODES];
 
 // One 64-thread group per probe (group = (ix, cascade * SKY_PROBE_Y + iy, iz)):
-// stores non-negative (unshadowed, shadowed) luminances (0 <= shadowed <= unshadowed)
-// per SKY_NODES direction in `bench_sky_probes_target`. `light_point` weights both by
-// the view network's non-negative transfer weights and multiplies the coherent global
-// sky light by the scalar ratio sum(sky*V) / sum(sky*U) in [0, 1], preventing low-sun
-// chromatic distortion while preserving spatial cloud-shadow darkening.
+// store the clear and local luminances of each node for the view network.
+// Their ratio modulates the clear sky table without changing its chromaticity.
 [shader("compute")]
 [numthreads(SKY_PROBE_RAYS, 1, 1)]
 void bake_sky_probes(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
@@ -392,9 +548,12 @@ void bake_sky_probes(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
     AirMarch march = AirMarch(world, dir, 0.5, true);
     float3 unshadowed_rad;
     float3 shadowed_rad;
-    march.march_shadow_pair(span.x, span.y, hits_ground, hits_ground ? footprint_angle : 0.0, unshadowed_rad, shadowed_rad);
+    float ice_t;
+    float4 ice = cirrus_layer(march.air, world, dir, span, 0.5, ice_t, true);
+    march.march_shadow_pair(span.x, span.y, hits_ground, hits_ground ? footprint_angle : 0.0,
+                            ice_t, ice, unshadowed_rad, shadowed_rad);
     float u_lum = max(dot(max(unshadowed_rad, 0.0), PROBE_LUMINANCE), 0.0);
-    float v_lum = clamp(dot(max(shadowed_rad, 0.0), PROBE_LUMINANCE), 0.0, u_lum);
+    float v_lum = max(dot(max(shadowed_rad, 0.0), PROBE_LUMINANCE), 0.0);
     probe_ray_lum[thread] = float2(u_lum, v_lum);
 
     if (thread < SKY_PROBE_GRID_RAYS)
@@ -439,7 +598,7 @@ void bake_sky_probes(uint3 group: SV_GroupID, uint thread: SV_GroupIndex)
                          + w.weights[2] * probe_grid_unshadowed[w.nodes[2]]
                          + w.weights[3] * probe_grid_unshadowed[w.nodes[3]];
             float2 ray_uv = probe_ray_lum[ray];
-            float ratio = ray_uv.x > 1e-6 ? saturate(ray_uv.y / ray_uv.x) : 1.0;
+            float ratio = probe_gain(ray_uv);
             float excess_u = max(ray_uv.x - grid_u, 0.0);
             node_uv = float2(excess_u, excess_u * ratio);
         }

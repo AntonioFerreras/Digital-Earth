@@ -141,6 +141,8 @@ pub const CloudBench = struct {
     /// Each off leaves the other as the only light.
     sun: bool = true,
     sky: bool = true,
+    /// These three controls affect the approximation only. With sky enabled the
+    /// reference always traces air, clouds, their shadows and the ground together.
     /// Whether the air between the camera and the clouds lights and dims them, or the
     /// clouds lie over the sky behind them.
     aerial_perspective: bool = true,
@@ -174,6 +176,17 @@ pub const CloudBench = struct {
     sky_wind_m_s: f64 = 10,
     sky_wind_direction_degrees: f64 = 0,
     sky_time_s: f64 = 0,
+
+    /// Upper ice layer. Independent of the cumulus bricks and advected by the sky wind.
+    cirrus: Cirrus = .off,
+    cirrus_coverage: f64 = 0.48,
+    cirrus_density: f64 = 1,
+    cirrus_altitude_m: f64 = 10500,
+    cirrus_direction_degrees: f64 = 15,
+    cirrus_stretch: f64 = 1,
+    cirrus_scale: f64 = 1,
+    cirrus_seed: u32 = 42,
+
     /// How the wind changes with height above a cumulus sky's bases, the same over the
     /// whole sky: `sky_shear_m_s_km` more of it per kilometre of rise, toward
     /// `sky_shear_direction_degrees` from the way the wind blows, so that none is a
@@ -697,6 +710,9 @@ pub const CloudBench = struct {
     /// How many frames take turns at a job, a power of two.
     pub const Rounds = enum(u3) { @"1", @"2", @"4", @"8", @"16" };
     pub const SkyShapes = enum(u8) { recipe, varied, cumulus };
+    /// Matches the formation indices in shaders/clouds/cirrus.slang.
+    pub const Cirrus = enum(u8) { off, mixed, fibratus, uncinus, spissatus, floccus, castellanus, radiatus, vertebratus, intortus, duplicatus };
+
     pub const CumulusShaping = enum(u8) { mounds, canopy };
     pub const CumulusDensityFade = enum(u8) { centred, whole_inside, outside };
     pub const CumulusFringe = enum(u8) { recipe, sphere };
@@ -934,6 +950,8 @@ pub const CloudBench = struct {
         const wind_way = [2]f64{ @cos(wind_turn), @sin(wind_turn) };
         const drift = bench.sky_wind_m_s * bench.sky_time_s / metres_per_unit;
         const shear_turn = wind_turn + std.math.degreesToRadians(bench.sky_shear_direction_degrees);
+        const cirrus_turn = std.math.degreesToRadians(bench.cirrus_direction_degrees);
+        const cirrus_scale = @max(bench.cirrus_scale, 0.25);
         const shear_per_unit = bench.sky_shear_m_s_km * 1e-3 * metres_per_unit;
         return .{
             .medium = .{ @floatCast(if (bench.sky_side > 0 and bench.sky_shapes == .cumulus) Cumulus.extinctionMax(bench.cumulus_dilution_radii) else bench.extinction), if (bench.sphere_light_cells == .cut) @floatCast(bench.sphere_light_cell_depth) else 0, @floatCast(@exp(-bench.view_depth_max)), @floatCast(bench.sun_depth_max) },
@@ -992,6 +1010,18 @@ pub const CloudBench = struct {
             .previous_up = @splat(0),
             .motion = .{ 0, 0, 0, @floatCast(bench.motion_cloud_coverage) },
             .exposure = @splat(0),
+            .cirrus = .{
+                @floatFromInt(@backingInt(bench.cirrus)),
+                @floatCast(bench.cirrus_coverage),
+                @floatCast(bench.cirrus_density),
+                @floatCast(bench.cirrus_altitude_m),
+            },
+            .cirrus_flow = .{
+                @floatCast(@cos(cirrus_turn) / cirrus_scale),
+                @floatCast(@sin(cirrus_turn) / cirrus_scale),
+                @floatCast(@max(bench.cirrus_stretch, 0.25)),
+                @floatFromInt(bench.cirrus_seed),
+            },
         };
     }
 
@@ -1181,4 +1211,22 @@ test "distant mounds cover the same radius across the spacing slider" {
     }
     try testing.expectEqual(480, Grid.init(100, 96).side);
     try testing.expectEqual(240, Grid.init(200, 96).side);
+}
+
+test "cirrus is opt-in and transforms only the upper layer" {
+    var bench: CloudBench = .{ .sky_side = 96, .sky_shapes = .cumulus, .distant_mounds = true };
+    const original = bench.benchUniforms(false, .{ 1280, 720 });
+    try testing.expectEqual(0, original.cirrus[0]);
+    bench.cirrus = .uncinus;
+    bench.cirrus_scale = 2;
+    bench.cirrus_direction_degrees = 90;
+    bench.cirrus_seed = 413;
+    var changed = bench.benchUniforms(false, .{ 1280, 720 });
+    try testing.expectEqual(3, changed.cirrus[0]);
+    try testing.expectApproxEqAbs(0, changed.cirrus_flow[0], 1e-6);
+    try testing.expectApproxEqAbs(0.5, changed.cirrus_flow[1], 1e-6);
+    try testing.expectEqual(413, changed.cirrus_flow[3]);
+    changed.cirrus = original.cirrus;
+    changed.cirrus_flow = original.cirrus_flow;
+    try testing.expectEqualDeep(original, changed);
 }

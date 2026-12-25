@@ -24,6 +24,7 @@
 import clouds.bench_frame;
 import clouds.brick_map;
 import clouds.cloud_record;
+import clouds.sky_probes;
 import clouds.sphere_billows;
 import clouds.sphere_lists;
 import clouds.sphere_pool;
@@ -110,6 +111,7 @@ static const uint IND_PYRAMID_HALVE_BASE = 72; // up to 8 levels (72..95)
 static const uint IND_COLLECT_PENDING = 96;
 static const uint IND_DRAIN_FILL = 99;
 static const uint IND_SUN_TRACE_FAR = 102;
+static const uint IND_SKY_PROBES = 105;
 
 // Build flags packed into `asuint(bricks.edge.w)`.
 static const uint BUILD_FLAG_FORCE_LISTS = 1u << 0;
@@ -1332,6 +1334,10 @@ void prepare_sun_args()
     uint shift_dirty = brick_cursor[CURSOR_SHIFT_CASCADES];
     uint review_dirty = brick_cursor[CURSOR_REVIEW_CASCADES];
     uint any_dirty = full_dirty | shift_dirty | review_dirty;
+    // Even a stationary view can finish pending claims or upgrade detail.
+    // The host requests a full bake directly when the view or lighting changes.
+    uint3 probe_groups = uint3(SKY_PROBE_XZ, SKY_PROBE_Y * bricks.size.y, SKY_PROBE_XZ);
+    write_grid_groups(brick_indirect, IND_SKY_PROBES, any_dirty != 0 ? probe_groups : uint3(0, 0, 1));
     uint sun_slots = brick_cursor[CURSOR_SUN_SLOTS];
     write_item_groups(brick_indirect, IND_SUN_SLOTS, any_dirty != 0 ? sun_slots : 0);
 
@@ -1393,11 +1399,11 @@ static groupshared uint reaching_count;
 static const uint RIBBON_SLOT_MASK = 0x00ffffffu;
 static groupshared uint ribbon_slots[REACHING_MAX];
 static groupshared uint ribbon_count;
-// Most bricks see only one kind. Only mixed bricks need to check the
-// owning cloud again while evaluating individual segments.
+// The low bits distinguish mixed bricks, which need the owning cloud
+// per segment. The high byte is the union of the retained octant masks.
 static const uint RIBBON_ATTACHED = 1u;
 static const uint RIBBON_LOOSE = 2u;
-static groupshared uint ribbon_kinds;
+static groupshared uint ribbon_info;
 
 bool loose_ribbon(uint index)
 {
@@ -1877,6 +1883,12 @@ float3 fractus_flow(float3 p, out float footprint, out float3 fine_air)
 // by their projected area. A shared displacement keeps forks joined.
 float ribbon_density(float3 point, uint count, float voxel, uint octant)
 {
+    // The segment loop would skip every entry. Reject the octant before
+    // computing the shared flow and breakup fields for its samples.
+    uint octant_bit = 1u << (24u + octant);
+    if ((ribbon_info & octant_bit) == 0)
+        return 0.0;
+    uint ribbon_kinds = ribbon_info & (RIBBON_LOOSE | RIBBON_ATTACHED);
     float strength = bench.cumulus_shreds.w * saturate(wisps_move() / max(bench.cumulus_fractus.z, 1e-5));
     float3 flow = 0.0;
     float noise = 0.0;
@@ -1980,7 +1992,7 @@ float ribbon_density(float3 point, uint count, float voxel, uint octant)
     for (uint k = 0; k < count; k++)
     {
         uint entry = ribbon_slots[k];
-        if ((entry & (1u << (24u + octant))) == 0)
+        if ((entry & octant_bit) == 0)
             continue;
         uint index = entry & RIBBON_SLOT_MASK;
         float4 axis = sphere_parts[index];
@@ -2524,7 +2536,7 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
         distant_count = 0;
         reaching_count = 0;
         ribbon_count = 0;
-        ribbon_kinds = 0;
+        ribbon_info = 0;
         wisping_count = 0;
         wisps_share_most = 0;
         brick_max_fade = asuint(voxel);
@@ -2604,7 +2616,8 @@ void fill<let SIDE : uint, let RUN : uint, let CUMULUS : bool>(uint3 group, uint
                         mask &= mid.y < box_lo.y ? 0xcc : mid.y > box_hi.y ? 0x33 : 0xff;
                         mask &= mid.z < box_lo.z ? 0xf0 : mid.z > box_hi.z ? 0x0f : 0xff;
                         ribbon_slots[slot] = of_pool | (mask << 24);
-                        InterlockedOr(ribbon_kinds, loose_ribbon(of_pool) ? RIBBON_LOOSE : RIBBON_ATTACHED);
+                        uint kind = loose_ribbon(of_pool) ? RIBBON_LOOSE : RIBBON_ATTACHED;
+                        InterlockedOr(ribbon_info, kind | (mask << 24));
                     }
                 }
             }
@@ -2981,9 +2994,13 @@ groupshared float column_roots[BRICK_SAMPLES * BRICK_SAMPLES];
 [numthreads(BRICK_SAMPLES, BRICK_SAMPLES, 1)]
 void bound_bricks(uint3 group: SV_GroupID, uint3 column: SV_GroupThreadID, uint thread: SV_GroupIndex)
 {
-    uint slot = group.y * GROUP_ROW + group.x;
-    if (slot >= slots_handed_out())
+    // The host selects either the full pool or the same slot list the
+    // fill and face passes just wrote. Guard padding in the last row.
+    bool fresh_only = bricks.lists.w != 0;
+    uint listed = group.y * GROUP_ROW + group.x;
+    if (listed >= (fresh_only ? brick_cursor[6] : slots_handed_out()))
         return;
+    uint slot = fresh_only ? brick_fresh[listed] : listed;
     float root = 0.0;
     for (uint z = 0; z < BRICK_SAMPLES; z++)
         root = max(root, brick_voxels_target[slot_texel(slot) + uint3(column.xy, z)]);

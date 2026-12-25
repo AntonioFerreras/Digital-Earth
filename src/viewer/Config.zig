@@ -312,6 +312,7 @@ test "shipped presets load, name their camera response, and survive a save" {
         .{ "florida.zon", "Neutral" },
         .{ "sunset-hurricane.zon", "Neutral" },
         .{ "procedural-cloud.zon", "Neutral" },
+        .{ "cirrus.zon", "Neutral" },
     });
     for (camera_responses.keys(), camera_responses.values()) |name, camera_response| {
         var preset = try load(testing.allocator, testing.io, presets, name);

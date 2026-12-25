@@ -7,11 +7,9 @@
 //! accumulation of its own, then resolved into the frame as
 //! `Renderer.Frame.cloud_bench`'s view asks. Each accumulation restarts only when its
 //! own inputs change, so the reference keeps converging while the approximation's
-//! settings are tuned, and only what the view shows is rendered. The light, the sky's
-//! radiance and the sun's irradiance at the clouds
-//! (shaders/modes/cloud_bench_sky.slang), is rebaked whenever the sun or the atmosphere
-//! changes, and the background, the sky through the camera at a quarter of the frame,
-//! whenever the reference restarts.
+//! settings are tuned, and only what the view shows is rendered.
+//! The reference scatters through air and clouds on the same spectral path.
+//! Only the approximation and network training need the baked lighting.
 
 const std = @import("std");
 const gpu = @import("../gpu.zig");
@@ -52,12 +50,19 @@ cascades: ?Kernel,
 parts: ?Kernel,
 bubbles: ?Kernel,
 air_bake: Kernel,
+solar_bake: Kernel,
 sky_bake: Kernel,
 sun_bake: Kernel,
 sky_texels_eval: Kernel,
 sky_nodes_reduce: Kernel,
 sky_nodes_solve: Kernel,
 sky_probes_bake: Kernel,
+sky_probes_valid: bool = false,
+cirrus_bake: ?Kernel = null,
+ice_trace: ?Kernel = null,
+ice_depths: ?gpu.Texture = null,
+ice_trace_key: ?IceTraceKey = null,
+cirrus_shadow_key: ?CirrusShadowKey = null,
 sky_table_bake: Kernel,
 /// The clouds as each frame makes them, and the bricks of voxels it fills from them.
 spheres: Spheres,
@@ -79,6 +84,7 @@ network: ?LightNetwork,
 sun_direction: [4]f32,
 /// The air in linear Rec.709 (shaders/clouds/air.slang).
 air: gpu.Texture,
+solar: gpu.Texture,
 sky: gpu.Texture,
 sun: gpu.Texture,
 sky_node_scratch: gpu.Buffer,
@@ -144,10 +150,14 @@ const Global = enum {
     bench_upscaled,
     bench_air,
     bench_air_target,
+    bench_solar,
+    bench_solar_target,
     bench_sky,
     bench_sky_target,
     bench_sun,
     bench_sun_target,
+    ice_depths,
+    ice_depths_target,
     bench_sky_nodes_scratch,
     bench_sky_probes,
     bench_sky_probes_target,
@@ -472,8 +482,104 @@ pub const AirKey = struct { media: [4]f32, mie_scale: u32 };
 /// What `bake_sky_table` depends on (independent of sun direction and camera position).
 pub const SkyTableKey = struct { media: [4]f32, mie_scale: u32, ground_albedo: f32 };
 
-/// The sky's light also depends on where it is taken, Mie scattering, and whether Earth's ground is present.
-pub const LightKey = struct { sun_direction: [4]f32, media: [4]f32, mie_scale: u32, centre: [4]f32, ground_albedo: f32 };
+/// Both the global sky and the shadow projection follow the same advected layer.
+const CirrusKey = struct {
+    layer: [4]f32,
+    flow: [4]f32,
+    drift: [2]f32,
+
+    fn init(bench: *const uniforms.CloudBenchUniforms) ?CirrusKey {
+        const flags: uniforms.CloudBenchFlags = @bitCast(bench.options[2]);
+        if (!flags.sky or bench.cirrus[0] <= 0 or bench.cirrus[1] <= 0 or bench.cirrus[2] <= 0) return null;
+        return .{ .layer = bench.cirrus, .flow = bench.cirrus_flow, .drift = bench.sky[2..4].* };
+    }
+};
+
+test "cirrus lighting follows wind and formation independently of the cumulus seed" {
+    var config: scene.CloudBench = .{ .sky = true, .cirrus = .mixed, .sky_wind_m_s = 10 };
+    const image = [2]u32{ 1280, 720 };
+    const start = CirrusKey.init(&config.benchUniforms(false, image)).?;
+    config.sky_seed += 1;
+    try std.testing.expectEqualDeep(start, CirrusKey.init(&config.benchUniforms(false, image)).?);
+    config.sky_time_s = 5;
+    const moved = CirrusKey.init(&config.benchUniforms(false, image)).?;
+    try std.testing.expect(!std.meta.eql(start.drift, moved.drift));
+    config.cirrus_seed += 1;
+    try std.testing.expect(!std.meta.eql(moved, CirrusKey.init(&config.benchUniforms(false, image)).?));
+    config.sky = false;
+    try std.testing.expect(CirrusKey.init(&config.benchUniforms(false, image)) == null);
+    config.sky = true;
+    config.cirrus_density = 0;
+    try std.testing.expect(CirrusKey.init(&config.benchUniforms(false, image)) == null);
+}
+
+/// Sun lines follow the camera in whole tiles, independently of the lower
+/// cascades. Keep the tile size in sync with ice_tile in cirrus.slang.
+const IceTraceKey = struct {
+    ice: CirrusKey,
+    sun: [4]f32,
+    tile: [2]f32,
+
+    fn init(ice: CirrusKey, sun: [4]f32, camera: [4]f32) IceTraceKey {
+        return .{
+            .ice = ice,
+            .sun = sun,
+            .tile = .{ @floor(camera[0] / 10240), @floor(camera[2] / 10240) },
+        };
+    }
+};
+
+test "cirrus trace follows the sun and snapped tile, independent of camera height" {
+    const config: scene.CloudBench = .{ .sky = true, .cirrus = .mixed };
+    const ice = CirrusKey.init(&config.benchUniforms(false, .{ 1280, 720 })).?;
+    const sun = [4]f32{ 0, 1, 0, 0 };
+    const key = IceTraceKey.init(ice, sun, .{ -1, 0, 0, 0 });
+    try std.testing.expectEqualDeep(key, IceTraceKey.init(ice, sun, .{ -9000, 10000, 20, 0 }));
+    try std.testing.expect(!std.meta.eql(key, IceTraceKey.init(ice, sun, .{ 0, 0, 0, 0 })));
+    try std.testing.expect(!std.meta.eql(key, IceTraceKey.init(ice, .{ 1, 0, 0, 0 }, .{ -1, 0, 0, 0 })));
+}
+
+/// The cirrus projection follows the shadow lattice, independently of
+/// which cumulus bricks are dirty or whether the camera rotates.
+const CirrusShadowKey = struct {
+    ice: CirrusKey,
+    sun: [4]f32,
+    corners: [uniforms.brick_cascades_max][4]f32,
+    sun_corners: [uniforms.brick_cascades_max][2]f32,
+
+    fn init(ice: CirrusKey, sun: [4]f32, bricks: *const uniforms.BrickMapUniforms) CirrusShadowKey {
+        // zw hold the shift since the last frame for moving the liquid
+        // cache. They return to zero while the ice projection stays put.
+        var xy: [uniforms.brick_cascades_max][2]f32 = undefined;
+        for (&xy, bricks.sun_corners) |*out, corner| out.* = corner[0..2].*;
+        return .{ .ice = ice, .sun = sun, .corners = bricks.corners, .sun_corners = xy };
+    }
+};
+
+test "cirrus projection ignores transient sun shifts but follows the lattice" {
+    const config: scene.CloudBench = .{ .sky = true, .cirrus = .mixed };
+    const ice = CirrusKey.init(&config.benchUniforms(false, .{ 1280, 720 })).?;
+    const sun = [4]f32{ 0, 1, 0, 0 };
+    var bricks = std.mem.zeroes(uniforms.BrickMapUniforms);
+    bricks.sun_corners[0] = .{ 3, 3, -16, 8 };
+    const shifted = CirrusShadowKey.init(ice, sun, &bricks);
+    bricks.sun_corners[0] = .{ 3, 3, 0, 0 };
+    try std.testing.expectEqualDeep(shifted, CirrusShadowKey.init(ice, sun, &bricks));
+    bricks.sun_corners[0][0] += 1;
+    try std.testing.expect(!std.meta.eql(shifted, CirrusShadowKey.init(ice, sun, &bricks)));
+    bricks.sun_corners[0][0] -= 1;
+    bricks.corners[0][2] += 64;
+    try std.testing.expect(!std.meta.eql(shifted, CirrusShadowKey.init(ice, sun, &bricks)));
+}
+
+pub const LightKey = struct {
+    sun_direction: [4]f32,
+    media: [4]f32,
+    mie_scale: u32,
+    centre: [4]f32,
+    ground_albedo: f32,
+    ice: ?CirrusKey,
+};
 
 /// The clouds the config names, as the sphere pool grows them where they are placed.
 const Clouds = struct {
@@ -550,13 +656,63 @@ const Key = struct {
         key.bench.options[2] = @bitCast(flags);
         return key;
     }
+
+    fn forReference(key: Key) Key {
+        var result = key;
+        var flags: uniforms.CloudBenchFlags = @bitCast(key.bench.options[2]);
+        flags.aerial_perspective = false;
+        flags.air_shadows = false;
+        flags.spatial_sky = false;
+        result.bench.options[2] = @bitCast(flags);
+        return result;
+    }
 };
+
+test "bench sky probes keep sample-independent light and follow the camera and cirrus" {
+    const config: scene.CloudBench = .{ .sky = true, .cirrus = .mixed };
+    var frame: Renderer.Frame = .{
+        .uniforms = std.mem.zeroes(uniforms.FrameUniforms),
+        .scene = std.mem.zeroes(uniforms.SceneUniforms),
+        .cloud_bench = config.benchUniforms(false, .{ 1280, 720 }),
+        .accum = undefined,
+    };
+    const clouds = std.mem.zeroes(Clouds);
+    const start = Key.init(&frame, clouds);
+    frame.uniforms.frame[0] += 1;
+    try std.testing.expectEqualDeep(start, Key.init(&frame, clouds));
+    frame.uniforms.camera_forward[0] = 1;
+    try std.testing.expect(!std.meta.eql(start, Key.init(&frame, clouds)));
+    frame.uniforms.camera_forward[0] = 0;
+    frame.cloud_bench.sky[2] += 1;
+    try std.testing.expect(!std.meta.eql(start, Key.init(&frame, clouds)));
+    frame.cloud_bench.sky[2] -= 1;
+    frame.scene.surface[0] = 0.5;
+    try std.testing.expect(!std.meta.eql(start, Key.init(&frame, clouds)));
+}
+
+test "bench reference keeps accumulating across approximation sky changes" {
+    var config: scene.CloudBench = .{ .sky = true, .cirrus = .mixed };
+    var before = std.mem.zeroes(Key);
+    before.bench = config.benchUniforms(false, .{ 320, 180 });
+    config.aerial_perspective = false;
+    config.air_cloud_shadows = false;
+    config.spatial_sky_light = false;
+    var after = before;
+    after.bench = config.benchUniforms(false, .{ 320, 180 });
+    try std.testing.expect(!std.meta.eql(before, after));
+    try std.testing.expectEqualDeep(before.forReference(), after.forReference());
+    config.cirrus = .off;
+    after.bench = config.benchUniforms(false, .{ 320, 180 });
+    try std.testing.expect(!std.meta.eql(before.forReference(), after.forReference()));
+}
 
 /// BENCH_SKY_SIZE in shaders/clouds/bench_frame.slang.
 const sky_size = [2]u32{ 256, 128 };
 /// BENCH_AIR_SIZE in shaders/clouds/air.slang: the multiple-scattering table's
 /// texels across, and its rows and one more.
 const air_size: [2]u32 = .{ MultipleScatteringLut.size[0], MultipleScatteringLut.size[1] + 1 };
+/// Solar disk transmittance by altitude and sun elevation, then two ground rows.
+const solar_size = [2]u32{ 320, 160 + 2 };
 /// SH3_COUNT in shaders/common/spherical_harmonics.slang.
 const sh_count = 16;
 /// The sun's irradiance, then the sky's harmonics and its nodes' radiances.
@@ -589,6 +745,8 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
     errdefer view_network_gather.deinit();
     const air_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_air", &.{});
     errdefer air_bake.deinit();
+    const solar_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_solar_disk", &.{});
+    errdefer solar_bake.deinit();
     const sky_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sky", &.{});
     errdefer sky_bake.deinit();
     const sun_bake: Kernel = try .init(device, "modes/cloud_bench_sky", "bake_sun", &.{});
@@ -627,6 +785,16 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .label = "cloud bench air",
     });
     errdefer air.deinit();
+    const solar: gpu.Texture = try .init(device, .{
+        .kind = .@"2d",
+        .format = .rgba16_float,
+        .width = solar_size[0],
+        .height = solar_size[1],
+        .depth_or_layers = 1,
+        .usage = .{ .shader_resource = true, .unordered_access = true },
+        .label = "cloud bench solar disk",
+    });
+    errdefer solar.deinit();
     const sky: gpu.Texture = try .init(device, .{
         .kind = .@"2d",
         .format = .rgba16_float,
@@ -707,6 +875,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .parts = null,
         .bubbles = null,
         .air_bake = air_bake,
+        .solar_bake = solar_bake,
         .sky_bake = sky_bake,
         .sun_bake = sun_bake,
         .sky_texels_eval = sky_texels_eval,
@@ -723,6 +892,7 @@ pub fn init(gpa: std.mem.Allocator, shared: *const Renderer.Shared) InitError!Cl
         .network = null,
         .sun_direction = @splat(0),
         .air = air,
+        .solar = solar,
         .sky = sky,
         .sun = sun,
         .sky_node_scratch = sky_node_scratch,
@@ -764,6 +934,7 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.sky_node_scratch.deinit();
     mode.sun.deinit();
     mode.sky.deinit();
+    mode.solar.deinit();
     mode.air.deinit();
     if (mode.network) |network| network.deinit();
     mode.view_weights.deinit();
@@ -773,12 +944,16 @@ pub fn deinit(mode: *CloudBench, gpa: std.mem.Allocator) void {
     mode.bricks.deinit();
     mode.spheres.deinit();
     mode.sky_table_bake.deinit();
+    if (mode.ice_depths) |texture| texture.deinit();
+    if (mode.ice_trace) |k| k.deinit();
+    if (mode.cirrus_bake) |k| k.deinit();
     mode.sky_probes_bake.deinit();
     mode.sky_nodes_solve.deinit();
     mode.sky_nodes_reduce.deinit();
     mode.sky_texels_eval.deinit();
     mode.sun_bake.deinit();
     mode.sky_bake.deinit();
+    mode.solar_bake.deinit();
     mode.air_bake.deinit();
     if (mode.parts) |k| k.deinit();
     if (mode.bubbles) |k| k.deinit();
@@ -834,9 +1009,13 @@ pub fn record(
     const laps = &mode.laps;
     try laps.begin(command_list);
 
-    if (mode.atmosphere_stale) {
+    const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
+    const sampled = if (mode.network) |network| network.shared.counts[0] > 0 else false;
+    const lighting = view != .reference or sampled;
+    if (lighting and mode.atmosphere_stale) {
         try mode.atmosphere.bake(command_list, shared, &frame.scene);
         mode.atmosphere_stale = false;
+        mode.sky_probes_valid = false;
         mode.air_key = null;
         mode.sky_table_key = null;
         mode.light_key = null;
@@ -851,31 +1030,65 @@ pub fn record(
         .mie_scale = frame.scene.config[3],
         .ground_albedo = frame.scene.surface[0],
     };
+    const ice = if (lighting) CirrusKey.init(bench) else null;
+    // Trace before the first sky bake. The PT integrates the actual density
+    // and must never depend on the approximation's sunlight cache.
+    if (ice) |layer| {
+        const trace_key = IceTraceKey.init(layer, frame.uniforms.sun_direction, frame.uniforms.camera_position);
+        if (mode.ice_trace_key == null or !std.meta.eql(mode.ice_trace_key.?, trace_key)) {
+            const kernel = try Kernel.ensure(&mode.ice_trace, shared.device, "modes/cloud_bench_sky", "trace_ice_sun");
+            if (mode.ice_depths == null) mode.ice_depths = try .init(shared.device, .{
+                .kind = .@"3d",
+                .format = .r16_float,
+                .width = 384,
+                .height = 384,
+                .depth_or_layers = 25,
+                .usage = .{ .shader_resource = true, .unordered_access = true },
+                .label = "cirrus traced sun depths",
+            });
+            const desc = mode.ice_depths.?.desc;
+            try mode.dispatch(kernel, command_list, shared, &bench_frame, kernel.groups(.{ desc.width, desc.height, 1 }));
+            mode.ice_trace_key = trace_key;
+            mode.cirrus_shadow_key = null;
+            mode.light_key = null;
+            try laps.end(command_list, "cirrus trace");
+        }
+    } else if (mode.ice_depths) |texture| {
+        // An earlier frame can still be sampling the cache.
+        try shared.device.waitIdle();
+        texture.deinit();
+        mode.ice_depths = null;
+        mode.ice_trace_key = null;
+    }
     const light_key: LightKey = .{
+        .ice = ice,
         .sun_direction = frame.uniforms.sun_direction,
         .media = frame.scene.media,
         .mie_scale = frame.scene.config[3],
         .centre = bench.centre,
         .ground_albedo = frame.scene.surface[0],
     };
-    if (mode.air_key == null or !std.meta.eql(mode.air_key.?, air_key)) {
+    if (lighting and (mode.air_key == null or !std.meta.eql(mode.air_key.?, air_key))) {
         try mode.dispatch(mode.air_bake, command_list, shared, &bench_frame, mode.air_bake.groups(.{ air_size[0], air_size[1], 1 }));
+        // Bake all sun elevations once for this atmosphere, independent of the camera and time of day.
+        try mode.dispatch(mode.solar_bake, command_list, shared, &bench_frame, mode.solar_bake.groups(.{ solar_size[0], solar_size[1], 1 }));
         mode.air_key = air_key;
     }
-    if (mode.sky_table_key == null or !std.meta.eql(mode.sky_table_key.?, sky_table_key)) {
+    if (lighting and (mode.sky_table_key == null or !std.meta.eql(mode.sky_table_key.?, sky_table_key))) {
         try mode.dispatch(mode.sky_table_bake, command_list, shared, &bench_frame, .{ sky_table_mu, sky_table_alt, 1 });
         mode.sky_table_key = sky_table_key;
+        // The diffuse channel also samples air corrected for ground albedo.
+        mode.cirrus_shadow_key = null;
         try laps.end(command_list, "sky table");
     }
-    const pre_flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
-    const pre_sampled = if (mode.network) |network| network.shared.counts[0] > 0 else false;
-    const view: scene.CloudBench.View = @fromBackingInt(@intCast(frame.cloud_bench.options[0]));
-    // The reference and the flat views read the global sky whatever lights the approximation.
-    const approximated = switch (view) {
-        .approximation, .depth, .motion, .reprojection => true,
-        .reference, .split, .@"error", .coverage, .preview, .cascades, .classes, .parts, .bubbles => false,
+    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
+    // Flat views always need the global sky. Split and error use the same
+    // lighting as the approximation shown on its own.
+    const flat = switch (view) {
+        .coverage, .preview, .cascades, .classes, .parts, .bubbles => true,
+        else => false,
     };
-    const needs_global_sky = !approximated or !pre_flags.view_network or !pre_flags.spatial_sky or pre_sampled;
+    const needs_global_sky = lighting and (flat or !flags.view_network or !flags.spatial_sky or sampled);
     if (needs_global_sky and (mode.light_key == null or !std.meta.eql(mode.light_key.?, light_key))) {
         const sky_groups = mode.sky_bake.groups(.{ sky_size[0], sky_size[1], 1 });
         try mode.dispatch(mode.sky_bake, command_list, shared, &bench_frame, sky_groups);
@@ -887,9 +1100,10 @@ pub fn record(
         try laps.end(command_list, "sky light");
     }
     const key: Key = .init(&bench_frame, clouds);
-    if (mode.reference_key == null or !std.meta.eql(mode.reference_key.?, key)) {
+    const reference_key = key.forReference();
+    if (mode.reference_key == null or !std.meta.eql(mode.reference_key.?, reference_key)) {
         image_targets.samples = 0;
-        mode.reference_key = key;
+        mode.reference_key = reference_key;
     }
 
     const approximation_key: @typeInfo(@TypeOf(mode.approximation_key)).optional.child = .{
@@ -904,7 +1118,6 @@ pub fn record(
         mode.approximation_key = approximation_key;
     }
 
-    const flags: uniforms.CloudBenchFlags = @bitCast(frame.cloud_bench.options[2]);
     const sky = frame.cloud_bench.sky;
     if (sky[0] > 0 and clouds.count > 0) {
         // The sky's clouds are as high, as large and as billowy as the first named.
@@ -969,7 +1182,6 @@ pub fn record(
         mode.spheres.forget();
         mode.bricks.forget();
     }
-    const sampled_now = if (mode.network) |network| network.shared.counts[0] > 0 else false;
     const cold_build = slabs == null or !mode.bricks.placed;
     const sphere_budget: u32 = if (cold_build) 0 else 2048;
     mode.bricks.follow(shared.device, cam_bench, frame.uniforms.sun_direction[0..3].*, seen, cloud_band, planet_bench, .{
@@ -978,31 +1190,53 @@ pub fn record(
         .wind_active = frame.cloud_wind_active,
         .near_grid_radius = mode.spheres.shared.footprint[1],
         .extinction = frame.cloud_bench.medium[0],
-        .force_lists = flags.sphere_light or sampled_now,
+        .force_lists = (lighting and flags.sphere_light) or sampled,
     });
     mode.voxel_pixels = mode.bricks.voxelPixels(seen, cam_bench, cloud_band, planet_bench, half_height, frame.uniforms.frame[2]);
     const run: Run = .{ .mode = mode, .command_list = command_list, .shared = shared, .frame = &bench_frame, .laps = laps };
-    try mode.spheres.make(run, if (cold_build) 1 else rounds, sphere_budget);
+    try mode.spheres.make(run, if (cold_build) 1 else rounds, sphere_budget, restarted);
     try mode.bricks.build(run, mode.spheres.poolThreads(), cumulus);
     const referenced = view == .reference or view == .split or view == .@"error";
     const reads: scene.CloudBench.LightNetworkReads = @fromBackingInt(@intCast(frame.cloud_bench.far_light[1]));
-    const sampled = if (mode.network) |network| network.shared.counts[0] > 0 else false;
     // The frames that track no collisions spare themselves the bricks' bounds.
-    if (referenced or sampled or (flags.sphere_light and flags.light_network and reads == .paths)) try mode.bricks.bound(run);
+    try mode.bricks.bound(run, referenced or sampled or (flags.sphere_light and flags.light_network and reads == .paths));
     // The view network's stencil reads the pyramid and the shadows on the air, as the
     // samples' do.
     const stencil = (sampled or flags.view_network) and mode.spheres.poolThreads() > 0;
     // One trace per dirty cascade makes the sun's depths and the shadows on the air.
-    if (mode.spheres.poolThreads() > 0) try mode.bricks.traceSun(run);
-    if (stencil) try mode.bricks.makePyramid(run);
-    if (flags.view_network and flags.sky and flags.spatial_sky and mode.spheres.poolThreads() > 0) {
-        try mode.dispatch(mode.sky_probes_bake, command_list, shared, &bench_frame, .{ sky_probe_xz, sky_probe_y * brick_settings.cascades, sky_probe_xz });
-        try laps.end(command_list, "sky probes");
+    if (!lighting) {
+        // A later approximation must trace all cascades, even if the
+        // reference kept their bricks and the sun has not moved.
+        mode.bricks.last_sun = null;
+        mode.cirrus_shadow_key = null;
+    } else if (mode.spheres.poolThreads() > 0) try mode.bricks.traceSun(run);
+    if (ice) |layer| {
+        const shadow_key = CirrusShadowKey.init(layer, frame.uniforms.sun_direction, &mode.bricks.shared);
+        if (mode.cirrus_shadow_key == null or !std.meta.eql(mode.cirrus_shadow_key.?, shadow_key)) {
+            const kernel = try Kernel.ensure(&mode.cirrus_bake, shared.device, "modes/cloud_bench_sky", "bake_cirrus_shadows");
+            const desc = mode.bricks.sun_shadows.desc;
+            try run.dispatch(kernel, kernel.groups(.{ desc.width, desc.height, brick_settings.cascades }));
+            mode.cirrus_shadow_key = shadow_key;
+            try run.lap("cirrus shadows");
+        }
     }
+    if (lighting and stencil) try mode.bricks.makePyramid(run);
+    if (lighting and flags.view_network and flags.sky and flags.spatial_sky and mode.spheres.poolThreads() > 0) {
+        // The approximation key covers the frustum used by brick_seen,
+        // the sky, cirrus and the light. Probes use fixed ray offsets.
+        // On repeat samples the GPU alone knows about pending brick work.
+        if (restarted or !mode.sky_probes_valid) {
+            try run.dispatch(mode.sky_probes_bake, .{ sky_probe_xz, sky_probe_y * brick_settings.cascades, sky_probe_xz });
+        } else {
+            try run.dispatchIndirect(mode.sky_probes_bake, mode.bricks.indirect, BrickMap.ind_sky_probes * @sizeOf(u32));
+        }
+        mode.sky_probes_valid = true;
+        try laps.end(command_list, "sky probes");
+    } else mode.sky_probes_valid = false;
     // Once a run's samples are drawn its frames trace their paths and nothing else:
     // no light is made for an image no one looks at.
     const tracing = if (mode.network) |network| network.shared.counts[0] > 0 and network.drawn else false;
-    if (flags.sphere_light and !tracing) {
+    if (lighting and flags.sphere_light and !tracing) {
         try mode.bricks.ensureLight(shared.device);
         if (mode.graph == null) mode.graph = SphereGraph.init(shared.device, graphSettings(mode.spheres.clouds_room)) catch |err| switch (err) {
             error.LayoutMismatch => @panic("the sphere light's cells do not match their shaders"),
@@ -1098,9 +1332,13 @@ pub fn record(
             try Kernel.ensure(&mode.sphere_light, shared.device, "modes/cloud_bench", "sphere_light_main")
         else
             try Kernel.ensure(&mode.approximation, shared.device, "modes/cloud_bench", "approximation_main");
-        try mode.dispatch(lit, command_list, shared, &bench_frame, render_groups);
-        try laps.end(command_list, "march");
-        if (flags.view_network) {
+        // A sky with no liquid volumes has no points to generate or sort.
+        const empty_network = flags.view_network and mode.spheres.poolThreads() == 0;
+        if (!empty_network) {
+            try mode.dispatch(lit, command_list, shared, &bench_frame, render_groups);
+            try laps.end(command_list, "march");
+        }
+        if (flags.view_network and !empty_network) {
             bench_frame.cloud_bench.samples[2] = 0;
             try mode.dispatch(mode.view_network_point_groups, command_list, shared, &bench_frame, .{ 1, 1, 1 });
             try run.dispatchIndirect(mode.view_network_count_cascades, render_targets.point_count, sort_groups_offset);
@@ -1110,6 +1348,8 @@ pub fn record(
             try run.dispatchIndirect(mode.view_network_sort_points, render_targets.point_count, sort_groups_offset);
             try run.dispatchIndirect(mode.view_network_points, render_targets.point_count, point_groups_offset);
             try laps.end(command_list, "march: network");
+        }
+        if (flags.view_network) {
             try mode.dispatch(mode.view_network_gather, command_list, shared, &bench_frame, render_groups);
             try laps.end(command_list, "march: gather");
         }
@@ -1314,7 +1554,11 @@ fn bind(mode: *const CloudBench, kernel: Kernel, frame: *const Renderer.Frame, b
                 .bench_dlss_exposure => .{ .texture = mode.exposure },
                 .bench_upscaled => .{ .texture = image_targets.upscaled },
                 .bench_air, .bench_air_target => .{ .texture = mode.air },
+                .bench_solar, .bench_solar_target => .{ .texture = mode.solar },
                 .bench_sky, .bench_sky_target => .{ .texture = mode.sky },
+                // Reflection also lists unused descriptors. With ice off,
+                // reuse the existing R16F binding. No ice kernel runs.
+                .ice_depths, .ice_depths_target => .{ .texture = mode.ice_depths orelse mode.bricks.traced },
                 .bench_sun, .bench_sun_target => .{ .texture = mode.sun },
                 .bench_sky_nodes_scratch => .{ .buffer = mode.sky_node_scratch },
                 .bench_sky_probes, .bench_sky_probes_target => .{ .texture = mode.sky_probes },
